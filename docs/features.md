@@ -1,0 +1,82 @@
+# Features
+
+ps1emu has the
+[base](https://github.com/emuforge/harness/blob/main/guides/commandments.md#the-base)
+that every emuforge core has, and emulates the PlayStation's hardware. **State** is
+*done*, *planned*, *to be surveyed*, *later*, or *not for this console* with the reason.
+*Done* means that it is there and was tried. It does not mean that every case was tested.
+Nothing is done yet: this is the plan that the owner accepted.
+
+## The base
+
+| Feature | State |
+|---|---|
+| One binary with standard wrapping: standalone, `--core`, C API and libretro | planned |
+| A game from its file on the command line, and the base's options (`--fullscreen`, `--state`, `--data-dir`, `--log`, `--version`, `--help` and the unattended ones) | planned |
+| The menu overlay, from forge: pause, savestates, controls, settings, reset and quit | planned |
+| Window and fullscreen, aspect ratio, integer scaling, VSync, frame rate on screen, screenshots | planned |
+| Sound and volume | planned |
+| Gamepads on every port, plugged in at any time, and the keyboard | planned |
+| Standard button mapping, with every control able to be mapped again | planned |
+| The console's own saves: memory cards of 128 KiB, one per game by default, or shared, or none, in two slots | planned |
+| Ten savestate slots for each game, with pictures, and starting from a state. Loading a savestate never loses memory card data | planned |
+| Settings kept between runs, and changed while a game runs | planned |
+| Rewind and fast forward, from forge's shared implementation, which is not there yet (a stepped core) | planned |
+| Render scale (a console that draws in 3D): 1x, exact, in the software renderer | planned, **the only one in the first release** |
+| Render scale 2x and 4x, antialiasing (FXAA) and anisotropic filtering | later, after the first release and its playtests. [Status](status.md) lists them as commandments not kept yet |
+| Texture filtering of the upscaled picture: nearest, bilinear | later, with render scale |
+| A widescreen setting of the console's own | not for this console: it has none. See [Extras](#extras) |
+| Rumble, with a setting to turn it off | planned: the analog controller's motors. It stops while the menu is open |
+| The drive's own speed: authentic, or fast loading | planned |
+| A choice of ways to run the CPU (`--cpu`): interpreter first. A recompiler only where a profile shows the need | planned |
+| Asking the host for its performance profile | to be surveyed |
+
+## The console's hardware
+
+| Hardware | State |
+|---|---|
+| The processor (MIPS R3000A, its system coprocessor, instruction cache and scratchpad) and the GTE | planned |
+| The GPU, drawn exactly, at 1x, in software: its commands, 1 MiB of video memory, the four semi-transparency modes, dithering, the mask bit, 15 and 24-bit display, interlaced video | planned |
+| The sound unit: 24 voices, ADPCM, the hardware's own 4-point Gaussian interpolation, envelopes, pitch modulation, noise, reverb, and the CD and XA mix | planned |
+| The movie decoder (MDEC) | planned |
+| The CD-ROM controller on forge's discs, data in Mode 2 Form 1 and 2, XA audio, CD-DA, and the position reports | planned |
+| DMA (all seven channels), the three root counters, the interrupt controller | planned |
+| Controller port: digital pad, analog controller with rumble, mouse, light gun (best effort), and the multitap | planned (the order in [the roadmap](../ROADMAP.md)) |
+| Memory cards, of 128 KiB | planned |
+| Disc formats: CUE with BIN (`MODE2/2352`), CHD and ZIP, through forge-disc | planned |
+| Multi-disc games: a playlist (`.m3u`) opens as one game and the disc can be changed while it runs | planned. Needs shared work in forge: [the roadmap](../ROADMAP.md) |
+| The discs' subchannel Q data, and the `.sbi` files that carry it for some discs | planned. Shared work in forge, which other disc consoles will use |
+| Each region: NTSC-U, NTSC-J and PAL, found from the disc (60 Hz and 50 Hz) | planned |
+| Our own BIOS (`ps1-bios`), with our own font: no console BIOS file is ever needed | planned ([how](hw/bios.md)) |
+| Deinterlacing of the 480i modes: bob (the default) or weave | planned |
+| The expansion port, serial link and Pocketstation | not for the first release; to be surveyed |
+| Arcade boards built on the PlayStation | not for this console: they are other machines |
+| How a game is identified (for the lab): the serial in `SYSTEM.CNF` (in the form `SLUS-00594`; the final format is fixed with the database), and the SHA-1 of the boot program where there is none | planned. Fixed when the compatibility database is made |
+
+## Extras
+
+Everything else is an
+[extra](https://github.com/emuforge/harness/blob/main/guides/commandments.md#extras):
+an optional crate that plugs in. The owner has decided these. **Each default-built extra is
+in the standard build behind a Cargo feature of the app that is on by default, is off in the settings
+by default, and must have no measurable cost while it is off** (the speed standard measures it).
+
+| Extra | Crate | Standalone | libretro | WebAssembly | State |
+|---|---|---|---|---|---|
+| PGXP: geometry precision and perspective-correct textures | `extras/ps1-pgxp` | yes | yes | yes, where the renderer allows | default-built, off by default. Needs a plug point on the GTE's output, which the core has and which costs nothing when unused. *Planned* |
+| True color: shading without the 15-bit quantization and dithering | `extras/ps1-truecolor` | yes | yes | yes | default-built, off by default. The core always draws the console's own 15 bits with its dithering. *Planned* |
+| Overscan cropping | `forge-extra-overscan`, from forge | yes | yes | yes | default-built, off by default. *Planned* |
+| NTSC composite filter | `forge-extra-ntsc`, from forge | yes | skipped: RetroArch has shaders | yes | default-built, off by default. *Planned* |
+| CPU and GTE speed multiplier | `forge-extra-speed`, from forge | yes | yes | yes | default-built, off by default. *Planned* |
+| Autofire | `forge-extra-autofire`, from forge | yes | skipped: RetroArch has it | yes | default-built, off by default. *Planned* |
+| Widescreen for 3D | not made | | | | **deferred.** The console has no such mode, and a stretched projection breaks 2D and pre-rendered scenes |
+| HD texture replacement | not made | | | | **deferred.** It would plug into a texture hook, and is never in the core |
+
+## Not in ps1emu
+
+| What | Why |
+|---|---|
+| Cheats (GameShark, Action Replay) and patches applied as a game loads (PPF, xdelta) | Not in any core: front ends do these, through the control socket and the memory API |
+| Interpolation of the sound unit that the hardware does not have (cubic, sinc, Catmull-Rom) | The sound unit's own Gaussian interpolation is the only one, as the base wants hardware as it is |
+| A file picker for a console BIOS in the app | No console BIOS is ever needed. A developer switch in `ps1emu-dev` (off by default, never in the app, the lab, CI or any published build) can load an owner's own dump, to compare with ours |
+

@@ -1,0 +1,13 @@
+[package]
+name = "ps1emu-core"
+description = "The PlayStation as a library: a core that any front end can be built on."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

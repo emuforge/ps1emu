@@ -1,0 +1,17 @@
+# After CI: its report on the release, a message in Discord, and a site rebuild.
+name: Report
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+permissions: {}
+jobs:
+  report:
+    permissions:
+      actions: write
+      contents: write
+    uses: emuforge/forge/.github/workflows/build-report.yml@main
+    secrets:
+      webhook: ${{ secrets.DISCORD_BUILDS_WEBHOOK }}
+      app_id: ${{ secrets.EMUFORGE_PUBLISH_APP_ID }}
+      app_key: ${{ secrets.EMUFORGE_PUBLISH_APP_KEY }}

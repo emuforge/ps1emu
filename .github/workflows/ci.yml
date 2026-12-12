@@ -1,0 +1,28 @@
+name: CI
+on:
+  push:
+    branches: [main]
+    tags: ['[0-9].*', 'v[0-9].*']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  emulator:
+    uses: emuforge/forge/.github/workflows/emulator.yml@main
+  # When there is an app to package (apps/ps1emu and packaging/), this names each build, makes its
+  # Linux, Android, Wasm, macOS and Windows packages, and publishes a pre-release for each commit
+  # to main or a stable release (with clean filenames) for each version tag.
+  # It has to be here before the launch:
+  #
+  # release:
+  #   needs: emulator
+  #   permissions:
+  #     contents: write
+  #     id-token: write
+  #     attestations: write
+  #   uses: emuforge/forge/.github/workflows/emulator-release.yml@main
+  #   with:
+  #     macos: true
+  #     windows: true
+  #   # emuforge's key for the Android app, used for pushes to main and version tags.
+  #   secrets: inherit
