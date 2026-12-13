@@ -376,6 +376,7 @@ fn boot_disc(args: &[String]) -> ExitCode {
     let mut dump_wav: Option<&str> = None;
     let mut trace_bios = false;
     let mut trace_hw = false;
+    let mut trace_frames = false;
     let mut dump_addrs: Vec<u32> = Vec::new();
     let mut presses: Vec<(u32, u32, u16)> = Vec::new();
     #[cfg(feature = "firmware")]
@@ -446,6 +447,7 @@ fn boot_disc(args: &[String]) -> ExitCode {
             }
             "--trace-bios" => trace_bios = true,
             "--trace-hw" => trace_hw = true,
+            "--trace-frames" => trace_frames = true,
             "--dump-addr" => {
                 i += 1;
                 if let Some(s) = args.get(i)
@@ -531,6 +533,8 @@ fn boot_disc(args: &[String]) -> ExitCode {
     }
 
     let mut wav_samples: Vec<i16> = Vec::new();
+    let mut trace_rgb: Vec<u8> = Vec::new();
+    let mut prev_hash = 0u64;
     let mut stdout = std::io::stdout().lock();
     let start = std::time::Instant::now();
     for frame in 0..frames {
@@ -541,9 +545,31 @@ fn boot_disc(args: &[String]) -> ExitCode {
             }
         }
         sys.set_controller_state(0, !pressed, [0x80; 4]);
+        let ft0 = std::time::Instant::now();
         sys.step_frame();
+        let f_ms = ft0.elapsed().as_secs_f64() * 1000.0;
         if dump_wav.is_some() {
             wav_samples.extend_from_slice(sys.audio());
+        }
+        if trace_frames {
+            let (fw, fh) = sys.bus.gpu.read_display_rgb24(&mut trace_rgb);
+            let h = fnv1a_64(&trace_rgb);
+            let chg = if h != prev_hash { "*" } else { " " };
+            prev_hash = h;
+            let audio = sys.audio();
+            let pk = audio.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+            eprintln!(
+                "f={:4} {:5.2}ms {chg} hash={:016X} res={}x{} lba={:6} pk={:5} istat=0x{:04X} pc=0x{:08X}",
+                frame + 1,
+                f_ms,
+                h,
+                fw,
+                fh,
+                sys.bus.cdrom.current_lba(),
+                pk,
+                sys.bus.i_stat,
+                sys.cpu.pc,
+            );
         }
         let tty = sys.take_tty();
         if !tty.is_empty() {
