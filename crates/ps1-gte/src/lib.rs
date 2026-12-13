@@ -25,11 +25,6 @@ const fn build_unr_table() -> [u8; 257] {
 /// Precomputed 257-entry GTE UNR lookup table.
 const UNR_TABLE: [u8; 257] = build_unr_table();
 
-/// 44-bit signed maximum (`+2^43 - 1`).
-const MAC44_MAX: i64 = (1i64 << 43) - 1;
-/// 44-bit signed minimum (`-2^43`).
-const MAC44_MIN: i64 = -(1i64 << 43);
-
 /// `FLAG` bit mask that drives bit 31 (bits 30..=23 and 18..=13).
 const FLAG_ERROR_MASK: u32 = 0x7F87_E000;
 
@@ -133,7 +128,26 @@ fn unpack_i16_pair(val: u32) -> (i16, i16) {
 
 #[inline(always)]
 fn count_leading_sign_bits(val: u32) -> u32 {
-    if (val as i32) < 0 { val.leading_ones() } else { val.leading_zeros() }
+    let mask = ((val as i32) >> 31) as u32;
+    (val ^ mask).leading_zeros()
+}
+
+#[inline(always)]
+fn check_mac123_flag(flag: &mut u32, idx: usize, val: i64) -> i64 {
+    let wrapped = (val << 20) >> 20;
+    if wrapped != val {
+        *flag |= if val > 0 { 1 << (30 - idx) } else { 1 << (27 - idx) };
+    }
+    wrapped
+}
+
+#[cold]
+fn mac_row_checked(idx: usize, base: i64, p0: i64, p1: i64, p2: i64) -> (i64, u32) {
+    let mut flag = 0u32;
+    let mut acc = check_mac123_flag(&mut flag, idx, base + p0);
+    acc = check_mac123_flag(&mut flag, idx, acc + p1);
+    let res = check_mac123_flag(&mut flag, idx, acc + p2);
+    (res, flag)
 }
 
 impl Gte {
@@ -430,7 +444,7 @@ impl Gte {
 
         let cycles = match cmd {
             0x01 => {
-                self.rtps_single(0, sf, lm, true);
+                self.rtps(sf, lm);
                 15
             }
             0x06 => {
@@ -442,7 +456,7 @@ impl Gte {
                 6
             }
             0x10 => {
-                self.dpcs(sf, lm, false);
+                self.dpcs_single(sf, lm);
                 8
             }
             0x11 => {
@@ -457,7 +471,7 @@ impl Gte {
                 8
             }
             0x13 => {
-                self.ncds_single(0, sf, lm);
+                self.ncds(sf, lm);
                 19
             }
             0x14 => {
@@ -465,13 +479,11 @@ impl Gte {
                 13
             }
             0x16 => {
-                self.ncds_single(0, sf, lm);
-                self.ncds_single(1, sf, lm);
-                self.ncds_single(2, sf, lm);
+                self.ncdt(sf, lm);
                 44
             }
             0x1B => {
-                self.nccs_single(0, sf, lm);
+                self.nccs(sf, lm);
                 17
             }
             0x1C => {
@@ -479,13 +491,11 @@ impl Gte {
                 11
             }
             0x1E => {
-                self.ncs_single(0, sf, lm);
+                self.ncs(sf, lm);
                 14
             }
             0x20 => {
-                self.ncs_single(0, sf, lm);
-                self.ncs_single(1, sf, lm);
-                self.ncs_single(2, sf, lm);
+                self.nct(sf, lm);
                 30
             }
             0x28 => {
@@ -497,9 +507,7 @@ impl Gte {
                 8
             }
             0x2A => {
-                self.dpcs(sf, lm, true);
-                self.dpcs(sf, lm, true);
-                self.dpcs(sf, lm, true);
+                self.dpct(sf, lm);
                 17
             }
             0x2D => {
@@ -511,9 +519,7 @@ impl Gte {
                 6
             }
             0x30 => {
-                self.rtps_single(0, sf, lm, false);
-                self.rtps_single(1, sf, lm, false);
-                self.rtps_single(2, sf, lm, true);
+                self.rtpt(sf, lm);
                 23
             }
             0x3D => {
@@ -525,9 +531,7 @@ impl Gte {
                 5
             }
             0x3F => {
-                self.nccs_single(0, sf, lm);
-                self.nccs_single(1, sf, lm);
-                self.nccs_single(2, sf, lm);
+                self.ncct(sf, lm);
                 39
             }
             _ => 1,
@@ -547,46 +551,51 @@ impl Gte {
     /// Check 44-bit signed overflow on `MAC1..=MAC3` (`idx` in `0..3`) and sign-extend wrap to 44 bits.
     #[inline(always)]
     fn check_mac123(&mut self, idx: usize, val: i64) -> i64 {
-        if val > MAC44_MAX {
-            self.flag |= 1 << (30 - idx);
-        } else if val < MAC44_MIN {
-            self.flag |= 1 << (27 - idx);
+        let wrapped = (val << 20) >> 20;
+        if wrapped != val {
+            self.flag |= if val > 0 { 1 << (30 - idx) } else { 1 << (27 - idx) };
         }
-        (val << 20) >> 20
+        wrapped
     }
 
     /// Check 32-bit signed overflow on `MAC0` and store `MAC0`.
     #[inline(always)]
     fn set_mac0(&mut self, val: i64) -> i64 {
-        if val > i64::from(i32::MAX) {
-            self.flag |= 1 << 16;
-        } else if val < i64::from(i32::MIN) {
-            self.flag |= 1 << 15;
+        let trunc = val as i32;
+        if i64::from(trunc) != val {
+            self.flag |= if val > 0 { 1 << 16 } else { 1 << 15 };
         }
-        self.mac[0] = val as i32;
+        self.mac[0] = trunc;
         val
     }
 
     /// Store `MAC1..=MAC3` (`idx` in `0..3`) after 44-bit check and shift `sf`.
     /// Returns the stored 32-bit signed `MAC` value (which feeds `IR` clamping).
     #[inline(always)]
-    fn set_mac123(&mut self, idx: usize, val: i64, sf: u32) -> i64 {
+    fn set_mac123(&mut self, idx: usize, val: i64, sf: u32) -> i32 {
         let wrapped = self.check_mac123(idx, val);
         let mac = (wrapped >> sf) as i32;
         self.mac[idx + 1] = mac;
-        i64::from(mac)
+        mac
+    }
+
+    /// Store `MAC1..=MAC3` (`idx` in `0..3`) for expressions mathematically bounded
+    /// strictly inside the signed 44-bit range `[-2^43, 2^43 - 1]`.
+    #[inline(always)]
+    fn store_mac123(&mut self, idx: usize, val: i64, sf: u32) -> i32 {
+        let mac = (val >> sf) as i32;
+        self.mac[idx + 1] = mac;
+        mac
     }
 
     /// Saturate and store `IR1..=IR3` (`idx` in `0..3`).
     #[inline(always)]
-    fn set_ir123(&mut self, idx: usize, val: i64, lm: bool) {
+    fn set_ir123(&mut self, idx: usize, val: i32, lm: bool) {
         let min = if lm { 0 } else { -0x8000 };
-        let clamped = if val < min {
+        let range = (0x7FFF - min) as u32;
+        let clamped = if (val.wrapping_sub(min) as u32) > range {
             self.flag |= 1 << (24 - idx);
-            min
-        } else if val > 0x7FFF {
-            self.flag |= 1 << (24 - idx);
-            0x7FFF
+            if val < min { min } else { 0x7FFF }
         } else {
             val
         };
@@ -596,27 +605,21 @@ impl Gte {
     /// Saturate and store `IR0` to `0..=0x1000`.
     #[inline(always)]
     fn set_ir0(&mut self, val: i64) {
-        let clamped = if val < 0 {
+        let clamped = if (val as u64) > 0x1000 {
             self.flag |= 1 << 12;
-            0
-        } else if val > 0x1000 {
-            self.flag |= 1 << 12;
-            0x1000
+            if val < 0 { 0 } else { 0x1000 }
         } else {
-            val
+            val as i16
         };
-        self.ir[0] = clamped as i16;
+        self.ir[0] = clamped;
     }
 
     /// Saturate to `0..=0xFFFF` with `FLAG.18` (used for `SZ3` and `OTZ`).
     #[inline(always)]
     fn clamp_u16_z(&mut self, val: i64) -> u16 {
-        if val < 0 {
+        if (val as u64) > 0xFFFF {
             self.flag |= 1 << 18;
-            0
-        } else if val > 0xFFFF {
-            self.flag |= 1 << 18;
-            0xFFFF
+            if val < 0 { 0 } else { 0xFFFF }
         } else {
             val as u16
         }
@@ -636,21 +639,15 @@ impl Gte {
     /// Saturate and push screen XY coordinates into `SXY0..=SXY2`.
     #[inline(always)]
     fn push_sxy_clamped(&mut self, sx: i64, sy: i64) {
-        let cx = if sx < -0x400 {
+        let cx = if (sx.wrapping_add(0x400) as u64) > 0x7FF {
             self.flag |= 1 << 14;
-            -0x400
-        } else if sx > 0x3FF {
-            self.flag |= 1 << 14;
-            0x3FF
+            if sx < -0x400 { -0x400 } else { 0x3FF }
         } else {
             sx as i16
         };
-        let cy = if sy < -0x400 {
+        let cy = if (sy.wrapping_add(0x400) as u64) > 0x7FF {
             self.flag |= 1 << 13;
-            -0x400
-        } else if sy > 0x3FF {
-            self.flag |= 1 << 13;
-            0x3FF
+            if sy < -0x400 { -0x400 } else { 0x3FF }
         } else {
             sy as i16
         };
@@ -667,41 +664,41 @@ impl Gte {
     /// Push `[MAC1 >> 4, MAC2 >> 4, MAC3 >> 4, RGBC.CODE]` into `RGB0..=RGB2`.
     #[inline(always)]
     fn push_color_from_mac(&mut self) {
-        let r = self.clamp_color(0, i64::from(self.mac[1]) >> 4);
-        let g = self.clamp_color(1, i64::from(self.mac[2]) >> 4);
-        let b = self.clamp_color(2, i64::from(self.mac[3]) >> 4);
+        let r = self.clamp_color(0, self.mac[1] >> 4);
+        let g = self.clamp_color(1, self.mac[2] >> 4);
+        let b = self.clamp_color(2, self.mac[3] >> 4);
         self.rgb[0] = self.rgb[1];
         self.rgb[1] = self.rgb[2];
         self.rgb[2] = [r, g, b, self.rgbc[3]];
     }
 
     #[inline(always)]
-    fn clamp_color(&mut self, idx: usize, val: i64) -> u8 {
-        if val < 0 {
+    fn clamp_color(&mut self, idx: usize, val: i32) -> u8 {
+        if (val as u32) > 0xFF {
             self.flag |= 1 << (21 - idx);
-            0
-        } else if val > 0xFF {
-            self.flag |= 1 << (21 - idx);
-            0xFF
+            if val < 0 { 0 } else { 0xFF }
         } else {
             val as u8
         }
     }
 
     /// GTE Unsigned Newton-Raphson division `H / SZ3` returning a 17-bit result (`0..=0x1FFFF`).
-    #[inline]
+    #[inline(always)]
     fn unr_divide(&mut self, h: u16, sz3: u16) -> u32 {
         let h32 = u32::from(h);
         let z32 = u32::from(sz3);
-        if h32 < z32 * 2 {
+        if h32 < (z32 << 1) {
             let z = sz3.leading_zeros();
             let n = u64::from(h32 << z);
-            let mut d = u64::from(z32 << z);
-            let idx = ((d - 0x7FC0) >> 7) as usize;
-            let u = u64::from(UNR_TABLE[idx]) + 0x101;
-            d = (0x200_0080u64.wrapping_sub(d * u)) >> 8;
-            d = (0x000_0080u64 + (d * u)) >> 8;
-            let res = ((n * d) + 0x8000) >> 16;
+            // Since `h32 < z32 * 2`, `sz3 >= 1`, so `sz3 << z` always has bit 15 set
+            // (`0x8000..=0xFFFF`). Setting bit 15 explicitly lets the compiler prove
+            // `idx` is in `0..=256` and elide the lookup bounds check.
+            let d0 = u32::from(sz3 << z) | 0x8000;
+            let idx = ((d0 - 0x7FC0) >> 7) as usize;
+            let u = u32::from(UNR_TABLE[idx]) + 0x101;
+            let d1 = (0x200_0080u32.wrapping_sub(d0 * u)) >> 8;
+            let d2 = (0x000_0080u32 + (d1 * u)) >> 8;
+            let res = ((n * u64::from(d2)) + 0x8000) >> 16;
             res.min(0x1_FFFF) as u32
         } else {
             self.flag |= 1 << 17;
@@ -709,18 +706,38 @@ impl Gte {
         }
     }
 
+    /// Compute `m[0]*v[0] + m[1]*v[1] + m[2]*v[2]` without a translation term.
+    /// Bounded within `+-3 * 2^30`, which cannot overflow the 44-bit MAC range.
+    #[inline(always)]
+    fn mac_row_no_tx(m: [i16; 3], v: [i16; 3]) -> i64 {
+        let p0 = i64::from(i32::from(m[0]) * i32::from(v[0]));
+        let p1 = i64::from(i32::from(m[1]) * i32::from(v[1]));
+        let p2 = i64::from(i32::from(m[2]) * i32::from(v[2]));
+        p0 + p1 + p2
+    }
+
     /// Compute one row `tx * 0x1000 + m[0]*v[0] + m[1]*v[1] + m[2]*v[2]` with
     /// per-addition 44-bit MAC overflow checks.
     #[inline(always)]
     fn mac_row(&mut self, idx: usize, tx: i32, m: [i16; 3], v: [i16; 3]) -> i64 {
-        let mut acc = (i64::from(tx)) << 12;
-        acc = self.check_mac123(idx, acc + i64::from(m[0]) * i64::from(v[0]));
-        acc = self.check_mac123(idx, acc + i64::from(m[1]) * i64::from(v[1]));
-        self.check_mac123(idx, acc + i64::from(m[2]) * i64::from(v[2]))
+        let p0 = i64::from(i32::from(m[0]) * i32::from(v[0]));
+        let p1 = i64::from(i32::from(m[1]) * i32::from(v[1]));
+        let p2 = i64::from(i32::from(m[2]) * i32::from(v[2]));
+        let base = i64::from(tx) << 12;
+        // Each product `m[k]*v[k]` lies in `[-2^30 + 32768, 2^30]`, so the cumulative
+        // excursion from `base` is at most `3 * 2^30 = 0xC_0000 << 12`. Whenever `tx` is
+        // in `[-0x7FF4_0000, 0x7FF3_FFFF]`, none of the 3 additions can overflow 44 bits.
+        if (tx.wrapping_add(0x7FF4_0000) as u32) <= 0xFFE7_FFFF {
+            base + p0 + p1 + p2
+        } else {
+            let (res, ovf) = mac_row_checked(idx, base, p0, p1, p2);
+            self.flag |= ovf;
+            res
+        }
     }
 
     /// Interpolate `[MAC1..3]` toward Far Color: `MAC + (FC - MAC) * IR0` followed by `>> sf`.
-    #[inline]
+    #[inline(always)]
     fn interpolate_far_color(&mut self, sf: u32, lm: bool) {
         let ir0 = i64::from(self.ir[0]);
         for i in 0..3 {
@@ -729,46 +746,62 @@ impl Gte {
             let diff = self.set_mac123(i, fc - base, sf);
             // Intermediate IR = (FC - MAC) always uses lm = 0.
             self.set_ir123(i, diff, false);
-            let res = self.set_mac123(i, i64::from(self.ir[i + 1]) * ir0 + base, sf);
+            // `ir[i+1] * ir0 + base` is bounded within `+-3 * 2^30`, cannot overflow 44 bits.
+            let res = self.store_mac123(i, i64::from(self.ir[i + 1]) * ir0 + base, sf);
             self.set_ir123(i, res, lm);
         }
     }
 
-    fn rtps_single(&mut self, v_idx: usize, sf: u32, lm: bool, calc_dq: bool) {
-        let v = self.v[v_idx];
-        let mut raw_z = 0i64;
-        for i in 0..3 {
-            let raw = self.mac_row(i, self.tr[i], self.rt[i], v);
-            let mac = (raw >> sf) as i32;
-            self.mac[i + 1] = mac;
-            if i < 2 {
-                self.set_ir123(i, i64::from(mac), lm);
-            } else {
-                raw_z = raw;
-                // Hardware quirk for RTPS/RTPT IR3: FLAG.22 checks (raw >> 12) with lm = 0,
-                // while stored IR3 clamps `MAC3` with the opcode's `lm` bit.
-                let flag_val = raw >> 12;
-                if !(-0x8000..=0x7FFF).contains(&flag_val) {
-                    self.flag |= 1 << 22;
-                }
-                let min = if lm { 0 } else { -0x8000 };
-                self.ir[3] = i64::from(mac).clamp(min, 0x7FFF) as i16;
-            }
-        }
+    #[inline(always)]
+    fn rtps_single<const V_IDX: usize, const CALC_DQ: bool>(&mut self, sf: u32, lm: bool) {
+        let v = self.v[V_IDX];
 
-        let sz3 = self.push_sz(raw_z >> 12);
+        let raw_x = self.mac_row(0, self.tr[0], self.rt[0], v);
+        let mac1 = (raw_x >> sf) as i32;
+        self.mac[1] = mac1;
+        self.set_ir123(0, mac1, lm);
+
+        let raw_y = self.mac_row(1, self.tr[1], self.rt[1], v);
+        let mac2 = (raw_y >> sf) as i32;
+        self.mac[2] = mac2;
+        self.set_ir123(1, mac2, lm);
+
+        let raw_z = self.mac_row(2, self.tr[2], self.rt[2], v);
+        let mac3 = (raw_z >> sf) as i32;
+        self.mac[3] = mac3;
+        // Hardware quirk for RTPS/RTPT IR3: FLAG.22 checks (raw >> 12) with lm = 0,
+        // while stored IR3 clamps `MAC3` with the opcode's `lm` bit.
+        let flag_val = raw_z >> 12;
+        if i64::from(flag_val as i16) != flag_val {
+            self.flag |= 1 << 22;
+        }
+        let min = if lm { 0 } else { -0x8000 };
+        self.ir[3] = mac3.clamp(min, 0x7FFF) as i16;
+
+        let sz3 = self.push_sz(flag_val);
         let div = i64::from(self.unr_divide(self.h, sz3));
 
         let sx_mac = self.set_mac0(div * i64::from(self.ir[1]) + i64::from(self.ofx));
         let sy_mac = self.set_mac0(div * i64::from(self.ir[2]) + i64::from(self.ofy));
         self.push_sxy_clamped(sx_mac >> 16, sy_mac >> 16);
 
-        if calc_dq {
+        if CALC_DQ {
             let dq_mac = self.set_mac0(div * i64::from(self.dqa) + i64::from(self.dqb));
             self.set_ir0(dq_mac >> 12);
         }
     }
 
+    fn rtps(&mut self, sf: u32, lm: bool) {
+        self.rtps_single::<0, true>(sf, lm);
+    }
+
+    fn rtpt(&mut self, sf: u32, lm: bool) {
+        self.rtps_single::<0, false>(sf, lm);
+        self.rtps_single::<1, false>(sf, lm);
+        self.rtps_single::<2, true>(sf, lm);
+    }
+
+    #[inline(always)]
     fn nclip(&mut self) {
         let sx0 = i64::from(self.sxy[0][0]);
         let sy0 = i64::from(self.sxy[0][1]);
@@ -776,16 +809,18 @@ impl Gte {
         let sy1 = i64::from(self.sxy[1][1]);
         let sx2 = i64::from(self.sxy[2][0]);
         let sy2 = i64::from(self.sxy[2][1]);
-        let val = sx0 * sy1 + sx1 * sy2 + sx2 * sy0 - sx0 * sy2 - sx1 * sy0 - sx2 * sy1;
+        let val = sx0 * (sy1 - sy2) + sx1 * (sy2 - sy0) + sx2 * (sy0 - sy1);
         self.set_mac0(val);
     }
 
+    #[inline(always)]
     fn avsz3(&mut self) {
         let sum = i64::from(self.sz[1]) + i64::from(self.sz[2]) + i64::from(self.sz[3]);
         let mac0 = self.set_mac0(i64::from(self.zsf3) * sum);
         self.otz = self.clamp_u16_z(mac0 >> 12);
     }
 
+    #[inline(always)]
     fn avsz4(&mut self) {
         let sum = i64::from(self.sz[0])
             + i64::from(self.sz[1])
@@ -818,46 +853,60 @@ impl Gte {
             _ => [self.ir[1], self.ir[2], self.ir[3]],
         };
 
-        if cv == 2 {
-            // Hardware bug for cv=2 (Far Color): first term (FC*0x1000 + m[0]*v[0])
-            // updates MAC/IR overflow flags (lm=0) and is then discarded; final MAC/IR
-            // equals (m[1]*v[1] + m[2]*v[2]) >> sf.
-            for i in 0..3 {
-                let first = self.check_mac123(
-                    i,
-                    (i64::from(self.fc[i]) << 12) + i64::from(matrix[i][0]) * i64::from(vec[0]),
-                );
-                let first_shifted = first >> sf;
-                if !(-0x8000..=0x7FFF).contains(&first_shifted) {
-                    self.flag |= 1 << (24 - i);
+        match cv {
+            0 => {
+                let tx = self.tr;
+                for i in 0..3 {
+                    let raw = self.mac_row(i, tx[i], matrix[i], vec);
+                    let mac = (raw >> sf) as i32;
+                    self.mac[i + 1] = mac;
+                    self.set_ir123(i, mac, lm);
                 }
-
-                let tail = self.check_mac123(
-                    i,
-                    i64::from(matrix[i][1]) * i64::from(vec[1])
-                        + i64::from(matrix[i][2]) * i64::from(vec[2]),
-                );
-                let mac = (tail >> sf) as i32;
-                self.mac[i + 1] = mac;
-                self.set_ir123(i, i64::from(mac), lm);
             }
-            return;
-        }
-
-        let tx = match cv {
-            0 => self.tr,
-            1 => self.bk,
-            _ => [0, 0, 0],
-        };
-
-        for i in 0..3 {
-            let raw = self.mac_row(i, tx[i], matrix[i], vec);
-            let mac = (raw >> sf) as i32;
-            self.mac[i + 1] = mac;
-            self.set_ir123(i, i64::from(mac), lm);
+            1 => {
+                let tx = self.bk;
+                for i in 0..3 {
+                    let raw = self.mac_row(i, tx[i], matrix[i], vec);
+                    let mac = (raw >> sf) as i32;
+                    self.mac[i + 1] = mac;
+                    self.set_ir123(i, mac, lm);
+                }
+            }
+            2 => self.mvmva_cv2(sf, matrix, vec, lm),
+            _ => {
+                for i in 0..3 {
+                    let raw = Self::mac_row_no_tx(matrix[i], vec);
+                    let mac = (raw >> sf) as i32;
+                    self.mac[i + 1] = mac;
+                    self.set_ir123(i, mac, lm);
+                }
+            }
         }
     }
 
+    #[cold]
+    fn mvmva_cv2(&mut self, sf: u32, matrix: [[i16; 3]; 3], vec: [i16; 3], lm: bool) {
+        // Hardware bug for cv=2 (Far Color): first term (FC*0x1000 + m[0]*v[0])
+        // updates MAC/IR overflow flags (lm=0) and is then discarded; final MAC/IR
+        // equals (m[1]*v[1] + m[2]*v[2]) >> sf.
+        for i in 0..3 {
+            let first = self.check_mac123(
+                i,
+                (i64::from(self.fc[i]) << 12)
+                    + i64::from(i32::from(matrix[i][0]) * i32::from(vec[0])),
+            );
+            let first_shifted = first >> sf;
+            self.flag |= u32::from(i64::from(first_shifted as i16) != first_shifted) << (24 - i);
+
+            let tail = i64::from(i32::from(matrix[i][1]) * i32::from(vec[1]))
+                + i64::from(i32::from(matrix[i][2]) * i32::from(vec[2]));
+            let mac = (tail >> sf) as i32;
+            self.mac[i + 1] = mac;
+            self.set_ir123(i, mac, lm);
+        }
+    }
+
+    #[inline(always)]
     fn op(&mut self, sf: u32, lm: bool) {
         let d1 = i64::from(self.rt[0][0]);
         let d2 = i64::from(self.rt[1][1]);
@@ -866,29 +915,43 @@ impl Gte {
         let ir2 = i64::from(self.ir[2]);
         let ir3 = i64::from(self.ir[3]);
 
-        let m1 = self.set_mac123(0, ir3 * d2 - ir2 * d3, sf);
-        let m2 = self.set_mac123(1, ir1 * d3 - ir3 * d1, sf);
-        let m3 = self.set_mac123(2, ir2 * d1 - ir1 * d2, sf);
+        // Each cross-product difference lies within +-2^31, cannot overflow 44 bits.
+        let m1 = self.store_mac123(0, ir3 * d2 - ir2 * d3, sf);
+        let m2 = self.store_mac123(1, ir1 * d3 - ir3 * d1, sf);
+        let m3 = self.store_mac123(2, ir2 * d1 - ir1 * d2, sf);
         self.set_ir123(0, m1, lm);
         self.set_ir123(1, m2, lm);
         self.set_ir123(2, m3, lm);
     }
 
+    #[inline(always)]
     fn sqr(&mut self, sf: u32, lm: bool) {
         for i in 0..3 {
             let v = i64::from(self.ir[i + 1]);
-            let res = self.set_mac123(i, v * v, sf);
+            // `v * v` is in `[0, 2^30]`, cannot overflow 44 bits.
+            let res = self.store_mac123(i, v * v, sf);
             self.set_ir123(i, res, lm);
         }
     }
 
-    fn dpcs(&mut self, sf: u32, lm: bool, use_fifo: bool) {
-        let src = if use_fifo { self.rgb[0] } else { self.rgbc };
+    #[inline(always)]
+    fn dpcs<const USE_FIFO: bool>(&mut self, sf: u32, lm: bool) {
+        let src = if USE_FIFO { self.rgb[0] } else { self.rgbc };
         for i in 0..3 {
             self.mac[i + 1] = i32::from(src[i]) << 16;
         }
         self.interpolate_far_color(sf, lm);
         self.push_color_from_mac();
+    }
+
+    fn dpcs_single(&mut self, sf: u32, lm: bool) {
+        self.dpcs::<false>(sf, lm);
+    }
+
+    fn dpct(&mut self, sf: u32, lm: bool) {
+        self.dpcs::<true>(sf, lm);
+        self.dpcs::<true>(sf, lm);
+        self.dpcs::<true>(sf, lm);
     }
 
     fn intpl(&mut self, sf: u32, lm: bool) {
@@ -901,94 +964,143 @@ impl Gte {
 
     fn dcpl(&mut self, sf: u32, lm: bool) {
         for i in 0..3 {
-            let prod = (i64::from(self.rgbc[i]) * i64::from(self.ir[i + 1])) << 4;
-            self.set_mac123(i, prod, 0);
+            let prod = (i32::from(self.rgbc[i]) * i32::from(self.ir[i + 1])) << 4;
+            self.mac[i + 1] = prod;
         }
         self.interpolate_far_color(sf, lm);
         self.push_color_from_mac();
     }
 
-    fn ncs_single(&mut self, v_idx: usize, sf: u32, lm: bool) {
-        let v = self.v[v_idx];
+    #[inline(always)]
+    fn ncs_single<const V_IDX: usize>(&mut self, sf: u32, lm: bool) {
+        let v = self.v[V_IDX];
         for i in 0..3 {
-            let raw = self.mac_row(i, 0, self.llm[i], v);
+            let raw = Self::mac_row_no_tx(self.llm[i], v);
             let mac = (raw >> sf) as i32;
             self.mac[i + 1] = mac;
-            self.set_ir123(i, i64::from(mac), lm);
+            self.set_ir123(i, mac, lm);
         }
         let ir_vec = [self.ir[1], self.ir[2], self.ir[3]];
         for i in 0..3 {
             let raw = self.mac_row(i, self.bk[i], self.lcm[i], ir_vec);
             let mac = (raw >> sf) as i32;
             self.mac[i + 1] = mac;
-            self.set_ir123(i, i64::from(mac), lm);
-        }
-        self.push_color_from_mac();
-    }
-
-    fn nccs_single(&mut self, v_idx: usize, sf: u32, lm: bool) {
-        let v = self.v[v_idx];
-        for i in 0..3 {
-            let raw = self.mac_row(i, 0, self.llm[i], v);
-            let mac = (raw >> sf) as i32;
-            self.mac[i + 1] = mac;
-            self.set_ir123(i, i64::from(mac), lm);
-        }
-        self.cc(sf, lm);
-    }
-
-    fn ncds_single(&mut self, v_idx: usize, sf: u32, lm: bool) {
-        let v = self.v[v_idx];
-        for i in 0..3 {
-            let raw = self.mac_row(i, 0, self.llm[i], v);
-            let mac = (raw >> sf) as i32;
-            self.mac[i + 1] = mac;
-            self.set_ir123(i, i64::from(mac), lm);
-        }
-        self.cdp(sf, lm);
-    }
-
-    fn cc(&mut self, sf: u32, lm: bool) {
-        let ir_vec = [self.ir[1], self.ir[2], self.ir[3]];
-        for i in 0..3 {
-            let raw = self.mac_row(i, self.bk[i], self.lcm[i], ir_vec);
-            let mac = (raw >> sf) as i32;
-            self.mac[i + 1] = mac;
-            self.set_ir123(i, i64::from(mac), lm);
-        }
-        for i in 0..3 {
-            let prod = (i64::from(self.rgbc[i]) * i64::from(self.ir[i + 1])) << 4;
-            let mac = self.set_mac123(i, prod, sf);
             self.set_ir123(i, mac, lm);
         }
         self.push_color_from_mac();
     }
 
-    fn cdp(&mut self, sf: u32, lm: bool) {
+    fn ncs(&mut self, sf: u32, lm: bool) {
+        self.ncs_single::<0>(sf, lm);
+    }
+
+    fn nct(&mut self, sf: u32, lm: bool) {
+        self.ncs_single::<0>(sf, lm);
+        self.ncs_single::<1>(sf, lm);
+        self.ncs_single::<2>(sf, lm);
+    }
+
+    #[inline(always)]
+    fn nccs_single<const V_IDX: usize>(&mut self, sf: u32, lm: bool) {
+        let v = self.v[V_IDX];
+        for i in 0..3 {
+            let raw = Self::mac_row_no_tx(self.llm[i], v);
+            let mac = (raw >> sf) as i32;
+            self.mac[i + 1] = mac;
+            self.set_ir123(i, mac, lm);
+        }
+        self.cc_inline(sf, lm);
+    }
+
+    fn nccs(&mut self, sf: u32, lm: bool) {
+        self.nccs_single::<0>(sf, lm);
+    }
+
+    fn ncct(&mut self, sf: u32, lm: bool) {
+        self.nccs_single::<0>(sf, lm);
+        self.nccs_single::<1>(sf, lm);
+        self.nccs_single::<2>(sf, lm);
+    }
+
+    #[inline(always)]
+    fn ncds_single<const V_IDX: usize>(&mut self, sf: u32, lm: bool) {
+        let v = self.v[V_IDX];
+        for i in 0..3 {
+            let raw = Self::mac_row_no_tx(self.llm[i], v);
+            let mac = (raw >> sf) as i32;
+            self.mac[i + 1] = mac;
+            self.set_ir123(i, mac, lm);
+        }
+        self.cdp_inline(sf, lm);
+    }
+
+    fn ncds(&mut self, sf: u32, lm: bool) {
+        self.ncds_single::<0>(sf, lm);
+    }
+
+    fn ncdt(&mut self, sf: u32, lm: bool) {
+        self.ncds_single::<0>(sf, lm);
+        self.ncds_single::<1>(sf, lm);
+        self.ncds_single::<2>(sf, lm);
+    }
+
+    #[inline(always)]
+    fn cc_inline(&mut self, sf: u32, lm: bool) {
         let ir_vec = [self.ir[1], self.ir[2], self.ir[3]];
         for i in 0..3 {
             let raw = self.mac_row(i, self.bk[i], self.lcm[i], ir_vec);
             let mac = (raw >> sf) as i32;
             self.mac[i + 1] = mac;
-            self.set_ir123(i, i64::from(mac), lm);
+            self.set_ir123(i, mac, lm);
         }
         for i in 0..3 {
-            let prod = (i64::from(self.rgbc[i]) * i64::from(self.ir[i + 1])) << 4;
-            self.set_mac123(i, prod, 0);
+            // `rgbc[i] * ir[i+1] << 4` is within `+-2^28`, cannot overflow 44 bits.
+            let prod = (i32::from(self.rgbc[i]) * i32::from(self.ir[i + 1])) << 4;
+            let mac = prod >> sf;
+            self.mac[i + 1] = mac;
+            self.set_ir123(i, mac, lm);
+        }
+        self.push_color_from_mac();
+    }
+
+    fn cc(&mut self, sf: u32, lm: bool) {
+        self.cc_inline(sf, lm);
+    }
+
+    #[inline(always)]
+    fn cdp_inline(&mut self, sf: u32, lm: bool) {
+        let ir_vec = [self.ir[1], self.ir[2], self.ir[3]];
+        for i in 0..3 {
+            let raw = self.mac_row(i, self.bk[i], self.lcm[i], ir_vec);
+            let mac = (raw >> sf) as i32;
+            self.mac[i + 1] = mac;
+            self.set_ir123(i, mac, lm);
+        }
+        for i in 0..3 {
+            let prod = (i32::from(self.rgbc[i]) * i32::from(self.ir[i + 1])) << 4;
+            self.mac[i + 1] = prod;
         }
         self.interpolate_far_color(sf, lm);
         self.push_color_from_mac();
     }
 
+    fn cdp(&mut self, sf: u32, lm: bool) {
+        self.cdp_inline(sf, lm);
+    }
+
+    #[inline(always)]
     fn gpf(&mut self, sf: u32, lm: bool) {
-        let ir0 = i64::from(self.ir[0]);
+        let ir0 = i32::from(self.ir[0]);
         for i in 0..3 {
-            let res = self.set_mac123(i, i64::from(self.ir[i + 1]) * ir0, sf);
-            self.set_ir123(i, res, lm);
+            // `ir[i+1] * ir0` is in `[-2^30 + 32768, 2^30]`, fits in `i32` and cannot overflow 44 bits.
+            let mac = (i32::from(self.ir[i + 1]) * ir0) >> sf;
+            self.mac[i + 1] = mac;
+            self.set_ir123(i, mac, lm);
         }
         self.push_color_from_mac();
     }
 
+    #[inline(always)]
     fn gpl(&mut self, sf: u32, lm: bool) {
         let ir0 = i64::from(self.ir[0]);
         for i in 0..3 {
@@ -1089,5 +1201,1047 @@ mod tests {
         assert_eq!(gte.read_data(12), pack_i16_pair(1, 2));
         assert_eq!(gte.read_data(13), pack_i16_pair(3, 4));
         assert_eq!(gte.read_data(14), pack_i16_pair(5, 6));
+    }
+
+    // Verbatim copy of the original reference GTE implementation for bit-exact equivalence tests.
+    const REF_MAC44_MAX: i64 = (1i64 << 43) - 1;
+    const REF_MAC44_MIN: i64 = -(1i64 << 43);
+
+    #[derive(Clone, Debug)]
+    struct RefGte {
+        v: [[i16; 3]; 3],
+        rgbc: [u8; 4],
+        otz: u16,
+        ir: [i16; 4],
+        sxy: [[i16; 2]; 3],
+        sz: [u16; 4],
+        rgb: [[u8; 4]; 3],
+        res1: u32,
+        mac: [i32; 4],
+        lzcs: u32,
+        lzcr: u32,
+        rt: [[i16; 3]; 3],
+        tr: [i32; 3],
+        llm: [[i16; 3]; 3],
+        bk: [i32; 3],
+        lcm: [[i16; 3]; 3],
+        fc: [i32; 3],
+        ofx: i32,
+        ofy: i32,
+        h: u16,
+        dqa: i16,
+        dqb: i32,
+        zsf3: i16,
+        zsf4: i16,
+        flag: u32,
+    }
+
+    forge_state::state_struct!(RefGte {
+        v,
+        rgbc,
+        otz,
+        ir,
+        sxy,
+        sz,
+        rgb,
+        res1,
+        mac,
+        lzcs,
+        lzcr,
+        rt,
+        tr,
+        llm,
+        bk,
+        lcm,
+        fc,
+        ofx,
+        ofy,
+        h,
+        dqa,
+        dqb,
+        zsf3,
+        zsf4,
+        flag,
+    });
+
+    impl RefGte {
+        fn new() -> Self {
+            Self {
+                v: [[0; 3]; 3],
+                rgbc: [0; 4],
+                otz: 0,
+                ir: [0; 4],
+                sxy: [[0; 2]; 3],
+                sz: [0; 4],
+                rgb: [[0; 4]; 3],
+                res1: 0,
+                mac: [0; 4],
+                lzcs: 0,
+                lzcr: 32,
+                rt: [[0; 3]; 3],
+                tr: [0; 3],
+                llm: [[0; 3]; 3],
+                bk: [0; 3],
+                lcm: [[0; 3]; 3],
+                fc: [0; 3],
+                ofx: 0,
+                ofy: 0,
+                h: 0,
+                dqa: 0,
+                dqb: 0,
+                zsf3: 0,
+                zsf4: 0,
+                flag: 0,
+            }
+        }
+
+        fn read_data(&self, reg: u8) -> u32 {
+            match reg & 31 {
+                0 => pack_i16_pair(self.v[0][0], self.v[0][1]),
+                1 => self.v[0][2] as i32 as u32,
+                2 => pack_i16_pair(self.v[1][0], self.v[1][1]),
+                3 => self.v[1][2] as i32 as u32,
+                4 => pack_i16_pair(self.v[2][0], self.v[2][1]),
+                5 => self.v[2][2] as i32 as u32,
+                6 => u32::from_le_bytes(self.rgbc),
+                7 => u32::from(self.otz),
+                8 => self.ir[0] as i32 as u32,
+                9 => self.ir[1] as i32 as u32,
+                10 => self.ir[2] as i32 as u32,
+                11 => self.ir[3] as i32 as u32,
+                12 => pack_i16_pair(self.sxy[0][0], self.sxy[0][1]),
+                13 => pack_i16_pair(self.sxy[1][0], self.sxy[1][1]),
+                14 | 15 => pack_i16_pair(self.sxy[2][0], self.sxy[2][1]),
+                16 => u32::from(self.sz[0]),
+                17 => u32::from(self.sz[1]),
+                18 => u32::from(self.sz[2]),
+                19 => u32::from(self.sz[3]),
+                20 => u32::from_le_bytes(self.rgb[0]),
+                21 => u32::from_le_bytes(self.rgb[1]),
+                22 => u32::from_le_bytes(self.rgb[2]),
+                23 => self.res1,
+                24 => self.mac[0] as u32,
+                25 => self.mac[1] as u32,
+                26 => self.mac[2] as u32,
+                27 => self.mac[3] as u32,
+                28 | 29 => {
+                    let r = (self.ir[1] >> 7).clamp(0, 0x1F) as u32;
+                    let g = (self.ir[2] >> 7).clamp(0, 0x1F) as u32;
+                    let b = (self.ir[3] >> 7).clamp(0, 0x1F) as u32;
+                    r | (g << 5) | (b << 10)
+                }
+                30 => self.lzcs,
+                31 => self.lzcr,
+                _ => unreachable!(),
+            }
+        }
+
+        fn write_data(&mut self, reg: u8, value: u32) {
+            match reg & 31 {
+                0 => {
+                    let (x, y) = unpack_i16_pair(value);
+                    self.v[0][0] = x;
+                    self.v[0][1] = y;
+                }
+                1 => self.v[0][2] = value as i16,
+                2 => {
+                    let (x, y) = unpack_i16_pair(value);
+                    self.v[1][0] = x;
+                    self.v[1][1] = y;
+                }
+                3 => self.v[1][2] = value as i16,
+                4 => {
+                    let (x, y) = unpack_i16_pair(value);
+                    self.v[2][0] = x;
+                    self.v[2][1] = y;
+                }
+                5 => self.v[2][2] = value as i16,
+                6 => self.rgbc = value.to_le_bytes(),
+                7 => self.otz = value as u16,
+                8 => self.ir[0] = value as i16,
+                9 => self.ir[1] = value as i16,
+                10 => self.ir[2] = value as i16,
+                11 => self.ir[3] = value as i16,
+                12 => {
+                    let (x, y) = unpack_i16_pair(value);
+                    self.sxy[0] = [x, y];
+                }
+                13 => {
+                    let (x, y) = unpack_i16_pair(value);
+                    self.sxy[1] = [x, y];
+                }
+                14 => {
+                    let (x, y) = unpack_i16_pair(value);
+                    self.sxy[2] = [x, y];
+                }
+                15 => {
+                    let (x, y) = unpack_i16_pair(value);
+                    self.push_sxy(x, y);
+                }
+                16 => self.sz[0] = value as u16,
+                17 => self.sz[1] = value as u16,
+                18 => self.sz[2] = value as u16,
+                19 => self.sz[3] = value as u16,
+                20 => self.rgb[0] = value.to_le_bytes(),
+                21 => self.rgb[1] = value.to_le_bytes(),
+                22 => self.rgb[2] = value.to_le_bytes(),
+                23 => self.res1 = value,
+                24 => self.mac[0] = value as i32,
+                25 => self.mac[1] = value as i32,
+                26 => self.mac[2] = value as i32,
+                27 => self.mac[3] = value as i32,
+                28 => {
+                    self.ir[1] = ((value & 0x1F) << 7) as i16;
+                    self.ir[2] = (((value >> 5) & 0x1F) << 7) as i16;
+                    self.ir[3] = (((value >> 10) & 0x1F) << 7) as i16;
+                }
+                29 | 31 => {}
+                30 => {
+                    self.lzcs = value;
+                    self.lzcr = if (value as i32) < 0 {
+                        value.leading_ones()
+                    } else {
+                        value.leading_zeros()
+                    };
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        fn read_ctrl(&self, reg: u8) -> u32 {
+            match reg & 31 {
+                0 => pack_i16_pair(self.rt[0][0], self.rt[0][1]),
+                1 => pack_i16_pair(self.rt[0][2], self.rt[1][0]),
+                2 => pack_i16_pair(self.rt[1][1], self.rt[1][2]),
+                3 => pack_i16_pair(self.rt[2][0], self.rt[2][1]),
+                4 => self.rt[2][2] as i32 as u32,
+                5 => self.tr[0] as u32,
+                6 => self.tr[1] as u32,
+                7 => self.tr[2] as u32,
+                8 => pack_i16_pair(self.llm[0][0], self.llm[0][1]),
+                9 => pack_i16_pair(self.llm[0][2], self.llm[1][0]),
+                10 => pack_i16_pair(self.llm[1][1], self.llm[1][2]),
+                11 => pack_i16_pair(self.llm[2][0], self.llm[2][1]),
+                12 => self.llm[2][2] as i32 as u32,
+                13 => self.bk[0] as u32,
+                14 => self.bk[1] as u32,
+                15 => self.bk[2] as u32,
+                16 => pack_i16_pair(self.lcm[0][0], self.lcm[0][1]),
+                17 => pack_i16_pair(self.lcm[0][2], self.lcm[1][0]),
+                18 => pack_i16_pair(self.lcm[1][1], self.lcm[1][2]),
+                19 => pack_i16_pair(self.lcm[2][0], self.lcm[2][1]),
+                20 => self.lcm[2][2] as i32 as u32,
+                21 => self.fc[0] as u32,
+                22 => self.fc[1] as u32,
+                23 => self.fc[2] as u32,
+                24 => self.ofx as u32,
+                25 => self.ofy as u32,
+                26 => (self.h as i16) as i32 as u32,
+                27 => self.dqa as i32 as u32,
+                28 => self.dqb as u32,
+                29 => self.zsf3 as i32 as u32,
+                30 => self.zsf4 as i32 as u32,
+                31 => self.flag,
+                _ => unreachable!(),
+            }
+        }
+
+        fn write_ctrl(&mut self, reg: u8, value: u32) {
+            match reg & 31 {
+                0 => {
+                    let (a, b) = unpack_i16_pair(value);
+                    self.rt[0][0] = a;
+                    self.rt[0][1] = b;
+                }
+                1 => {
+                    let (a, b) = unpack_i16_pair(value);
+                    self.rt[0][2] = a;
+                    self.rt[1][0] = b;
+                }
+                2 => {
+                    let (a, b) = unpack_i16_pair(value);
+                    self.rt[1][1] = a;
+                    self.rt[1][2] = b;
+                }
+                3 => {
+                    let (a, b) = unpack_i16_pair(value);
+                    self.rt[2][0] = a;
+                    self.rt[2][1] = b;
+                }
+                4 => self.rt[2][2] = value as i16,
+                5 => self.tr[0] = value as i32,
+                6 => self.tr[1] = value as i32,
+                7 => self.tr[2] = value as i32,
+                8 => {
+                    let (a, b) = unpack_i16_pair(value);
+                    self.llm[0][0] = a;
+                    self.llm[0][1] = b;
+                }
+                9 => {
+                    let (a, b) = unpack_i16_pair(value);
+                    self.llm[0][2] = a;
+                    self.llm[1][0] = b;
+                }
+                10 => {
+                    let (a, b) = unpack_i16_pair(value);
+                    self.llm[1][1] = a;
+                    self.llm[1][2] = b;
+                }
+                11 => {
+                    let (a, b) = unpack_i16_pair(value);
+                    self.llm[2][0] = a;
+                    self.llm[2][1] = b;
+                }
+                12 => self.llm[2][2] = value as i16,
+                13 => self.bk[0] = value as i32,
+                14 => self.bk[1] = value as i32,
+                15 => self.bk[2] = value as i32,
+                16 => {
+                    let (a, b) = unpack_i16_pair(value);
+                    self.lcm[0][0] = a;
+                    self.lcm[0][1] = b;
+                }
+                17 => {
+                    let (a, b) = unpack_i16_pair(value);
+                    self.lcm[0][2] = a;
+                    self.lcm[1][0] = b;
+                }
+                18 => {
+                    let (a, b) = unpack_i16_pair(value);
+                    self.lcm[1][1] = a;
+                    self.lcm[1][2] = b;
+                }
+                19 => {
+                    let (a, b) = unpack_i16_pair(value);
+                    self.lcm[2][0] = a;
+                    self.lcm[2][1] = b;
+                }
+                20 => self.lcm[2][2] = value as i16,
+                21 => self.fc[0] = value as i32,
+                22 => self.fc[1] = value as i32,
+                23 => self.fc[2] = value as i32,
+                24 => self.ofx = value as i32,
+                25 => self.ofy = value as i32,
+                26 => self.h = value as u16,
+                27 => self.dqa = value as i16,
+                28 => self.dqb = value as i32,
+                29 => self.zsf3 = value as i16,
+                30 => self.zsf4 = value as i16,
+                31 => {
+                    self.flag = value & 0x7FFF_F000;
+                    self.update_flag_bit31();
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        fn execute(&mut self, opcode: u32) -> u32 {
+            let sf = if (opcode & (1 << 19)) != 0 { 12u32 } else { 0u32 };
+            let lm = (opcode & (1 << 10)) != 0;
+            let cmd = opcode & 0x3F;
+
+            self.flag = 0;
+
+            let cycles = match cmd {
+                0x01 => {
+                    self.rtps_single(0, sf, lm, true);
+                    15
+                }
+                0x06 => {
+                    self.nclip();
+                    8
+                }
+                0x0C => {
+                    self.op(sf, lm);
+                    6
+                }
+                0x10 => {
+                    self.dpcs(sf, lm, false);
+                    8
+                }
+                0x11 => {
+                    self.intpl(sf, lm);
+                    8
+                }
+                0x12 => {
+                    let mx = ((opcode >> 17) & 3) as u8;
+                    let v = ((opcode >> 15) & 3) as u8;
+                    let cv = ((opcode >> 13) & 3) as u8;
+                    self.mvmva(sf, mx, v, cv, lm);
+                    8
+                }
+                0x13 => {
+                    self.ncds_single(0, sf, lm);
+                    19
+                }
+                0x14 => {
+                    self.cdp(sf, lm);
+                    13
+                }
+                0x16 => {
+                    self.ncds_single(0, sf, lm);
+                    self.ncds_single(1, sf, lm);
+                    self.ncds_single(2, sf, lm);
+                    44
+                }
+                0x1B => {
+                    self.nccs_single(0, sf, lm);
+                    17
+                }
+                0x1C => {
+                    self.cc(sf, lm);
+                    11
+                }
+                0x1E => {
+                    self.ncs_single(0, sf, lm);
+                    14
+                }
+                0x20 => {
+                    self.ncs_single(0, sf, lm);
+                    self.ncs_single(1, sf, lm);
+                    self.ncs_single(2, sf, lm);
+                    30
+                }
+                0x28 => {
+                    self.sqr(sf, lm);
+                    5
+                }
+                0x29 => {
+                    self.dcpl(sf, lm);
+                    8
+                }
+                0x2A => {
+                    self.dpcs(sf, lm, true);
+                    self.dpcs(sf, lm, true);
+                    self.dpcs(sf, lm, true);
+                    17
+                }
+                0x2D => {
+                    self.avsz3();
+                    5
+                }
+                0x2E => {
+                    self.avsz4();
+                    6
+                }
+                0x30 => {
+                    self.rtps_single(0, sf, lm, false);
+                    self.rtps_single(1, sf, lm, false);
+                    self.rtps_single(2, sf, lm, true);
+                    23
+                }
+                0x3D => {
+                    self.gpf(sf, lm);
+                    5
+                }
+                0x3E => {
+                    self.gpl(sf, lm);
+                    5
+                }
+                0x3F => {
+                    self.nccs_single(0, sf, lm);
+                    self.nccs_single(1, sf, lm);
+                    self.nccs_single(2, sf, lm);
+                    39
+                }
+                _ => 1,
+            };
+
+            self.update_flag_bit31();
+            cycles
+        }
+
+        fn update_flag_bit31(&mut self) {
+            if (self.flag & FLAG_ERROR_MASK) != 0 {
+                self.flag |= 1 << 31;
+            }
+        }
+
+        fn check_mac123(&mut self, idx: usize, val: i64) -> i64 {
+            if val > REF_MAC44_MAX {
+                self.flag |= 1 << (30 - idx);
+            } else if val < REF_MAC44_MIN {
+                self.flag |= 1 << (27 - idx);
+            }
+            (val << 20) >> 20
+        }
+
+        fn set_mac0(&mut self, val: i64) -> i64 {
+            if val > i64::from(i32::MAX) {
+                self.flag |= 1 << 16;
+            } else if val < i64::from(i32::MIN) {
+                self.flag |= 1 << 15;
+            }
+            self.mac[0] = val as i32;
+            val
+        }
+
+        fn set_mac123(&mut self, idx: usize, val: i64, sf: u32) -> i64 {
+            let wrapped = self.check_mac123(idx, val);
+            let mac = (wrapped >> sf) as i32;
+            self.mac[idx + 1] = mac;
+            i64::from(mac)
+        }
+
+        fn set_ir123(&mut self, idx: usize, val: i64, lm: bool) {
+            let min = if lm { 0 } else { -0x8000 };
+            let clamped = if val < min {
+                self.flag |= 1 << (24 - idx);
+                min
+            } else if val > 0x7FFF {
+                self.flag |= 1 << (24 - idx);
+                0x7FFF
+            } else {
+                val
+            };
+            self.ir[idx + 1] = clamped as i16;
+        }
+
+        fn set_ir0(&mut self, val: i64) {
+            let clamped = if val < 0 {
+                self.flag |= 1 << 12;
+                0
+            } else if val > 0x1000 {
+                self.flag |= 1 << 12;
+                0x1000
+            } else {
+                val
+            };
+            self.ir[0] = clamped as i16;
+        }
+
+        fn clamp_u16_z(&mut self, val: i64) -> u16 {
+            if val < 0 {
+                self.flag |= 1 << 18;
+                0
+            } else if val > 0xFFFF {
+                self.flag |= 1 << 18;
+                0xFFFF
+            } else {
+                val as u16
+            }
+        }
+
+        fn push_sz(&mut self, val: i64) -> u16 {
+            let clamped = self.clamp_u16_z(val);
+            self.sz[0] = self.sz[1];
+            self.sz[1] = self.sz[2];
+            self.sz[2] = self.sz[3];
+            self.sz[3] = clamped;
+            clamped
+        }
+
+        fn push_sxy_clamped(&mut self, sx: i64, sy: i64) {
+            let cx = if sx < -0x400 {
+                self.flag |= 1 << 14;
+                -0x400
+            } else if sx > 0x3FF {
+                self.flag |= 1 << 14;
+                0x3FF
+            } else {
+                sx as i16
+            };
+            let cy = if sy < -0x400 {
+                self.flag |= 1 << 13;
+                -0x400
+            } else if sy > 0x3FF {
+                self.flag |= 1 << 13;
+                0x3FF
+            } else {
+                sy as i16
+            };
+            self.push_sxy(cx, cy);
+        }
+
+        fn push_sxy(&mut self, sx: i16, sy: i16) {
+            self.sxy[0] = self.sxy[1];
+            self.sxy[1] = self.sxy[2];
+            self.sxy[2] = [sx, sy];
+        }
+
+        fn push_color_from_mac(&mut self) {
+            let r = self.clamp_color(0, i64::from(self.mac[1]) >> 4);
+            let g = self.clamp_color(1, i64::from(self.mac[2]) >> 4);
+            let b = self.clamp_color(2, i64::from(self.mac[3]) >> 4);
+            self.rgb[0] = self.rgb[1];
+            self.rgb[1] = self.rgb[2];
+            self.rgb[2] = [r, g, b, self.rgbc[3]];
+        }
+
+        fn clamp_color(&mut self, idx: usize, val: i64) -> u8 {
+            if val < 0 {
+                self.flag |= 1 << (21 - idx);
+                0
+            } else if val > 0xFF {
+                self.flag |= 1 << (21 - idx);
+                0xFF
+            } else {
+                val as u8
+            }
+        }
+
+        fn unr_divide(&mut self, h: u16, sz3: u16) -> u32 {
+            let h32 = u32::from(h);
+            let z32 = u32::from(sz3);
+            if h32 < z32 * 2 {
+                let z = sz3.leading_zeros();
+                let n = u64::from(h32 << z);
+                let mut d = u64::from(z32 << z);
+                let idx = ((d - 0x7FC0) >> 7) as usize;
+                let u = u64::from(UNR_TABLE[idx]) + 0x101;
+                d = (0x200_0080u64.wrapping_sub(d * u)) >> 8;
+                d = (0x000_0080u64 + (d * u)) >> 8;
+                let res = ((n * d) + 0x8000) >> 16;
+                res.min(0x1_FFFF) as u32
+            } else {
+                self.flag |= 1 << 17;
+                0x1_FFFF
+            }
+        }
+
+        fn mac_row(&mut self, idx: usize, tx: i32, m: [i16; 3], v: [i16; 3]) -> i64 {
+            let mut acc = (i64::from(tx)) << 12;
+            acc = self.check_mac123(idx, acc + i64::from(m[0]) * i64::from(v[0]));
+            acc = self.check_mac123(idx, acc + i64::from(m[1]) * i64::from(v[1]));
+            self.check_mac123(idx, acc + i64::from(m[2]) * i64::from(v[2]))
+        }
+
+        fn interpolate_far_color(&mut self, sf: u32, lm: bool) {
+            let ir0 = i64::from(self.ir[0]);
+            for i in 0..3 {
+                let base = i64::from(self.mac[i + 1]);
+                let fc = i64::from(self.fc[i]) << 12;
+                let diff = self.set_mac123(i, fc - base, sf);
+                self.set_ir123(i, diff, false);
+                let res = self.set_mac123(i, i64::from(self.ir[i + 1]) * ir0 + base, sf);
+                self.set_ir123(i, res, lm);
+            }
+        }
+
+        fn rtps_single(&mut self, v_idx: usize, sf: u32, lm: bool, calc_dq: bool) {
+            let v = self.v[v_idx];
+            let mut raw_z = 0i64;
+            for i in 0..3 {
+                let raw = self.mac_row(i, self.tr[i], self.rt[i], v);
+                let mac = (raw >> sf) as i32;
+                self.mac[i + 1] = mac;
+                if i < 2 {
+                    self.set_ir123(i, i64::from(mac), lm);
+                } else {
+                    raw_z = raw;
+                    let flag_val = raw >> 12;
+                    if !(-0x8000..=0x7FFF).contains(&flag_val) {
+                        self.flag |= 1 << 22;
+                    }
+                    let min = if lm { 0 } else { -0x8000 };
+                    self.ir[3] = i64::from(mac).clamp(min, 0x7FFF) as i16;
+                }
+            }
+
+            let sz3 = self.push_sz(raw_z >> 12);
+            let div = i64::from(self.unr_divide(self.h, sz3));
+
+            let sx_mac = self.set_mac0(div * i64::from(self.ir[1]) + i64::from(self.ofx));
+            let sy_mac = self.set_mac0(div * i64::from(self.ir[2]) + i64::from(self.ofy));
+            self.push_sxy_clamped(sx_mac >> 16, sy_mac >> 16);
+
+            if calc_dq {
+                let dq_mac = self.set_mac0(div * i64::from(self.dqa) + i64::from(self.dqb));
+                self.set_ir0(dq_mac >> 12);
+            }
+        }
+
+        fn nclip(&mut self) {
+            let sx0 = i64::from(self.sxy[0][0]);
+            let sy0 = i64::from(self.sxy[0][1]);
+            let sx1 = i64::from(self.sxy[1][0]);
+            let sy1 = i64::from(self.sxy[1][1]);
+            let sx2 = i64::from(self.sxy[2][0]);
+            let sy2 = i64::from(self.sxy[2][1]);
+            let val = sx0 * sy1 + sx1 * sy2 + sx2 * sy0 - sx0 * sy2 - sx1 * sy0 - sx2 * sy1;
+            self.set_mac0(val);
+        }
+
+        fn avsz3(&mut self) {
+            let sum = i64::from(self.sz[1]) + i64::from(self.sz[2]) + i64::from(self.sz[3]);
+            let mac0 = self.set_mac0(i64::from(self.zsf3) * sum);
+            self.otz = self.clamp_u16_z(mac0 >> 12);
+        }
+
+        fn avsz4(&mut self) {
+            let sum = i64::from(self.sz[0])
+                + i64::from(self.sz[1])
+                + i64::from(self.sz[2])
+                + i64::from(self.sz[3]);
+            let mac0 = self.set_mac0(i64::from(self.zsf4) * sum);
+            self.otz = self.clamp_u16_z(mac0 >> 12);
+        }
+
+        fn mvmva(&mut self, sf: u32, mx: u8, v_sel: u8, cv: u8, lm: bool) {
+            let matrix: [[i16; 3]; 3] = match mx {
+                0 => self.rt,
+                1 => self.llm,
+                2 => self.lcm,
+                _ => {
+                    let r16 = (i16::from(self.rgbc[0])) << 4;
+                    [
+                        [-r16, r16, self.ir[0]],
+                        [self.rt[0][2], self.rt[0][2], self.rt[0][2]],
+                        [self.rt[1][1], self.rt[1][1], self.rt[1][1]],
+                    ]
+                }
+            };
+
+            let vec: [i16; 3] = match v_sel {
+                0 => self.v[0],
+                1 => self.v[1],
+                2 => self.v[2],
+                _ => [self.ir[1], self.ir[2], self.ir[3]],
+            };
+
+            if cv == 2 {
+                for i in 0..3 {
+                    let first = self.check_mac123(
+                        i,
+                        (i64::from(self.fc[i]) << 12) + i64::from(matrix[i][0]) * i64::from(vec[0]),
+                    );
+                    let first_shifted = first >> sf;
+                    if !(-0x8000..=0x7FFF).contains(&first_shifted) {
+                        self.flag |= 1 << (24 - i);
+                    }
+
+                    let tail = self.check_mac123(
+                        i,
+                        i64::from(matrix[i][1]) * i64::from(vec[1])
+                            + i64::from(matrix[i][2]) * i64::from(vec[2]),
+                    );
+                    let mac = (tail >> sf) as i32;
+                    self.mac[i + 1] = mac;
+                    self.set_ir123(i, i64::from(mac), lm);
+                }
+                return;
+            }
+
+            let tx = match cv {
+                0 => self.tr,
+                1 => self.bk,
+                _ => [0, 0, 0],
+            };
+
+            for i in 0..3 {
+                let raw = self.mac_row(i, tx[i], matrix[i], vec);
+                let mac = (raw >> sf) as i32;
+                self.mac[i + 1] = mac;
+                self.set_ir123(i, i64::from(mac), lm);
+            }
+        }
+
+        fn op(&mut self, sf: u32, lm: bool) {
+            let d1 = i64::from(self.rt[0][0]);
+            let d2 = i64::from(self.rt[1][1]);
+            let d3 = i64::from(self.rt[2][2]);
+            let ir1 = i64::from(self.ir[1]);
+            let ir2 = i64::from(self.ir[2]);
+            let ir3 = i64::from(self.ir[3]);
+
+            let m1 = self.set_mac123(0, ir3 * d2 - ir2 * d3, sf);
+            let m2 = self.set_mac123(1, ir1 * d3 - ir3 * d1, sf);
+            let m3 = self.set_mac123(2, ir2 * d1 - ir1 * d2, sf);
+            self.set_ir123(0, m1, lm);
+            self.set_ir123(1, m2, lm);
+            self.set_ir123(2, m3, lm);
+        }
+
+        fn sqr(&mut self, sf: u32, lm: bool) {
+            for i in 0..3 {
+                let v = i64::from(self.ir[i + 1]);
+                let res = self.set_mac123(i, v * v, sf);
+                self.set_ir123(i, res, lm);
+            }
+        }
+
+        fn dpcs(&mut self, sf: u32, lm: bool, use_fifo: bool) {
+            let src = if use_fifo { self.rgb[0] } else { self.rgbc };
+            for i in 0..3 {
+                self.mac[i + 1] = i32::from(src[i]) << 16;
+            }
+            self.interpolate_far_color(sf, lm);
+            self.push_color_from_mac();
+        }
+
+        fn intpl(&mut self, sf: u32, lm: bool) {
+            for i in 0..3 {
+                self.mac[i + 1] = i32::from(self.ir[i + 1]) << 12;
+            }
+            self.interpolate_far_color(sf, lm);
+            self.push_color_from_mac();
+        }
+
+        fn dcpl(&mut self, sf: u32, lm: bool) {
+            for i in 0..3 {
+                let prod = (i64::from(self.rgbc[i]) * i64::from(self.ir[i + 1])) << 4;
+                self.set_mac123(i, prod, 0);
+            }
+            self.interpolate_far_color(sf, lm);
+            self.push_color_from_mac();
+        }
+
+        fn ncs_single(&mut self, v_idx: usize, sf: u32, lm: bool) {
+            let v = self.v[v_idx];
+            for i in 0..3 {
+                let raw = self.mac_row(i, 0, self.llm[i], v);
+                let mac = (raw >> sf) as i32;
+                self.mac[i + 1] = mac;
+                self.set_ir123(i, i64::from(mac), lm);
+            }
+            let ir_vec = [self.ir[1], self.ir[2], self.ir[3]];
+            for i in 0..3 {
+                let raw = self.mac_row(i, self.bk[i], self.lcm[i], ir_vec);
+                let mac = (raw >> sf) as i32;
+                self.mac[i + 1] = mac;
+                self.set_ir123(i, i64::from(mac), lm);
+            }
+            self.push_color_from_mac();
+        }
+
+        fn nccs_single(&mut self, v_idx: usize, sf: u32, lm: bool) {
+            let v = self.v[v_idx];
+            for i in 0..3 {
+                let raw = self.mac_row(i, 0, self.llm[i], v);
+                let mac = (raw >> sf) as i32;
+                self.mac[i + 1] = mac;
+                self.set_ir123(i, i64::from(mac), lm);
+            }
+            self.cc(sf, lm);
+        }
+
+        fn ncds_single(&mut self, v_idx: usize, sf: u32, lm: bool) {
+            let v = self.v[v_idx];
+            for i in 0..3 {
+                let raw = self.mac_row(i, 0, self.llm[i], v);
+                let mac = (raw >> sf) as i32;
+                self.mac[i + 1] = mac;
+                self.set_ir123(i, i64::from(mac), lm);
+            }
+            self.cdp(sf, lm);
+        }
+
+        fn cc(&mut self, sf: u32, lm: bool) {
+            let ir_vec = [self.ir[1], self.ir[2], self.ir[3]];
+            for i in 0..3 {
+                let raw = self.mac_row(i, self.bk[i], self.lcm[i], ir_vec);
+                let mac = (raw >> sf) as i32;
+                self.mac[i + 1] = mac;
+                self.set_ir123(i, i64::from(mac), lm);
+            }
+            for i in 0..3 {
+                let prod = (i64::from(self.rgbc[i]) * i64::from(self.ir[i + 1])) << 4;
+                let mac = self.set_mac123(i, prod, sf);
+                self.set_ir123(i, mac, lm);
+            }
+            self.push_color_from_mac();
+        }
+
+        fn cdp(&mut self, sf: u32, lm: bool) {
+            let ir_vec = [self.ir[1], self.ir[2], self.ir[3]];
+            for i in 0..3 {
+                let raw = self.mac_row(i, self.bk[i], self.lcm[i], ir_vec);
+                let mac = (raw >> sf) as i32;
+                self.mac[i + 1] = mac;
+                self.set_ir123(i, i64::from(mac), lm);
+            }
+            for i in 0..3 {
+                let prod = (i64::from(self.rgbc[i]) * i64::from(self.ir[i + 1])) << 4;
+                self.set_mac123(i, prod, 0);
+            }
+            self.interpolate_far_color(sf, lm);
+            self.push_color_from_mac();
+        }
+
+        fn gpf(&mut self, sf: u32, lm: bool) {
+            let ir0 = i64::from(self.ir[0]);
+            for i in 0..3 {
+                let res = self.set_mac123(i, i64::from(self.ir[i + 1]) * ir0, sf);
+                self.set_ir123(i, res, lm);
+            }
+            self.push_color_from_mac();
+        }
+
+        fn gpl(&mut self, sf: u32, lm: bool) {
+            let ir0 = i64::from(self.ir[0]);
+            for i in 0..3 {
+                let base = i64::from(self.mac[i + 1]) << sf;
+                let res = self.set_mac123(i, i64::from(self.ir[i + 1]) * ir0 + base, sf);
+                self.set_ir123(i, res, lm);
+            }
+            self.push_color_from_mac();
+        }
+    }
+
+    struct XorShift64(u64);
+    impl XorShift64 {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn next_u32(&mut self) -> u32 {
+            self.next() as u32
+        }
+    }
+
+    fn save_bytes<T: forge_state::Stateful>(v: &mut T) -> Vec<u8> {
+        let mut io = forge_state::StateIo::save();
+        v.state(&mut io);
+        io.into_bytes()
+    }
+
+    fn assert_gte_eq(opt: &mut Gte, ref_g: &mut RefGte, context: &str) {
+        for r in 0..32u8 {
+            assert_eq!(opt.read_data(r), ref_g.read_data(r), "{context}: data reg {r} mismatch");
+            assert_eq!(opt.read_ctrl(r), ref_g.read_ctrl(r), "{context}: ctrl reg {r} mismatch");
+        }
+        assert_eq!(save_bytes(opt), save_bytes(ref_g), "{context}: savestate mismatch");
+    }
+
+    #[test]
+    fn unr_divide_matches_reference_exhaustively_for_all_sz3() {
+        let mut rng = XorShift64(0x1234_5678_9ABC_DEF0);
+        let mut opt = Gte::new();
+        let mut ref_g = RefGte::new();
+
+        for sz3 in 0..=u16::MAX {
+            let z2 = u32::from(sz3) * 2;
+            let candidates = [
+                0u16,
+                1,
+                sz3,
+                z2.saturating_sub(1).min(0xFFFF) as u16,
+                z2.min(0xFFFF) as u16,
+                0xFE3F,
+                0xFFFF,
+                rng.next_u32() as u16,
+            ];
+            for h in candidates {
+                opt.flag = 0;
+                ref_g.flag = 0;
+                let a = opt.unr_divide(h, sz3);
+                let b = ref_g.unr_divide(h, sz3);
+                assert_eq!(a, b, "unr_divide({h:#x}, {sz3:#x}) result mismatch");
+                assert_eq!(opt.flag, ref_g.flag, "unr_divide({h:#x}, {sz3:#x}) flag mismatch");
+            }
+        }
+    }
+
+    #[test]
+    fn gte_all_commands_and_edge_overflows_match_reference() {
+        let mut rng = XorShift64(0xC0FF_EE12_3456_789A);
+        let mut opt = Gte::new();
+        let mut ref_g = RefGte::new();
+
+        const CMDS: [u32; 23] = [
+            0x01, 0x06, 0x0C, 0x10, 0x11, 0x12, 0x13, 0x14, 0x16, 0x1B, 0x1C, 0x1E, 0x20, 0x28,
+            0x29, 0x2A, 0x2D, 0x2E, 0x30, 0x3D, 0x3E, 0x3F, 0x00,
+        ];
+
+        const EXTREME_I32: [u32; 12] = [
+            0,
+            1,
+            0xFFFF_FFFF,
+            0x7FFF_FFFF,
+            0x8000_0000,
+            0x7FF3_FFFF,
+            0x7FF4_0000,
+            (-0x7FF4_0000i32) as u32,
+            (-0x7FF4_0001i32) as u32,
+            0x7FFF_0000,
+            0x8000_8000,
+            0x0001_0000,
+        ];
+
+        let mut seen_flags = 0u32;
+
+        // Pass 1: randomized registers across all commands and (sf, lm) modes.
+        for iter in 0..400u32 {
+            let extreme = (iter & 3) == 0;
+            for r in 0..32u8 {
+                let val = if extreme {
+                    EXTREME_I32[rng.next() as usize % EXTREME_I32.len()]
+                } else {
+                    rng.next_u32()
+                };
+                opt.write_data(r, val);
+                ref_g.write_data(r, val);
+            }
+            for r in 0..32u8 {
+                let val = if extreme {
+                    EXTREME_I32[rng.next() as usize % EXTREME_I32.len()]
+                } else {
+                    rng.next_u32()
+                };
+                opt.write_ctrl(r, val);
+                ref_g.write_ctrl(r, val);
+            }
+            assert_gte_eq(&mut opt, &mut ref_g, "after reg writes");
+
+            let cmd = CMDS[iter as usize % CMDS.len()];
+            let sf_bit = ((iter >> 1) & 1) << 19;
+            let lm_bit = ((iter >> 2) & 1) << 10;
+            let extra = if cmd == 0x12 { (rng.next_u32() & 0x3F) << 13 } else { 0 };
+            let opcode = 0x4A00_0000 | sf_bit | lm_bit | extra | cmd;
+
+            let c_opt = opt.execute(opcode);
+            let c_ref = ref_g.execute(opcode);
+            assert_eq!(c_opt, c_ref, "opcode {opcode:#010x}: cycle count mismatch");
+            seen_flags |= opt.read_ctrl(31);
+            assert_gte_eq(&mut opt, &mut ref_g, "after execute");
+        }
+
+        // Pass 2: exhaustive MVMVA (mx, v, cv, sf, lm) combinations with extreme TR/BK/FC values.
+        for mx in 0..4u32 {
+            for v_sel in 0..4u32 {
+                for cv in 0..4u32 {
+                    for sf_bit in [0u32, 1 << 19] {
+                        for lm_bit in [0u32, 1 << 10] {
+                            for r in 0..32u8 {
+                                let v = if (rng.next() & 1) == 0 {
+                                    EXTREME_I32[rng.next() as usize % EXTREME_I32.len()]
+                                } else {
+                                    rng.next_u32()
+                                };
+                                opt.write_data(r, v);
+                                ref_g.write_data(r, v);
+                                let c = if (rng.next() & 1) == 0 {
+                                    EXTREME_I32[rng.next() as usize % EXTREME_I32.len()]
+                                } else {
+                                    rng.next_u32()
+                                };
+                                opt.write_ctrl(r, c);
+                                ref_g.write_ctrl(r, c);
+                            }
+                            let opcode = 0x4A00_0000
+                                | sf_bit
+                                | lm_bit
+                                | (mx << 17)
+                                | (v_sel << 15)
+                                | (cv << 13)
+                                | 0x12;
+                            assert_eq!(opt.execute(opcode), ref_g.execute(opcode));
+                            seen_flags |= opt.read_ctrl(31);
+                            assert_gte_eq(&mut opt, &mut ref_g, "exhaustive mvmva");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify that our randomized + extreme suite actually exercised every single hardware FLAG bit.
+        assert_eq!(
+            seen_flags, 0xFFFF_F000,
+            "expected all GTE FLAG bits (31..=12) to be exercised, got {seen_flags:#010x}"
+        );
     }
 }
