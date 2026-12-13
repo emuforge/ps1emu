@@ -6,18 +6,23 @@ use std::collections::VecDeque;
 
 use crate::BiosHost;
 use crate::rom::{
-    A0_DISPATCH_PC, B0_DISPATCH_PC, C0_DISPATCH_PC, EXC_HANDLER_PC, EXEC_RET_PC, IDLE_LOOP_PC,
-    KERNEL_EXC_STACK, RAM_A0_TABLE, RAM_B0_TABLE, RAM_C0_06_STUB, RAM_C0_TABLE, RAM_EVCB_ARRAY,
-    RAM_PATCH_SCRATCH, RAM_PCB_SLOT, RAM_SYSINTRP_HEADS, RAM_TCB_ARRAY, RFE_EXIT_PC, ROM_FONT_BASE,
-    ROM_VERSION_STR, TRAP_A0_BASE, TRAP_B0_BASE, TRAP_BOOT, TRAP_C0_BASE, TRAP_EXC_ENTER,
-    TRAP_EXC_NEXT, TRAP_EXC_RFE, TRAP_EXEC_RET, TRAP_WAIT_EVENT, WAIT_EVENT_PC, jr, lui, nop, ori,
-    stub_addr,
+    A0_DISPATCH_PC, B0_DISPATCH_PC, C0_DISPATCH_PC, DCB_FIRSTFILE_PC, EXC_HANDLER_PC, EXEC_RET_PC,
+    IDLE_LOOP_PC, KERNEL_EXC_STACK, RAM_A0_TABLE, RAM_B0_TABLE, RAM_C0_06_STUB, RAM_C0_TABLE,
+    RAM_DCB_ARRAY, RAM_DCB_STRINGS, RAM_EVCB_ARRAY, RAM_PATCH_SCRATCH, RAM_PCB_SLOT,
+    RAM_SCRATCH_FCB, RAM_SYSINTRP_HEADS, RAM_TCB_ARRAY, RFE_EXIT_PC, ROM_FONT_BASE,
+    ROM_VERSION_STR, TRAP_A0_BASE, TRAP_B0_BASE, TRAP_BOOT, TRAP_C0_BASE, TRAP_DCB_FIRSTFILE,
+    TRAP_EXC_ENTER, TRAP_EXC_NEXT, TRAP_EXC_RFE, TRAP_EXEC_RET, TRAP_WAIT_EVENT, WAIT_EVENT_PC, jr,
+    lui, nop, ori, stub_addr,
 };
 
 /// Size of a single Thread Control Block (`TCB`) in Main RAM.
 const TCB_SIZE: u32 = 0xC0;
 /// Size of a single Event Control Block (`EvCB`) in Main RAM.
 const EVCB_SIZE: u32 = 0x1C;
+/// Size of a single Device Control Block (`DCB`) in Main RAM.
+const DCB_SIZE: u32 = 0x50;
+/// Number of Device Control Block slots in the kernel DCB table.
+const DCB_COUNT: u32 = 10;
 
 /// Event status: slot free.
 const EV_FREE: u32 = 0x0000;
@@ -377,6 +382,37 @@ impl KernelState {
         write_ram32(ram, 0x8000_0114, self.num_tcb * TCB_SIZE);
         write_ram32(ram, 0x8000_0120, RAM_EVCB_ARRAY);
         write_ram32(ram, 0x8000_0124, self.num_evcb * EVCB_SIZE);
+        write_ram32(ram, 0x8000_0150, RAM_DCB_ARRAY);
+        write_ram32(ram, 0x8000_0154, DCB_COUNT * DCB_SIZE);
+
+        // Populate standard built-in Device Control Blocks (`tty`, `cdrom`, `bu`) at RAM_DCB_ARRAY
+        // so PsyQ `libmcrd` and other SDK wrappers scanning `0x8000_0150` find and hook them.
+        let mut str_cursor = RAM_DCB_STRINGS;
+        let mut write_cstr_ram = |ram: &mut [u8], s: &[u8]| -> u32 {
+            let start = str_cursor;
+            for &b in s {
+                write_ram8(ram, str_cursor, b);
+                str_cursor += 1;
+            }
+            write_ram8(ram, str_cursor, 0);
+            str_cursor = (str_cursor + 4) & !3;
+            start
+        };
+        let devices: [(&[u8], u32, u32, &[u8]); 3] = [
+            (b"tty", 0x0003, 1, b"CONSOLE"),
+            (b"cdrom", 0x0014, 0x0800, b"CD-ROM"),
+            (b"bu", 0x0014, 0x0080, b"MEMORY CARD"),
+        ];
+        for (idx, (name, flags, blk, desc)) in devices.iter().enumerate() {
+            let dcb = RAM_DCB_ARRAY + (idx as u32) * DCB_SIZE;
+            let name_ptr = write_cstr_ram(ram, name);
+            let desc_ptr = write_cstr_ram(ram, desc);
+            write_ram32(ram, dcb, name_ptr);
+            write_ram32(ram, dcb + 0x04, *flags);
+            write_ram32(ram, dcb + 0x08, *blk);
+            write_ram32(ram, dcb + 0x0C, desc_ptr);
+            write_ram32(ram, dcb + 0x34, DCB_FIRSTFILE_PC);
+        }
 
         // Initialize TCB[0] as active (0x4000) and remaining TCBs as free (0x1000).
         for idx in 0..self.num_tcb {
@@ -425,6 +461,13 @@ impl KernelState {
                     regs[16] = s0;
                     regs[2] = 1;
                 }
+                true
+            }
+            TRAP_DCB_FIRSTFILE => {
+                // Called as `dcb->firstfile(fcb, pattern, direntry)`.
+                let pattern_ptr = host.regs()[5];
+                let direntry_ptr = host.regs()[6];
+                self.exec_firstfile(host, pattern_ptr, direntry_ptr);
                 true
             }
             c if (TRAP_A0_BASE..TRAP_A0_BASE + 256).contains(&c) => {
@@ -1635,7 +1678,8 @@ impl KernelState {
             }
             // CdGetStatus()
             0xA6 => host.regs_mut()[2] = 0,
-            // _card_info(chan) / _card_load(chan) (SwCARD events only, async on VBlank)
+            // _card_info(chan) / _card_load(chan) (deliver both HwCARD and SwCARD async on VBlank,
+            // matching retail BIOS where libmcrd waits on HwCARD callbacks for _card_info/_card_load)
             0xAB | 0xAC => {
                 self.card_last_chan = a0;
                 let spec = match Self::card_port(a0) {
@@ -1649,6 +1693,7 @@ impl KernelState {
                     }
                     _ => EV_SPEC_TIMEOUT,
                 };
+                self.queue_card_event(EV_CLASS_HW_CARD, spec);
                 self.queue_card_event(EV_CLASS_SW_CARD, spec);
                 host.regs_mut()[2] = 1;
             }
@@ -2002,14 +2047,27 @@ impl KernelState {
             // firstfile(filename, direntry)
             0x42 => {
                 let pattern = read_cstr(host.ram(), a0);
-                self.dir_entries = enumerate_files(host, &pattern);
-                self.dir_cursor = 0;
-                if let Some(entry) = self.dir_entries.first() {
-                    write_direntry(host.ram_mut(), a1, entry);
-                    self.dir_cursor = 1;
-                    host.regs_mut()[2] = a1;
+                let lower = pattern.to_ascii_lowercase();
+                let dev_name = if lower.starts_with("bu") {
+                    "bu"
+                } else if lower.starts_with("tty") {
+                    "tty"
                 } else {
-                    host.regs_mut()[2] = 0;
+                    "cdrom"
+                };
+                if let Some(patched_fn) = self.find_patched_dcb_firstfile(host.ram(), dev_name) {
+                    // Invoke game/SDK hook as `dcb->firstfile(fcb, pattern, direntry)`.
+                    let ram = host.ram_mut();
+                    for off in (0..0x40u32).step_by(4) {
+                        write_ram32(ram, RAM_SCRATCH_FCB + off, 0);
+                    }
+                    let regs = host.regs_mut();
+                    regs[4] = RAM_SCRATCH_FCB;
+                    regs[5] = a0;
+                    regs[6] = a1;
+                    host.set_pc(patched_fn);
+                } else {
+                    self.exec_firstfile(host, a0, a1);
                 }
             }
             // nextfile(direntry)
@@ -2198,6 +2256,49 @@ impl KernelState {
     // -------------------------------------------------------------------------
     // File I/O (`cdrom:`, `bu00:`, `bu10:`, `tty:`) and Heap Allocator
     // -------------------------------------------------------------------------
+
+    fn find_patched_dcb_firstfile(&self, ram: &[u8], dev_name: &str) -> Option<u32> {
+        let base = read_ram32(ram, 0x8000_0150);
+        let size = read_ram32(ram, 0x8000_0154);
+        if base == 0 || size < DCB_SIZE {
+            return None;
+        }
+        let count = (size / DCB_SIZE).min(32);
+        for idx in 0..count {
+            let dcb = base.wrapping_add(idx * DCB_SIZE);
+            let name_ptr = read_ram32(ram, dcb);
+            if name_ptr == 0 {
+                continue;
+            }
+            if read_cstr(ram, name_ptr).eq_ignore_ascii_case(dev_name) {
+                let fn_ptr = read_ram32(ram, dcb + 0x34);
+                if fn_ptr != 0 && fn_ptr != DCB_FIRSTFILE_PC {
+                    return Some(fn_ptr);
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    fn exec_firstfile<H: BiosHost>(&mut self, host: &mut H, pattern_ptr: u32, direntry_ptr: u32) {
+        let pattern = read_cstr(host.ram(), pattern_ptr);
+        let lower = pattern.to_ascii_lowercase();
+        if lower.starts_with("bu00:") || lower.starts_with("bu10:") {
+            let port = usize::from(lower.starts_with("bu10:"));
+            let spec = if host.memcard_present(port) { EV_SPEC_IOE } else { EV_SPEC_TIMEOUT };
+            self.queue_card_event(EV_CLASS_HW_CARD, spec);
+        }
+        self.dir_entries = enumerate_files(host, &pattern);
+        self.dir_cursor = 0;
+        if let Some(entry) = self.dir_entries.first() {
+            write_direntry(host.ram_mut(), direntry_ptr, entry);
+            self.dir_cursor = 1;
+            host.regs_mut()[2] = direntry_ptr;
+        } else {
+            host.regs_mut()[2] = 0;
+        }
+    }
 
     fn kheap_alloc(&mut self, size: u32) -> u32 {
         let aligned = (size.max(4) + 3) & !3;

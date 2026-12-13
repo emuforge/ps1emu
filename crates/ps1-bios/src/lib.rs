@@ -510,6 +510,12 @@ mod tests {
         assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x51));
         assert_eq!(host.regs[2], 0xBFC6_6000 + 30);
 
+        // Non-space glyphs must have non-zero bitmap rows; space (0x8140) stays blank.
+        let space_off = (0xBFC6_6000u32 - rom::ROM_BASE) as usize;
+        assert!(bios.rom()[space_off..space_off + 30].iter().all(|&b| b == 0));
+        let comma_off = space_off + 30;
+        assert!(bios.rom()[comma_off..comma_off + 30].iter().any(|&b| b != 0));
+
         host.regs[4] = 0x0041; // ASCII out of Shift-JIS range
         assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x51));
         assert_eq!(host.regs[2], 0xFFFF_FFFF);
@@ -579,14 +585,14 @@ mod tests {
         let hw_ioe = open_enable(&mut bios, &mut host, 0xF000_0011, 0x0004);
         let hw_new = open_enable(&mut bios, &mut host, 0xF000_0011, 0x2000);
 
-        // 1. Fresh card: _card_info(0x00) delivers SwCARD NEW on next VBlank, not HwCARD.
+        // 1. Fresh card: _card_info(0x00) delivers both SwCARD and HwCARD NEW on next VBlank.
         host.regs[4] = 0x00;
         assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0xAB));
         assert_eq!(host.regs[2], 1);
         assert_eq!(test_ev(&mut bios, &mut host, sw_new), 0); // async until VBlank
         tick_vblank(&mut bios, &mut host);
         assert_eq!(test_ev(&mut bios, &mut host, sw_new), 1);
-        assert_eq!(test_ev(&mut bios, &mut host, hw_new), 0);
+        assert_eq!(test_ev(&mut bios, &mut host, hw_new), 1);
 
         // 2. _card_write(0x00, 63, buf) clears fresh flag and delivers HwCARD IOE only.
         host.regs[4] = 0x00;

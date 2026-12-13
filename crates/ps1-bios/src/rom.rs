@@ -26,6 +26,8 @@ pub const WAIT_EVENT_PC: u32 = ROM_BASE + 0x0520;
 pub const IDLE_LOOP_PC: u32 = ROM_BASE + 0x0540;
 /// ROM address of the `A(43h) Exec` return trampoline (`0xBFC0_0560`).
 pub const EXEC_RET_PC: u32 = ROM_BASE + 0x0560;
+/// ROM address of the default `DCB->firstfile` trampoline (`0xBFC0_0580`).
+pub const DCB_FIRSTFILE_PC: u32 = ROM_BASE + 0x0580;
 
 /// ROM base address for the 3 x 256 default `A0`/`B0`/`C0` service stubs (`0xBFC1_0000`).
 pub const STUBS_BASE_PC: u32 = ROM_BASE + 0x10000;
@@ -52,6 +54,12 @@ pub const RAM_PCB_SLOT: u32 = 0x8000_0E20;
 pub const RAM_TCB_ARRAY: u32 = 0x8000_1000;
 /// Main RAM base address of the `EvCB` array (`0x1C` bytes per event).
 pub const RAM_EVCB_ARRAY: u32 = 0x8000_2000;
+/// Main RAM base address of the `DCB` device control block array (`0x50` bytes per device).
+pub const RAM_DCB_ARRAY: u32 = 0x8000_3000;
+/// Main RAM string table for built-in DCB device names and descriptions.
+pub const RAM_DCB_STRINGS: u32 = 0x8000_3380;
+/// Main RAM scratch `FCB` passed to patched `dcb->firstfile` hooks.
+pub const RAM_SCRATCH_FCB: u32 = 0x8000_3400;
 /// Main RAM stub address for `C(06h) ExceptionHandler` (provides safe kernel-RAM
 /// target metadata at `+0x70/+0x74` for SDK patchers inspecting `GetC0Table()[0x06]`).
 pub const RAM_C0_06_STUB: u32 = 0x8000_6000;
@@ -75,6 +83,8 @@ pub const TRAP_EXC_RFE: u32 = 0xE_0004;
 pub const TRAP_WAIT_EVENT: u32 = 0xE_0005;
 /// Return trampoline for `A(43h) Exec`: restores saved caller registers from `headerbuf`.
 pub const TRAP_EXEC_RET: u32 = 0xE_0006;
+/// Default `DCB->firstfile(fcb, pattern, direntry)` trap invoked by patched DCB wrappers.
+pub const TRAP_DCB_FIRSTFILE: u32 = 0xE_0007;
 
 /// Base trap code for `A0` services (`0xE_1000 + fn_idx`).
 pub const TRAP_A0_BASE: u32 = 0xE_1000;
@@ -251,6 +261,9 @@ pub fn build_rom(rom: &mut [u8; BIOS_ROM_BYTES]) {
     // 0xBFC0_0560: Return trampoline for `A(43h) Exec` when a child executable returns via `jr $ra`.
     emit_words(rom, 0x0560, &[break_trap(TRAP_EXEC_RET), jr(31), nop()]);
 
+    // 0xBFC0_0580: Default `DCB->firstfile` handler stub (`break; jr $ra; nop`).
+    emit_words(rom, 0x0580, &[break_trap(TRAP_DCB_FIRSTFILE), jr(31), nop()]);
+
     // 0xBFC1_0000: 3 x 256 default service stubs (`break; jr $ra; nop`).
     for (table, base) in [(0u32, TRAP_A0_BASE), (1u32, TRAP_B0_BASE), (2u32, TRAP_C0_BASE)] {
         for fn_idx in 0u32..256 {
@@ -264,31 +277,124 @@ pub fn build_rom(rom: &mut [u8; BIOS_ROM_BYTES]) {
     let v_off = (ROM_VERSION_STR - ROM_BASE) as usize;
     rom[v_off..v_off + version.len()].copy_from_slice(version);
 
-    // 0xBFC6_4000: Simple original 8x15 ASCII bitmap font pattern for Krom2RawAdd.
+    // 0xBFC6_6000..0xBFC7_FF00: Original 15x15 (30 bytes/glyph) Shift-JIS bitmap font for Krom2RawAdd.
     write_original_font(rom);
 }
 
-/// Write a compact original 1-bpp 8x15 bitmap pattern into the BIOS font region so
-/// games reading `Krom2RawAdd` get clean deterministic glyphs without external font data.
+/// Write an original 1-bpp 15x15 (30 bytes/glyph, 2 bytes/row big-endian) bitmap font into
+/// the Shift-JIS BIOS font region (`0xBFC6_6000..0xBFC7_FF00`).
+///
+/// Every non-space glyph has non-zero pixels so games that proportional-trim `Krom2RawAdd`
+/// bitmaps by shifting until a non-zero column appears (such as Castlevania: SOTN) never
+/// spin forever on blank glyphs.
 fn write_original_font(rom: &mut [u8; BIOS_ROM_BYTES]) {
-    // Minimal 5x7 uppercase + digit glyph rows centered inside 8x15 (15 bytes/glyph).
-    const GLYPHS_0_9: [[u8; 7]; 10] = [
-        [0x3C, 0x66, 0x6E, 0x76, 0x66, 0x66, 0x3C], // 0
-        [0x18, 0x38, 0x18, 0x18, 0x18, 0x18, 0x7E], // 1
-        [0x3C, 0x66, 0x06, 0x1C, 0x30, 0x60, 0x7E], // 2
-        [0x3C, 0x66, 0x06, 0x1C, 0x06, 0x66, 0x3C], // 3
-        [0x0C, 0x1C, 0x3C, 0x6C, 0x7E, 0x0C, 0x0C], // 4
-        [0x7E, 0x60, 0x7C, 0x06, 0x06, 0x66, 0x3C], // 5
-        [0x3C, 0x60, 0x7C, 0x66, 0x66, 0x66, 0x3C], // 6
-        [0x7E, 0x06, 0x0C, 0x18, 0x30, 0x30, 0x30], // 7
-        [0x3C, 0x66, 0x66, 0x3C, 0x66, 0x66, 0x3C], // 8
-        [0x3C, 0x66, 0x66, 0x3E, 0x06, 0x0C, 0x38], // 9
+    // Original compact 5x7 glyphs for digits, uppercase, and lowercase ASCII, scaled cleanly
+    // into 15x15 (30 bytes/glyph, rows 1..15).
+    const DIGITS: [[u8; 7]; 10] = [
+        [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E], // 0
+        [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E], // 1
+        [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F], // 2
+        [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E], // 3
+        [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02], // 4
+        [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E], // 5
+        [0x0E, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E], // 6
+        [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08], // 7
+        [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E], // 8
+        [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E], // 9
     ];
-    let base = (ROM_FONT_BASE - ROM_BASE) as usize;
-    for (digit, rows) in GLYPHS_0_9.iter().enumerate() {
-        let g_off = base + (0x10 + digit) * 15;
-        for (y, &bits) in rows.iter().enumerate() {
-            rom[g_off + 4 + y] = bits;
+    const UPPER: [[u8; 7]; 26] = [
+        [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11], // A
+        [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E], // B
+        [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E], // C
+        [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E], // D
+        [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F], // E
+        [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10], // F
+        [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0E], // G
+        [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11], // H
+        [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E], // I
+        [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C], // J
+        [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11], // K
+        [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F], // L
+        [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11], // M
+        [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11], // N
+        [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E], // O
+        [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10], // P
+        [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D], // Q
+        [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11], // R
+        [0x0E, 0x11, 0x10, 0x0E, 0x01, 0x11, 0x0E], // S
+        [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04], // T
+        [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E], // U
+        [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04], // V
+        [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11], // W
+        [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11], // X
+        [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04], // Y
+        [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F], // Z
+    ];
+
+    let write_glyph_5x7 = |rom: &mut [u8; BIOS_ROM_BYTES], off: usize, rows: &[u8; 7]| {
+        if off + 30 > (ROM_VERSION_STR - ROM_BASE) as usize {
+            return;
         }
+        rom[off..off + 30].fill(0);
+        for (y, &bits5) in rows.iter().enumerate() {
+            // Double each bit horizontally into bits 13..4 of a 16-bit big-endian row.
+            let mut row16 = 0u16;
+            for bit in 0..5 {
+                if ((bits5 >> (4 - bit)) & 1) != 0 {
+                    row16 |= 0b11u16 << (12 - bit * 2);
+                }
+            }
+            let bytes = row16.to_be_bytes();
+            let r0 = off + (1 + y * 2) * 2;
+            rom[r0] = bytes[0];
+            rom[r0 + 1] = bytes[1];
+            rom[r0 + 2] = bytes[0];
+            rom[r0 + 3] = bytes[1];
+        }
+    };
+
+    let base = (ROM_FONT_BASE - ROM_BASE) as usize;
+    let limit = ((ROM_VERSION_STR - ROM_BASE) as usize).saturating_sub(30);
+
+    // Fill all 30-byte slots in the Shift-JIS font area with a clean non-empty 15x15 frame
+    // placeholder so no non-space glyph is ever all-zero.
+    let mut off = base;
+    while off <= limit {
+        for y in 0..15usize {
+            let row16: u16 = match y {
+                2 | 12 => 0x3FF8,
+                3..=11 => 0x2008,
+                _ => 0x0000,
+            };
+            let bytes = row16.to_be_bytes();
+            rom[off + y * 2] = bytes[0];
+            rom[off + y * 2 + 1] = bytes[1];
+        }
+        off += 30;
+    }
+
+    // Fullwidth space (Shift-JIS 0x8140, glyph index 0) stays blank.
+    rom[base..base + 30].fill(0);
+
+    // Shift-JIS Charset 2 index helper matching `krom2_raw_add`:
+    // idx = (hi - 0x81) * 188 + (lo - 0x40 - (lo > 0x7F)).
+    let sjis_off = |sjis: u16| -> usize {
+        let hi = (sjis >> 8) as usize;
+        let lo = (sjis & 0xFF) as usize;
+        let col = lo - 0x40 - usize::from(lo > 0x7F);
+        base + ((hi - 0x81) * 188 + col) * 30
+    };
+
+    // Fullwidth digits '0'..'9' (0x824F..=0x8258).
+    for (i, rows) in DIGITS.iter().enumerate() {
+        write_glyph_5x7(rom, sjis_off(0x824F + i as u16), rows);
+    }
+    // Fullwidth uppercase 'A'..'Z' (0x8260..=0x8279).
+    for (i, rows) in UPPER.iter().enumerate() {
+        write_glyph_5x7(rom, sjis_off(0x8260 + i as u16), rows);
+    }
+    // Fullwidth lowercase 'a'..'z' (0x8281..=0x829A) reuse readable uppercase shapes.
+    for (i, rows) in UPPER.iter().enumerate() {
+        write_glyph_5x7(rom, sjis_off(0x8281 + i as u16), rows);
     }
 }
