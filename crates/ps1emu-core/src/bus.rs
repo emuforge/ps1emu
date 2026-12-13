@@ -344,6 +344,9 @@ impl BusState {
                 self.raise_irq(Irq::Dma);
             }
         }
+        if self.spu.irq_armed() {
+            self.catch_up_spu();
+        }
         if self.gpu.take_irq() {
             self.raise_irq(Irq::Gpu);
         }

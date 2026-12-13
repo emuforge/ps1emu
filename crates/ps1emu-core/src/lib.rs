@@ -561,4 +561,53 @@ mod tests {
         assert_eq!(sys.bus.spu.ram()[0x20000], 0xAA);
         assert_eq!(sys.bus.spu.ram()[0x20001], 0x55);
     }
+
+    #[test]
+    fn spu_irq9_fires_mid_frame_for_ping_pong_voice_timers() {
+        let mut sys = System::default();
+        sys.cpu.set_pc(ps1_bios::rom::IDLE_LOOP_PC);
+        // Build a 16-block (256-byte, 448-sample) silent looping ADPCM buffer at 0x1000..0x1100.
+        // Voice 0 plays at 44.1 kHz (pitch 0x1000), crossing 0x1000 and 0x1080 ~3 times per frame.
+        sys.bus.write16(0x1F80_1DA6, 0x0200); // TSA = 0x1000
+        sys.bus.write16(0x1F80_1DAA, 0xC010); // manual write
+        for blk in 0..16u16 {
+            let flags = match blk {
+                0 => 0x06u16,  // loop start + repeat
+                15 => 0x03u16, // loop end + repeat
+                _ => 0x02u16,
+            };
+            sys.bus.write16(0x1F80_1DA8, flags << 8);
+            for _ in 0..7 {
+                sys.bus.write16(0x1F80_1DA8, 0);
+            }
+        }
+        // Start voice 0 at 0x1000, pitch 0x1000, arm IRQ9 at 0x1080.
+        sys.bus.write16(0x1F80_1C04, 0x1000);
+        sys.bus.write16(0x1F80_1C06, 0x0200);
+        sys.bus.write16(0x1F80_1C08, 0x000F);
+        sys.bus.write16(0x1F80_1C0A, 0x0000);
+        sys.bus.write16(0x1F80_1C0E, 0x0200);
+        sys.bus.write16(0x1F80_1DA4, 0x0210); // IRQA = 0x1080
+        sys.bus.write16(0x1F80_1DAA, 0xC040); // SPU enable + unmute + IRQ9 enable
+        sys.bus.write16(0x1F80_1D88, 0x0001); // KON voice 0
+
+        // Run ~1 NTSC frame in small steps, alternating IRQA between 0x1080 and 0x1000 on each IRQ9.
+        let mut irqa = 0x0210u16;
+        let mut irq9_hits = 0u32;
+        for _ in 0..263 {
+            sys.run_cycles(2153);
+            if (sys.bus.i_stat & Irq::Spu.mask()) != 0 {
+                irq9_hits += 1;
+                sys.bus.write32(0x1F80_1070, !u32::from(Irq::Spu.mask()));
+                sys.bus.write16(0x1F80_1DAA, 0xC000); // ack SPU IRQ flag
+                irqa = if irqa == 0x0210 { 0x0200 } else { 0x0210 };
+                sys.bus.write16(0x1F80_1DA4, irqa);
+                sys.bus.write16(0x1F80_1DAA, 0xC040); // re-arm IRQ9
+            }
+        }
+        assert!(
+            irq9_hits >= 3,
+            "expected >=3 mid-frame SPU IRQ9 ping-pong ticks in one NTSC frame, got {irq9_hits}"
+        );
+    }
 }

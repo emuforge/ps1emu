@@ -485,9 +485,17 @@ impl Spu {
 
     /// Push a stereo 44.1 kHz sample from the CD-ROM (CD-DA or XA-ADPCM) into the SPU mixer.
     pub fn push_cd_audio(&mut self, left: i16, right: i16) {
-        if self.cd_audio_fifo.len() < 4096 {
+        // A single 18.9 kHz mono XA-ADPCM sector expands to 9,408 stereo 44.1 kHz frames.
+        if self.cd_audio_fifo.len() < 32_768 {
             self.cd_audio_fifo.push_back((left, right));
         }
+    }
+
+    /// True when SPU IRQ9 is enabled (`SPUCNT.15` + `SPUCNT.6`) and not yet latched,
+    /// so mid-frame SPU catch-up can deliver time-sensitive IRQ9 ticks (e.g. voice timers).
+    #[inline]
+    pub const fn irq_armed(&self) -> bool {
+        (self.spu_cnt & 0x8040) == 0x8040 && !self.irq_flag
     }
 
     /// Check if byte address `addr` hits the SPU IRQ9 address (`IRQA * 8`).
@@ -706,6 +714,7 @@ impl Spu {
                 self.spu_cnt = value;
                 if (value & (1 << 6)) == 0 {
                     self.irq_flag = false;
+                    self.irq_edge = false;
                 }
                 if ((value >> 4) & 3) == 1 {
                     self.drain_manual_fifo();
@@ -724,6 +733,7 @@ impl Spu {
     fn decode_adpcm_block(&mut self, v_idx: usize) {
         let addr = self.voices[v_idx].cur_addr as usize & (SPU_RAM_BYTES - 16);
         self.check_irq(addr as u32);
+        self.check_irq((addr + 8) as u32);
 
         let header = self.ram[addr];
         let flags = self.ram[addr + 1];
@@ -1071,8 +1081,10 @@ impl Spu {
             *slot = self.ram[p * 65536..(p + 1) * 65536].iter().filter(|&&b| b != 0).count();
         }
         let mut s = format!(
-            "spu: cnt=0x{:04X} mvol=({},{}) cdvol=({},{}) rvol=({},{}) rbase=0x{:05X} cd_fifo={} eon=0x{:06X} non=0x{:06X} pmon=0x{:06X} endx=0x{:06X} ram_nz={:?}\n",
+            "spu: cnt=0x{:04X} irqa=0x{:05X} irqf={} mvol=({},{}) cdvol=({},{}) rvol=({},{}) rbase=0x{:05X} cd_fifo={} eon=0x{:06X} non=0x{:06X} pmon=0x{:06X} endx=0x{:06X} ram_nz={:?}\n",
             self.spu_cnt,
+            u32::from(self.irq_addr) << 3,
+            self.irq_flag,
             self.main_vol_left.current,
             self.main_vol_right.current,
             self.cd_vol_left,
@@ -1159,5 +1171,24 @@ mod tests {
         assert_eq!(out.len(), 200); // 100 stereo pairs
         spu.catch_up(768 * 101, &mut out);
         assert_eq!(out.len(), 202); // 1 more stereo pair from remainder
+    }
+
+    #[test]
+    fn cd_audio_fifo_holds_full_18900hz_mono_xa_sector_without_truncation() {
+        let mut spu = Spu::new();
+        spu.write16(0x1AA, 0xC001); // SPU enable, unmute, CD audio enable
+        spu.write16(0x180, 0x3FFF); // main vol L
+        spu.write16(0x182, 0x3FFF); // main vol R
+        spu.write16(0x1B0, 0x7FFF); // CD vol L
+        spu.write16(0x1B2, 0x7FFF); // CD vol R
+        // Push 9,408 samples (18.9 kHz mono XA sector expanded to 44.1 kHz).
+        for i in 0..9_408i16 {
+            spu.push_cd_audio(if i == 9_407 { 16_000 } else { 100 }, 100);
+        }
+        let mut out = Vec::new();
+        spu.catch_up(CYCLES_PER_SAMPLE * 9_408, &mut out);
+        assert_eq!(out.len(), 9_408 * 2);
+        // The final sample (index 9407) must survive instead of being silently dropped.
+        assert!(out[9_407 * 2] > 5_000, "tail XA sample was truncated: {}", out[9_407 * 2]);
     }
 }
