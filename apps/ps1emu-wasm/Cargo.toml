@@ -1,0 +1,21 @@
+[package]
+name = "ps1emu-wasm"
+description = "ps1emu as a WebAssembly core: forge's Wasm adapter over ps1emu's core."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "ps1emu_wasm"
+crate-type = ["cdylib"]
+
+[dependencies]
+forge-wasm.workspace = true
+ps1emu = { path = "../ps1emu", default-features = false, features = ["autofire", "overscan", "ntsc"] }

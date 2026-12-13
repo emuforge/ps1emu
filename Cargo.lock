@@ -729,6 +729,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-wasm"
+version = "0.1.0"
+source = "git+https://github.com/emuforge/forge?rev=ca9eb44292e6daf4ded39697b2b24617327c2b89#ca9eb44292e6daf4ded39697b2b24617327c2b89"
+dependencies = [
+ "forge-app",
+ "log",
+ "serde_json",
+]
+
+[[package]]
 name = "forge-zip"
 version = "0.1.0"
 source = "git+https://github.com/emuforge/forge?rev=ca9eb44292e6daf4ded39697b2b24617327c2b89#ca9eb44292e6daf4ded39697b2b24617327c2b89"
@@ -2023,6 +2033,14 @@ dependencies = [
  "forge-libretro",
  "ps1emu",
  "ps1emu-core",
+]
+
+[[package]]
+name = "ps1emu-wasm"
+version = "0.1.0"
+dependencies = [
+ "forge-wasm",
+ "ps1emu",
 ]
 
 [[package]]
