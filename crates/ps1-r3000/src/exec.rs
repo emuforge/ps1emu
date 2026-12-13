@@ -31,6 +31,7 @@ const FLAG_BRANCH_TAKEN: u32 = 1 << 1;
 const FLAG_IRQ_READY: u32 = 1 << 2;
 const FLAG_IRQ_DIRTY: u32 = 1 << 3;
 const FLAG_SLOW: u32 = 1 << 4;
+const FLAG_NO_CU2: u32 = 1 << 5;
 const FLAG_DELAY_MASK: u32 = FLAG_IN_DELAY | FLAG_BRANCH_TAKEN;
 
 /// Translate a virtual address to physical address without branches.
@@ -112,6 +113,9 @@ impl Cpu {
         if irq_dirty {
             f |= FLAG_IRQ_DIRTY;
         }
+        if !self.cop0.cop2_usable() {
+            f |= FLAG_NO_CU2;
+        }
         f | self.compute_slow_bit(irq_ready, irq_dirty)
     }
 
@@ -136,112 +140,116 @@ impl Cpu {
         let mut load_delay = pack_load_delay(self.load_delay.0, self.load_delay.1);
 
         while cycles < limit {
-            let cur_pc = pc;
-            if (flags & FLAG_SLOW) == 0 && (cur_pc & 3) == 0 && cur_pc < 0xA000_0000 {
-                // Fast path: kernel mode, I-cache enabled, cache not isolated, no pending IRQ.
-                // For KUSEG/KSEG0 (`cur_pc < 0xA000_0000`), `virt_to_phys` is `cur_pc & 0x7FFF_FFFF`.
-                let phys_pc = cur_pc & 0x7FFF_FFFF;
-                let line_idx = ((phys_pc >> 4) & 0xFF) as usize;
-                let word_idx = ((phys_pc >> 2) & 3) as usize;
-                let tag = phys_pc & 0xFFFF_F000;
-
-                let (mut instr, line_dec) = {
-                    let line = &self.icache.lines[line_idx];
-                    if line.tag == tag && line.valid == 0x0F {
-                        (line.decoded[word_idx], line.decoded)
-                    } else if line.tag == tag && (line.valid & (1 << word_idx)) != 0 {
-                        let d = line.decoded[word_idx];
-                        cycles = cycles.wrapping_add(1);
-                        self.exec_one_cold(
-                            bus,
-                            target_cycle,
-                            d,
-                            cur_pc,
-                            &mut pc,
-                            &mut next_pc,
-                            &mut cycles,
-                            &mut limit,
-                            &mut load_delay,
-                            &mut flags,
-                        );
-                        continue;
-                    } else {
-                        let (d, cost) = self.icache.refill_decoded(phys_pc, bus);
-                        if phys_pc >= 0x1F80_1000 && !(0x1FC0_0000..0x1FC8_0000).contains(&phys_pc)
-                        {
-                            cycles = cycles.wrapping_add(u64::from(cost));
-                            limit = target_cycle.min(bus.next_event());
-                            flags |= FLAG_IRQ_DIRTY | FLAG_SLOW;
-                            self.exec_one_cold(
-                                bus,
-                                target_cycle,
-                                d,
-                                cur_pc,
-                                &mut pc,
-                                &mut next_pc,
-                                &mut cycles,
-                                &mut limit,
-                                &mut load_delay,
-                                &mut flags,
-                            );
-                            continue;
-                        }
-                        let refilled = &self.icache.lines[line_idx];
-                        if refilled.valid != 0x0F {
-                            cycles = cycles.wrapping_add(u64::from(cost));
-                            self.exec_one_cold(
-                                bus,
-                                target_cycle,
-                                d,
-                                cur_pc,
-                                &mut pc,
-                                &mut next_pc,
-                                &mut cycles,
-                                &mut limit,
-                                &mut load_delay,
-                                &mut flags,
-                            );
-                            continue;
-                        }
-                        // Add miss penalty minus the 1 cycle added inside the burst loop.
-                        cycles = cycles.wrapping_add(u64::from(cost - 1));
-                        (d, refilled.decoded)
-                    }
-                };
-
-                // Intra-line fast burst: stay inside this validated 4-word line without
-                // repeating I-cache tag/valid/region checks until `pc` leaves the line,
-                // becomes misaligned, hits `limit`, or triggers a slow-mode transition.
-                let line_base_pc = cur_pc & !0xF;
-                let mut b_pc = cur_pc;
+            if (flags & FLAG_SLOW) == 0 && (pc & 3) == 0 && pc < 0xC000_0000 {
+                // Fast multi-line loop: kernel mode, I-cache enabled, cache not isolated,
+                // no pending IRQ, aligned PC in KUSEG/KSEG0/KSEG1. Keeps hot state in
+                // locals across cache-line boundaries and KSEG1 BIOS execution with a
+                // single inlined `exec_decoded` body.
+                let mut b_pc = pc;
                 let mut b_next_pc = next_pc;
                 let mut b_cycles = cycles;
                 let mut b_limit = limit;
                 let mut b_load_delay = load_delay;
                 let mut b_flags = flags;
-                loop {
-                    let cpc = b_pc;
-                    b_cycles = b_cycles.wrapping_add(1);
-                    self.exec_decoded::<B, false>(
-                        bus,
-                        target_cycle,
-                        instr,
-                        cpc,
-                        &mut b_pc,
-                        &mut b_next_pc,
-                        &mut b_cycles,
-                        &mut b_limit,
-                        &mut b_load_delay,
-                        &mut b_flags,
-                    );
-                    if b_cycles >= b_limit
-                        || (b_flags & FLAG_SLOW) != 0
-                        || ((b_pc ^ line_base_pc) & !0xC) != 0
-                    {
-                        break;
+
+                'fast: loop {
+                    let (mut instr, line_dec, line_base_pc) = if b_pc < 0xA000_0000 {
+                        let phys_pc = b_pc & 0x7FFF_FFFF;
+                        let line_idx = ((phys_pc >> 4) & 0xFF) as usize;
+                        let word_idx = ((phys_pc >> 2) & 3) as usize;
+                        let tag = phys_pc & 0xFFFF_F000;
+                        let line = &self.icache.lines[line_idx];
+                        if line.tag == tag && line.valid == 0x0F {
+                            (line.decoded[word_idx], line.decoded, b_pc & !0xF)
+                        } else if line.tag == tag && (line.valid & (1u8 << word_idx)) != 0 {
+                            let d = line.decoded[word_idx];
+                            (d, [d; 4], 0xFFFF_FFFF)
+                        } else {
+                            let (d, cost) = self.icache.refill_decoded(phys_pc, bus);
+                            if phys_pc >= 0x1F80_1000
+                                && !(0x1FC0_0000..0x1FC8_0000).contains(&phys_pc)
+                            {
+                                b_cycles = b_cycles.wrapping_add(u64::from(cost));
+                                b_limit = target_cycle.min(bus.next_event());
+                                self.cop0.set_irq_pending(bus.irq_pending());
+                                b_flags = self.rebuild_flags(
+                                    b_flags,
+                                    self.cop0.interrupt_ready(),
+                                    false,
+                                );
+                                self.exec_one_cold(
+                                    bus,
+                                    target_cycle,
+                                    d,
+                                    b_pc,
+                                    &mut b_pc,
+                                    &mut b_next_pc,
+                                    &mut b_cycles,
+                                    &mut b_limit,
+                                    &mut b_load_delay,
+                                    &mut b_flags,
+                                );
+                                if b_cycles >= b_limit
+                                    || (b_flags & FLAG_SLOW) != 0
+                                    || (b_pc & 3) != 0
+                                    || b_pc >= 0xC000_0000
+                                {
+                                    break 'fast;
+                                }
+                                continue 'fast;
+                            }
+                            let refilled = &self.icache.lines[line_idx];
+                            // Add miss penalty minus the 1 cycle added inside the inner loop.
+                            b_cycles = b_cycles.wrapping_add(u64::from(cost - 1));
+                            if refilled.valid == 0x0F {
+                                (d, refilled.decoded, b_pc & !0xF)
+                            } else {
+                                (d, [d; 4], 0xFFFF_FFFF)
+                            }
+                        }
+                    } else {
+                        // Uncached KSEG1 (BIOS ROM / uncached RAM): L2-cached decode, 4 cycles total.
+                        let phys_pc = b_pc & 0x1FFF_FFFF;
+                        let d = self.icache.fetch_uncached_decoded(phys_pc, bus);
+                        b_cycles = b_cycles.wrapping_add(3);
+                        if phys_pc >= 0x1F80_1000 && !(0x1FC0_0000..0x1FC8_0000).contains(&phys_pc)
+                        {
+                            b_limit = target_cycle.min(bus.next_event());
+                            self.cop0.set_irq_pending(bus.irq_pending());
+                            b_flags =
+                                self.rebuild_flags(b_flags, self.cop0.interrupt_ready(), false);
+                        }
+                        (d, [d; 4], 0xFFFF_FFFF)
+                    };
+
+                    loop {
+                        let cpc = b_pc;
+                        b_cycles = b_cycles.wrapping_add(1);
+                        self.exec_decoded::<B, false>(
+                            bus,
+                            target_cycle,
+                            instr,
+                            cpc,
+                            &mut b_pc,
+                            &mut b_next_pc,
+                            &mut b_cycles,
+                            &mut b_limit,
+                            &mut b_load_delay,
+                            &mut b_flags,
+                        );
+                        if b_cycles >= b_limit || (b_flags & FLAG_SLOW) != 0 {
+                            break 'fast;
+                        }
+                        if ((b_pc ^ line_base_pc) & !0xC) != 0 {
+                            if (b_pc & 3) != 0 || b_pc >= 0xC000_0000 {
+                                break 'fast;
+                            }
+                            continue 'fast;
+                        }
+                        instr = line_dec[((b_pc >> 2) & 3) as usize];
                     }
-                    instr = line_dec[((b_pc >> 2) & 3) as usize];
                 }
+
                 pc = b_pc;
                 next_pc = b_next_pc;
                 cycles = b_cycles;
@@ -250,6 +258,8 @@ impl Cpu {
                 flags = b_flags;
                 continue;
             }
+
+            let cur_pc = pc;
 
             self.pc = pc;
             self.next_pc = next_pc;
@@ -361,8 +371,10 @@ impl Cpu {
         let mut cycles = self.cycles.wrapping_add(4);
         let mut limit = u64::MAX;
         let mut load_delay = pack_load_delay(self.load_delay.0, self.load_delay.1);
-        let mut flags =
-            u32::from(self.in_delay_slot) | (u32::from(self.branch_taken) << 1) | FLAG_SLOW;
+        let mut flags = u32::from(self.in_delay_slot)
+            | (u32::from(self.branch_taken) << 1)
+            | FLAG_SLOW
+            | if self.cop0.cop2_usable() { 0 } else { FLAG_NO_CU2 };
 
         self.exec_decoded::<B, true>(
             bus,
@@ -1213,7 +1225,7 @@ impl Cpu {
 
             // COP2 (GTE)
             op::COP2_CMD => {
-                if !self.cop0.cop2_usable() {
+                if (*flags & FLAG_NO_CU2) != 0 {
                     trap_exception!(Exception::CoprocessorUnusable, 2);
                 }
                 let gte_cycles = bus.cop2_command(instr.imm());
@@ -1223,21 +1235,21 @@ impl Cpu {
                 StepWrite::None
             }
             op::MFC2 => {
-                if !self.cop0.cop2_usable() {
+                if (*flags & FLAG_NO_CU2) != 0 {
                     trap_exception!(Exception::CoprocessorUnusable, 2);
                 }
                 let val = bus.cop2_read_data(instr.rd_u8());
                 StepWrite::Load(instr.rt_u8(), val)
             }
             op::CFC2 => {
-                if !self.cop0.cop2_usable() {
+                if (*flags & FLAG_NO_CU2) != 0 {
                     trap_exception!(Exception::CoprocessorUnusable, 2);
                 }
                 let val = bus.cop2_read_ctrl(instr.rd_u8());
                 StepWrite::Load(instr.rt_u8(), val)
             }
             op::MTC2 => {
-                if !self.cop0.cop2_usable() {
+                if (*flags & FLAG_NO_CU2) != 0 {
                     trap_exception!(Exception::CoprocessorUnusable, 2);
                 }
                 let val = self.regs[instr.rt()];
@@ -1245,7 +1257,7 @@ impl Cpu {
                 StepWrite::None
             }
             op::CTC2 => {
-                if !self.cop0.cop2_usable() {
+                if (*flags & FLAG_NO_CU2) != 0 {
                     trap_exception!(Exception::CoprocessorUnusable, 2);
                 }
                 let val = self.regs[instr.rt()];
@@ -1253,13 +1265,13 @@ impl Cpu {
                 StepWrite::None
             }
             op::COP2_RESERVED => {
-                if !self.cop0.cop2_usable() {
+                if (*flags & FLAG_NO_CU2) != 0 {
                     trap_exception!(Exception::CoprocessorUnusable, 2);
                 }
                 trap_exception!(Exception::ReservedInstruction, 0);
             }
             op::LWC2 => {
-                if !self.cop0.cop2_usable() {
+                if (*flags & FLAG_NO_CU2) != 0 {
                     trap_exception!(Exception::CoprocessorUnusable, 2);
                 }
                 let addr = self.regs[instr.rs()].wrapping_add(instr.imm());
@@ -1278,7 +1290,7 @@ impl Cpu {
                 StepWrite::None
             }
             op::SWC2 => {
-                if !self.cop0.cop2_usable() {
+                if (*flags & FLAG_NO_CU2) != 0 {
                     trap_exception!(Exception::CoprocessorUnusable, 2);
                 }
                 let addr = self.regs[instr.rs()].wrapping_add(instr.imm());
@@ -1349,7 +1361,8 @@ impl Cpu {
         if bus.on_bios_trap(self, code) {
             let delay_bits = u32::from(self.in_delay_slot) | (u32::from(self.branch_taken) << 1);
             *limit = target_cycle.min(bus.next_event());
-            *flags = delay_bits | FLAG_IRQ_DIRTY | FLAG_SLOW;
+            self.cop0.set_irq_pending(bus.irq_pending());
+            *flags = self.rebuild_flags(delay_bits, self.cop0.interrupt_ready(), false);
             return true;
         }
         false
@@ -1403,10 +1416,10 @@ impl Cpu {
         if (*flags & FLAG_SLOW) == 0 {
             if phys < 0x0080_0000 {
                 *cycles = (*cycles).wrapping_add(4);
-                return bus.read8(phys);
+                return bus.ram_read8(phys);
             }
             if (0x1F80_0000..0x1F80_0400).contains(&phys) {
-                return bus.read8(phys);
+                return bus.scratchpad_read8(phys);
             }
         }
         self.cycles = *cycles;
@@ -1438,10 +1451,10 @@ impl Cpu {
         if (*flags & FLAG_SLOW) == 0 {
             if phys < 0x0080_0000 {
                 *cycles = (*cycles).wrapping_add(4);
-                return bus.read16(phys);
+                return bus.ram_read16(phys);
             }
             if (0x1F80_0000..0x1F80_0400).contains(&phys) {
-                return bus.read16(phys);
+                return bus.scratchpad_read16(phys);
             }
         }
         self.cycles = *cycles;
@@ -1473,10 +1486,10 @@ impl Cpu {
         if (*flags & FLAG_SLOW) == 0 {
             if phys < 0x0080_0000 {
                 *cycles = (*cycles).wrapping_add(4);
-                return bus.read32(phys);
+                return bus.ram_read32(phys);
             }
             if (0x1F80_0000..0x1F80_0400).contains(&phys) {
-                return bus.read32(phys);
+                return bus.scratchpad_read32(phys);
             }
         }
         self.cycles = *cycles;
@@ -1509,11 +1522,11 @@ impl Cpu {
         let phys = virt_to_phys(vaddr);
         if (*flags & FLAG_SLOW) == 0 {
             if phys < 0x0080_0000 {
-                bus.write8(phys, val);
+                bus.ram_write8(phys, val);
                 return;
             }
             if (0x1F80_0000..0x1F80_0400).contains(&phys) {
-                bus.write8(phys, val);
+                bus.scratchpad_write8(phys, val);
                 return;
             }
         }
@@ -1544,11 +1557,11 @@ impl Cpu {
         let phys = virt_to_phys(vaddr);
         if (*flags & FLAG_SLOW) == 0 {
             if phys < 0x0080_0000 {
-                bus.write16(phys, val);
+                bus.ram_write16(phys, val);
                 return;
             }
             if (0x1F80_0000..0x1F80_0400).contains(&phys) {
-                bus.write16(phys, val);
+                bus.scratchpad_write16(phys, val);
                 return;
             }
         }
@@ -1579,11 +1592,11 @@ impl Cpu {
         let phys = virt_to_phys(vaddr);
         if (*flags & FLAG_SLOW) == 0 {
             if phys < 0x0080_0000 {
-                bus.write32(phys, val);
+                bus.ram_write32(phys, val);
                 return;
             }
             if (0x1F80_0000..0x1F80_0400).contains(&phys) {
-                bus.write32(phys, val);
+                bus.scratchpad_write32(phys, val);
                 return;
             }
         }
@@ -1628,7 +1641,8 @@ impl Cpu {
             let val = bus.read8(phys);
             if !(0x1FC0_0000..0x1FC8_0000).contains(&phys) {
                 *limit = target_cycle.min(bus.next_event());
-                *flags |= FLAG_IRQ_DIRTY | FLAG_SLOW;
+                self.cop0.set_irq_pending(bus.irq_pending());
+                *flags = self.rebuild_flags(*flags, self.cop0.interrupt_ready(), false);
             }
             return val;
         }
@@ -1668,7 +1682,8 @@ impl Cpu {
             let val = bus.read16(phys);
             if !(0x1FC0_0000..0x1FC8_0000).contains(&phys) {
                 *limit = target_cycle.min(bus.next_event());
-                *flags |= FLAG_IRQ_DIRTY | FLAG_SLOW;
+                self.cop0.set_irq_pending(bus.irq_pending());
+                *flags = self.rebuild_flags(*flags, self.cop0.interrupt_ready(), false);
             }
             return val;
         }
@@ -1708,7 +1723,8 @@ impl Cpu {
             let val = bus.read32(phys);
             if !(0x1FC0_0000..0x1FC8_0000).contains(&phys) {
                 *limit = target_cycle.min(bus.next_event());
-                *flags |= FLAG_IRQ_DIRTY | FLAG_SLOW;
+                self.cop0.set_irq_pending(bus.irq_pending());
+                *flags = self.rebuild_flags(*flags, self.cop0.interrupt_ready(), false);
             }
             return val;
         }
@@ -1743,7 +1759,8 @@ impl Cpu {
             bus.set_cycle(self.cycles);
             bus.write8(phys, val);
             *limit = target_cycle.min(bus.next_event());
-            *flags |= FLAG_IRQ_DIRTY | FLAG_SLOW;
+            self.cop0.set_irq_pending(bus.irq_pending());
+            *flags = self.rebuild_flags(*flags, self.cop0.interrupt_ready(), false);
             return;
         }
         bus.write8(phys, val);
@@ -1777,7 +1794,8 @@ impl Cpu {
             bus.set_cycle(self.cycles);
             bus.write16(phys, val);
             *limit = target_cycle.min(bus.next_event());
-            *flags |= FLAG_IRQ_DIRTY | FLAG_SLOW;
+            self.cop0.set_irq_pending(bus.irq_pending());
+            *flags = self.rebuild_flags(*flags, self.cop0.interrupt_ready(), false);
             return;
         }
         bus.write16(phys, val);
@@ -1811,7 +1829,8 @@ impl Cpu {
             bus.set_cycle(self.cycles);
             bus.write32(phys, val);
             *limit = target_cycle.min(bus.next_event());
-            *flags |= FLAG_IRQ_DIRTY | FLAG_SLOW;
+            self.cop0.set_irq_pending(bus.irq_pending());
+            *flags = self.rebuild_flags(*flags, self.cop0.interrupt_ready(), false);
             return;
         }
         bus.write32(phys, val);

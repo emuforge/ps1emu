@@ -357,12 +357,6 @@ impl BusState {
     }
 
     #[inline(always)]
-    fn ram_read32(&self, addr: u32) -> u32 {
-        let idx = (addr & 0x001F_FFFC) as usize;
-        u32::from_le_bytes([self.ram[idx], self.ram[idx + 1], self.ram[idx + 2], self.ram[idx + 3]])
-    }
-
-    #[inline(always)]
     fn ram_write32(&mut self, addr: u32, val: u32) {
         let idx = (addr & 0x001F_FFFC) as usize;
         let [b0, b1, b2, b3] = val.to_le_bytes();
@@ -916,6 +910,126 @@ impl Bus for BusState {
             ]);
         }
         self.fetch32_slow(phys_addr)
+    }
+
+    #[inline(always)]
+    fn fetch_line4(&mut self, base_addr: u32) -> [u32; 4] {
+        if base_addr < 0x0080_0000 {
+            let idx = (base_addr & 0x001F_FFF0) as usize;
+            let s = &self.ram[idx..idx + 16];
+            return [
+                u32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+                u32::from_le_bytes([s[4], s[5], s[6], s[7]]),
+                u32::from_le_bytes([s[8], s[9], s[10], s[11]]),
+                u32::from_le_bytes([s[12], s[13], s[14], s[15]]),
+            ];
+        }
+        if (0x1FC0_0000..0x1FC8_0000).contains(&base_addr) {
+            let idx = (base_addr & 0x0007_FFF0) as usize;
+            let s = &self.bios.rom()[idx..idx + 16];
+            return [
+                u32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+                u32::from_le_bytes([s[4], s[5], s[6], s[7]]),
+                u32::from_le_bytes([s[8], s[9], s[10], s[11]]),
+                u32::from_le_bytes([s[12], s[13], s[14], s[15]]),
+            ];
+        }
+        [
+            self.fetch32_slow(base_addr),
+            self.fetch32_slow(base_addr + 4),
+            self.fetch32_slow(base_addr + 8),
+            self.fetch32_slow(base_addr + 12),
+        ]
+    }
+
+    #[inline(always)]
+    fn ram_read8(&mut self, phys_addr: u32) -> u8 {
+        self.ram[(phys_addr & 0x001F_FFFF) as usize]
+    }
+
+    #[inline(always)]
+    fn ram_read16(&mut self, phys_addr: u32) -> u16 {
+        let idx = (phys_addr & 0x001F_FFFE) as usize;
+        u16::from_le_bytes([self.ram[idx], self.ram[idx + 1]])
+    }
+
+    #[inline(always)]
+    fn ram_read32(&mut self, phys_addr: u32) -> u32 {
+        let idx = (phys_addr & 0x001F_FFFC) as usize;
+        u32::from_le_bytes([
+            self.ram[idx],
+            self.ram[idx + 1],
+            self.ram[idx + 2],
+            self.ram[idx + 3],
+        ])
+    }
+
+    #[inline(always)]
+    fn ram_write8(&mut self, phys_addr: u32, value: u8) {
+        self.ram[(phys_addr & 0x001F_FFFF) as usize] = value;
+    }
+
+    #[inline(always)]
+    fn ram_write16(&mut self, phys_addr: u32, value: u16) {
+        let idx = (phys_addr & 0x001F_FFFE) as usize;
+        let b = value.to_le_bytes();
+        self.ram[idx] = b[0];
+        self.ram[idx + 1] = b[1];
+    }
+
+    #[inline(always)]
+    fn ram_write32(&mut self, phys_addr: u32, value: u32) {
+        let idx = (phys_addr & 0x001F_FFFC) as usize;
+        let b = value.to_le_bytes();
+        self.ram[idx] = b[0];
+        self.ram[idx + 1] = b[1];
+        self.ram[idx + 2] = b[2];
+        self.ram[idx + 3] = b[3];
+    }
+
+    #[inline(always)]
+    fn scratchpad_read8(&mut self, phys_addr: u32) -> u8 {
+        self.scratchpad[(phys_addr & 0x3FF) as usize]
+    }
+
+    #[inline(always)]
+    fn scratchpad_read16(&mut self, phys_addr: u32) -> u16 {
+        let idx = (phys_addr & 0x3FE) as usize;
+        u16::from_le_bytes([self.scratchpad[idx], self.scratchpad[idx + 1]])
+    }
+
+    #[inline(always)]
+    fn scratchpad_read32(&mut self, phys_addr: u32) -> u32 {
+        let idx = (phys_addr & 0x3FC) as usize;
+        u32::from_le_bytes([
+            self.scratchpad[idx],
+            self.scratchpad[idx + 1],
+            self.scratchpad[idx + 2],
+            self.scratchpad[idx + 3],
+        ])
+    }
+
+    #[inline(always)]
+    fn scratchpad_write8(&mut self, phys_addr: u32, value: u8) {
+        self.scratchpad[(phys_addr & 0x3FF) as usize] = value;
+    }
+
+    #[inline(always)]
+    fn scratchpad_write16(&mut self, phys_addr: u32, value: u16) {
+        let idx = (phys_addr & 0x3FE) as usize;
+        let b = value.to_le_bytes();
+        self.scratchpad[idx] = b[0];
+        self.scratchpad[idx + 1] = b[1];
+    }
+
+    #[inline(always)]
+    fn scratchpad_write32(&mut self, phys_addr: u32, value: u32) {
+        let idx = (phys_addr & 0x3FC) as usize;
+        let b = value.to_le_bytes();
+        self.scratchpad[idx] = b[0];
+        self.scratchpad[idx + 1] = b[1];
+        self.scratchpad[idx + 2] = b[2];
+        self.scratchpad[idx + 3] = b[3];
     }
 
     #[inline(always)]

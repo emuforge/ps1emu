@@ -238,6 +238,34 @@ impl ICache {
         }
     }
 
+    /// Fetch and decode one uncached instruction (`KSEG1` ROM or uncached RAM) using the
+    /// self-validating L2 decode cache without modifying hardware L1 I-cache state.
+    #[inline(always)]
+    pub(crate) fn fetch_uncached_decoded<B: Bus>(
+        &mut self,
+        phys_addr: u32,
+        bus: &mut B,
+    ) -> DecodedInstr {
+        let word = bus.fetch32(phys_addr);
+        let base_addr = phys_addr & !0xF;
+        let word_idx = ((phys_addr >> 2) & 3) as usize;
+        let bit = 1u8 << word_idx;
+        let l2 = &mut self.l2[((base_addr >> 4) & (L2_DECODE_LINES as u32 - 1)) as usize];
+        if l2.base_addr == base_addr && (l2.valid & bit) != 0 && l2.words[word_idx] == word {
+            return l2.decoded[word_idx];
+        }
+        let d = DecodedInstr::decode(word);
+        if l2.base_addr != base_addr {
+            l2.base_addr = base_addr;
+            l2.valid = bit;
+        } else {
+            l2.valid |= bit;
+        }
+        l2.words[word_idx] = word;
+        l2.decoded[word_idx] = d;
+        d
+    }
+
     /// Refill a missed cache line and return `(decoded_instr, cycle_cost)`.
     ///
     /// Separated as `#[cold]` so the hot cache-hit path inside the CPU loop stays
@@ -260,10 +288,7 @@ impl ICache {
         if fill_start == 0 {
             line.tag = tag;
             line.valid = 0x0F;
-            line.words[0] = bus.fetch32(base_addr);
-            line.words[1] = bus.fetch32(base_addr + 4);
-            line.words[2] = bus.fetch32(base_addr + 8);
-            line.words[3] = bus.fetch32(base_addr + 12);
+            line.words = bus.fetch_line4(base_addr);
             Self::decode_words_with_l2(l2, line, base_addr, 0);
             (line.decoded[word_idx], 7)
         } else {

@@ -60,6 +60,89 @@ pub trait Bus {
         self.read32(phys_addr)
     }
 
+    /// Fetch a 4-word (16-byte aligned) instruction cache line starting at `base_addr`.
+    #[inline(always)]
+    fn fetch_line4(&mut self, base_addr: u32) -> [u32; 4] {
+        [
+            self.fetch32(base_addr),
+            self.fetch32(base_addr + 4),
+            self.fetch32(base_addr + 8),
+            self.fetch32(base_addr + 12),
+        ]
+    }
+
+    /// Read an 8-bit value from Main RAM (`phys_addr < 0x0080_0000`, caller-verified).
+    #[inline(always)]
+    fn ram_read8(&mut self, phys_addr: u32) -> u8 {
+        self.read8(phys_addr)
+    }
+
+    /// Read a 16-bit little-endian value from Main RAM (`phys_addr < 0x0080_0000`, caller-verified).
+    #[inline(always)]
+    fn ram_read16(&mut self, phys_addr: u32) -> u16 {
+        self.read16(phys_addr)
+    }
+
+    /// Read a 32-bit little-endian value from Main RAM (`phys_addr < 0x0080_0000`, caller-verified).
+    #[inline(always)]
+    fn ram_read32(&mut self, phys_addr: u32) -> u32 {
+        self.read32(phys_addr)
+    }
+
+    /// Write an 8-bit value to Main RAM (`phys_addr < 0x0080_0000`, caller-verified).
+    #[inline(always)]
+    fn ram_write8(&mut self, phys_addr: u32, value: u8) {
+        self.write8(phys_addr, value);
+    }
+
+    /// Write a 16-bit little-endian value to Main RAM (`phys_addr < 0x0080_0000`, caller-verified).
+    #[inline(always)]
+    fn ram_write16(&mut self, phys_addr: u32, value: u16) {
+        self.write16(phys_addr, value);
+    }
+
+    /// Write a 32-bit little-endian value to Main RAM (`phys_addr < 0x0080_0000`, caller-verified).
+    #[inline(always)]
+    fn ram_write32(&mut self, phys_addr: u32, value: u32) {
+        self.write32(phys_addr, value);
+    }
+
+    /// Read an 8-bit value from Scratchpad (`0x1F80_0000..0x1F80_0400`, caller-verified).
+    #[inline(always)]
+    fn scratchpad_read8(&mut self, phys_addr: u32) -> u8 {
+        self.read8(phys_addr)
+    }
+
+    /// Read a 16-bit little-endian value from Scratchpad (`0x1F80_0000..0x1F80_0400`, caller-verified).
+    #[inline(always)]
+    fn scratchpad_read16(&mut self, phys_addr: u32) -> u16 {
+        self.read16(phys_addr)
+    }
+
+    /// Read a 32-bit little-endian value from Scratchpad (`0x1F80_0000..0x1F80_0400`, caller-verified).
+    #[inline(always)]
+    fn scratchpad_read32(&mut self, phys_addr: u32) -> u32 {
+        self.read32(phys_addr)
+    }
+
+    /// Write an 8-bit value to Scratchpad (`0x1F80_0000..0x1F80_0400`, caller-verified).
+    #[inline(always)]
+    fn scratchpad_write8(&mut self, phys_addr: u32, value: u8) {
+        self.write8(phys_addr, value);
+    }
+
+    /// Write a 16-bit little-endian value to Scratchpad (`0x1F80_0000..0x1F80_0400`, caller-verified).
+    #[inline(always)]
+    fn scratchpad_write16(&mut self, phys_addr: u32, value: u16) {
+        self.write16(phys_addr, value);
+    }
+
+    /// Write a 32-bit little-endian value to Scratchpad (`0x1F80_0000..0x1F80_0400`, caller-verified).
+    #[inline(always)]
+    fn scratchpad_write32(&mut self, phys_addr: u32, value: u32) {
+        self.write32(phys_addr, value);
+    }
+
     /// Read an 8-bit value from physical address `phys_addr`.
     fn read8(&mut self, phys_addr: u32) -> u8;
 
