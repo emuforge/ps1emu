@@ -1483,6 +1483,29 @@ impl Cdrom {
             (0x01, 0x01, rmm, rss, rff, amm, ass, asect)
         }
     }
+    /// Format a compact diagnostic summary of CD-ROM controller state.
+    pub fn debug_summary(&self) -> String {
+        format!(
+            "cdrom: mode=0x{:02X} drive={:?} motor={} seek={} xa={} muted={} lba={} setloc={} (pend={}) hintmsk=0x{:02X} hintsts=0x{:02X} pend_cmd={:?} stage2={:?} resp_q={} data={}/{} atv={:02X?}\n",
+            self.mode,
+            self.drive_mode,
+            self.motor_on,
+            self.seeking,
+            self.xa_playing,
+            self.muted,
+            self.current_lba,
+            self.setloc_lba,
+            self.setloc_pending,
+            self.hintmsk,
+            self.hintsts,
+            self.pending_cmd,
+            self.second_stage,
+            self.response_queue.len(),
+            self.data_pos,
+            self.data_len,
+            self.atv_active,
+        )
+    }
 }
 
 /// Convert `0..=99` to packed BCD.

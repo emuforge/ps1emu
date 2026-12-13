@@ -142,6 +142,13 @@ impl Timer {
             // Determine next stopping point within `ticks`.
             let reset_target = self.reset_on_target();
             if reset_target && cur <= target && target > 0 {
+                if cur == target {
+                    // Already hit target on a prior step; the next tick wraps back to 0
+                    // without firing a second target IRQ.
+                    ticks -= 1;
+                    self.count = 0;
+                    continue;
+                }
                 let to_hit = target - cur;
                 if ticks < to_hit {
                     self.count = (cur + ticks) as u16;
@@ -173,6 +180,20 @@ impl Timer {
                     irq |= self.trigger_irq();
                 }
                 ticks -= dist_target;
+                continue;
+            }
+
+            if cur == 0xFFFF {
+                // Already hit 0xFFFF on a prior step; the next tick wraps back to 0
+                // without firing a second overflow IRQ.
+                ticks -= 1;
+                self.count = 0;
+                if self.target == 0 {
+                    self.mode |= 1 << 11; // EQUF
+                    if self.irq_on_target() {
+                        irq |= self.trigger_irq();
+                    }
+                }
                 continue;
             }
 
@@ -512,6 +533,25 @@ impl Timers {
     #[inline]
     pub fn take_irqs(&mut self) -> u16 {
         core::mem::take(&mut self.pending_irqs)
+    }
+
+    /// Format a compact diagnostic summary of all three root counters.
+    pub fn debug_summary(&self) -> String {
+        format!(
+            "timers: t0(cnt={:04X} mode={:04X} tgt={:04X} paused={}) t1(cnt={:04X} mode={:04X} tgt={:04X} paused={}) t2(cnt={:04X} mode={:04X} tgt={:04X} paused={})\n",
+            self.timers[0].count,
+            self.timers[0].mode,
+            self.timers[0].target,
+            self.timers[0].paused,
+            self.timers[1].count,
+            self.timers[1].mode,
+            self.timers[1].target,
+            self.timers[1].paused,
+            self.timers[2].count,
+            self.timers[2].mode,
+            self.timers[2].target,
+            self.timers[2].paused,
+        )
     }
 }
 

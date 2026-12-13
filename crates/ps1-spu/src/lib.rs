@@ -1062,6 +1062,65 @@ impl Spu {
     pub fn ram(&self) -> &[u8] {
         self.ram.as_slice()
     }
+
+    /// Format a compact diagnostic summary of SPU control, reverb, and active voices.
+    pub fn debug_summary(&self) -> String {
+        use std::fmt::Write;
+        let mut page_nz = [0usize; 8];
+        for (p, slot) in page_nz.iter_mut().enumerate() {
+            *slot = self.ram[p * 65536..(p + 1) * 65536].iter().filter(|&&b| b != 0).count();
+        }
+        let mut s = format!(
+            "spu: cnt=0x{:04X} mvol=({},{}) cdvol=({},{}) rvol=({},{}) rbase=0x{:05X} cd_fifo={} eon=0x{:06X} non=0x{:06X} pmon=0x{:06X} endx=0x{:06X} ram_nz={:?}\n",
+            self.spu_cnt,
+            self.main_vol_left.current,
+            self.main_vol_right.current,
+            self.cd_vol_left,
+            self.cd_vol_right,
+            self.reverb_vol_left,
+            self.reverb_vol_right,
+            u32::from(self.reverb_base) << 3,
+            self.cd_audio_fifo.len(),
+            self.eon,
+            self.non,
+            self.pmon,
+            self.endx,
+            page_nz,
+        );
+        for (i, v) in self.voices.iter().enumerate() {
+            if v.adsr_phase != AdsrPhase::Off || v.envx != 0 {
+                let a = (v.cur_addr as usize) & (SPU_RAM_BYTES - 16);
+                let blk = &self.ram[a..a + 16];
+                let _ = writeln!(
+                    s,
+                    "  v{:02}: phase={:?} envx={} pitch=0x{:04X} vol=({},{}) start=0x{:05X} cur=0x{:05X} rep=0x{:05X} flags=0x{:02X} adsr=({:04X},{:04X}) hdr={:02X} {:02X} data={:02X}{:02X}{:02X}{:02X} dec=[{},{},{},{}]",
+                    i,
+                    v.adsr_phase,
+                    v.envx,
+                    v.pitch,
+                    v.vol_left.current,
+                    v.vol_right.current,
+                    u32::from(v.start_addr) << 3,
+                    v.cur_addr,
+                    u32::from(v.repeat_addr) << 3,
+                    v.block_flags,
+                    v.adsr1,
+                    v.adsr2,
+                    blk[0],
+                    blk[1],
+                    blk[2],
+                    blk[3],
+                    blk[4],
+                    blk[5],
+                    v.decoded[0],
+                    v.decoded[1],
+                    v.decoded[2],
+                    v.decoded[3],
+                );
+            }
+        }
+        s
+    }
 }
 
 #[cfg(test)]

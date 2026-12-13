@@ -167,10 +167,13 @@ impl Dma {
         } else {
             match minor {
                 0x0 => {
+                    let prev = self.dpcr;
                     self.dpcr = value;
-                    // Enabling a channel in DPCR can trigger an already-armed CHCR.
+                    // Only a 0 -> 1 master-enable transition triggers an already-armed CHCR;
+                    // writing DPCR while another channel is already in-flight must not restart it.
                     for idx in 0..7 {
-                        if self.should_start(idx) {
+                        let mask = 1u32 << (idx * 4 + 3);
+                        if (prev & mask) == 0 && (value & mask) != 0 && self.should_start(idx) {
                             return Some(idx);
                         }
                     }

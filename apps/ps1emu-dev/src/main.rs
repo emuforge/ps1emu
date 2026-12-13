@@ -279,12 +279,85 @@ fn disc_info(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn unpack_any_state(bytes: &[u8]) -> Result<&[u8], String> {
+    if let Some(rest) = bytes.strip_prefix(b"EMUFORG\x01") {
+        // Skip the FILE section header written by forge_state::pack without checking game id.
+        let head = rest.get(0..16).ok_or("packed savestate header truncated")?;
+        if &head[0..4] != b"FILE" {
+            return Err("packed savestate missing FILE section".into());
+        }
+        let len = u64::from_le_bytes(head[8..16].try_into().expect("8 bytes")) as usize;
+        let off = 16usize.checked_add(len).ok_or("packed savestate length overflow")?;
+        rest.get(off..).ok_or_else(|| "packed savestate body truncated".into())
+    } else {
+        Ok(bytes)
+    }
+}
+
+fn parse_press_spec(spec: &str) -> Result<(u32, u32, u16), String> {
+    // Format: "<start_frame>:<duration_frames>:<btn1+btn2>"
+    let parts: Vec<&str> = spec.split(':').collect();
+    if parts.len() != 3 {
+        return Err(format!("invalid --press '{spec}', expected start:dur:buttons"));
+    }
+    let start: u32 = parts[0].parse().map_err(|_| format!("invalid start frame '{}'", parts[0]))?;
+    let dur: u32 = parts[1].parse().map_err(|_| format!("invalid duration '{}'", parts[1]))?;
+    let mut mask = 0u16;
+    for name in parts[2].split('+') {
+        mask |= match name.to_ascii_lowercase().as_str() {
+            "start" => ps1emu_core::buttons::START,
+            "select" => ps1emu_core::buttons::SELECT,
+            "cross" | "x" | "a" => ps1emu_core::buttons::CROSS,
+            "circle" | "o" | "b" => ps1emu_core::buttons::CIRCLE,
+            "square" => ps1emu_core::buttons::SQUARE,
+            "triangle" => ps1emu_core::buttons::TRIANGLE,
+            "up" => ps1emu_core::buttons::UP,
+            "down" => ps1emu_core::buttons::DOWN,
+            "left" => ps1emu_core::buttons::LEFT,
+            "right" => ps1emu_core::buttons::RIGHT,
+            "l1" => ps1emu_core::buttons::L1,
+            "r1" => ps1emu_core::buttons::R1,
+            "l2" => ps1emu_core::buttons::L2,
+            "r2" => ps1emu_core::buttons::R2,
+            other => return Err(format!("unknown button '{other}'")),
+        };
+    }
+    Ok((start, dur, mask))
+}
+
+fn write_wav(path: &str, samples: &[i16]) -> std::io::Result<()> {
+    let data_bytes = (samples.len() * 2) as u32;
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(b"RIFF")?;
+    file.write_all(&(36 + data_bytes).to_le_bytes())?;
+    file.write_all(b"WAVE")?;
+    file.write_all(b"fmt ")?;
+    file.write_all(&16u32.to_le_bytes())?;
+    file.write_all(&1u16.to_le_bytes())?; // PCM
+    file.write_all(&2u16.to_le_bytes())?; // stereo
+    file.write_all(&44_100u32.to_le_bytes())?;
+    file.write_all(&(44_100u32 * 4).to_le_bytes())?;
+    file.write_all(&4u16.to_le_bytes())?;
+    file.write_all(&16u16.to_le_bytes())?;
+    file.write_all(b"data")?;
+    file.write_all(&data_bytes.to_le_bytes())?;
+    let mut raw = Vec::with_capacity(samples.len() * 2);
+    for &s in samples {
+        raw.extend_from_slice(&s.to_le_bytes());
+    }
+    file.write_all(&raw)
+}
+
 fn boot_disc(args: &[String]) -> ExitCode {
     let mut disc_path: Option<&str> = None;
+    let mut state_path: Option<&str> = None;
     let mut frames: u32 = 300;
     let mut dump_vram: Option<&str> = None;
     let mut dump_screen: Option<&str> = None;
+    let mut dump_wav: Option<&str> = None;
     let mut trace_bios = false;
+    let mut trace_hw = false;
+    let mut presses: Vec<(u32, u32, u16)> = Vec::new();
     #[cfg(feature = "firmware")]
     let mut firmware_path: Option<&str> = None;
 
@@ -305,6 +378,28 @@ fn boot_disc(args: &[String]) -> ExitCode {
                     }
                 }
             }
+            "--state" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--state requires a path");
+                    return ExitCode::FAILURE;
+                }
+                state_path = Some(&args[i]);
+            }
+            "--press" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--press requires start:dur:buttons");
+                    return ExitCode::FAILURE;
+                }
+                match parse_press_spec(&args[i]) {
+                    Ok(spec) => presses.push(spec),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
             "--dump-vram" => {
                 i += 1;
                 if i >= args.len() {
@@ -321,7 +416,16 @@ fn boot_disc(args: &[String]) -> ExitCode {
                 }
                 dump_screen = Some(&args[i]);
             }
+            "--dump-wav" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--dump-wav requires a path");
+                    return ExitCode::FAILURE;
+                }
+                dump_wav = Some(&args[i]);
+            }
             "--trace-bios" => trace_bios = true,
+            "--trace-hw" => trace_hw = true,
             #[cfg(feature = "firmware")]
             "--firmware" => {
                 i += 1;
@@ -376,17 +480,76 @@ fn boot_disc(args: &[String]) -> ExitCode {
         eprintln!("boot-disc: loaded local developer firmware dump ({} KiB)", bytes.len() / 1024);
     }
 
+    if let Some(st_path) = state_path {
+        let raw = match std::fs::read(st_path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("failed to read state '{st_path}': {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let payload = match unpack_any_state(&raw) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("failed to unpack state '{st_path}': {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(e) = sys.load_state(payload) {
+            eprintln!("failed to load state '{st_path}': {e}");
+            return ExitCode::FAILURE;
+        }
+        eprintln!("boot-disc: loaded savestate '{st_path}' (frame_count={})", sys.bus.frame_count);
+    }
+
+    let mut wav_samples: Vec<i16> = Vec::new();
     let mut stdout = std::io::stdout().lock();
     let start = std::time::Instant::now();
-    for _ in 0..frames {
+    for frame in 0..frames {
+        let mut pressed = 0u16;
+        for &(s, d, mask) in &presses {
+            if frame >= s && frame < s + d {
+                pressed |= mask;
+            }
+        }
+        sys.set_controller_state(0, !pressed, [0x80; 4]);
         sys.step_frame();
+        if dump_wav.is_some() {
+            wav_samples.extend_from_slice(sys.audio());
+        }
         let tty = sys.take_tty();
         if !tty.is_empty() {
             let _ = stdout.write_all(&tty);
             let _ = stdout.flush();
         }
+        if trace_hw && (frame == 0 || (frame + 1) % 60 == 0) {
+            let audio = sys.audio();
+            let peak = audio.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+            let clipped = audio.iter().filter(|&&s| s == i16::MAX || s == i16::MIN).count();
+            eprintln!(
+                "=== frame {} (sys_frame={}) pc=0x{:08X} istat=0x{:04X} imask=0x{:04X} audio_peak={} clipped={}/{} ===",
+                frame + 1,
+                sys.bus.frame_count,
+                sys.cpu.pc,
+                sys.bus.i_stat,
+                sys.bus.i_mask,
+                peak,
+                clipped,
+                audio.len(),
+            );
+            eprint!("{}", sys.bus.cdrom.debug_summary());
+            eprint!("{}", sys.bus.timers.debug_summary());
+            eprint!("{}", sys.bus.spu.debug_summary());
+        }
     }
     let elapsed = start.elapsed();
+
+    if let Some(wav_path) = dump_wav
+        && let Err(e) = write_wav(wav_path, &wav_samples)
+    {
+        eprintln!("failed to write WAV '{wav_path}': {e}");
+        return ExitCode::FAILURE;
+    }
 
     let mut screen_rgb = Vec::new();
     let (w, h) = sys.bus.gpu.read_display_rgb24(&mut screen_rgb);

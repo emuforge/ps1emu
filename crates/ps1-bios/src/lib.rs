@@ -292,8 +292,8 @@ mod tests {
         fn cdrom_read_raw_sector(&mut self, _lba: u32, _buf: &mut [u8; 2352]) -> bool {
             false
         }
-        fn pad_poll(&self, _port: usize) -> Option<(u8, u16, [u8; 4])> {
-            None
+        fn pad_poll(&self, port: usize) -> Option<(u8, u16, [u8; 4])> {
+            if port == 0 { Some((0x41, 0xBFFF, [0x80; 4])) } else { None }
         }
         fn memcard_present(&self, _port: usize) -> bool {
             false
@@ -377,5 +377,24 @@ mod tests {
         assert_eq!(host.pc, rom::RFE_EXIT_PC);
         assert_eq!(host.regs[26], 0x8002_0000); // $k0 = child entry PC
         assert_eq!(host.sr & 0x0404, 0x0404); // IM2 + IEp set so rfe enables IEc
+    }
+
+    #[test]
+    fn pad_dr_returns_active_low_byte_swapped_halfwords() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // PAD_init2(0x2000_0001, dest = 0x8000_9000, 0, 0)
+        host.regs[4] = 0x2000_0001;
+        host.regs[5] = 0x8000_9000;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x15));
+
+        // PAD_dr(): port 0 has active-low 0xBFFF (Cross pressed -> bit 14 = 0) -> swapped 0xFFBF;
+        // port 1 disconnected -> 0xFFFF.
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x16));
+        assert_eq!(host.regs[2], 0xFFFF_FFBF);
+        let stored = u32::from_le_bytes(host.ram[0x9000..0x9004].try_into().unwrap());
+        assert_eq!(stored, 0xFFFF_FFBF);
     }
 }

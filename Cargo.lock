@@ -1991,6 +1991,7 @@ name = "ps1emu-dev"
 version = "0.1.0"
 dependencies = [
  "forge-firmware",
+ "forge-state",
  "ps1-bios",
  "ps1-cdrom",
  "ps1emu-core",

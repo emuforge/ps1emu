@@ -17,6 +17,7 @@ firmware = ["dep:forge-firmware"]
 
 [dependencies]
 forge-firmware = { workspace = true, optional = true }
+forge-state.workspace = true
 ps1-bios = { path = "../../crates/ps1-bios" }
 ps1-cdrom = { path = "../../crates/ps1-cdrom" }
 ps1emu-core = { path = "../../crates/ps1emu-core" }

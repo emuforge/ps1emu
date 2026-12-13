@@ -458,6 +458,9 @@ impl BusState {
                         addr = addr.wrapping_add_signed(step) & 0x00FF_FFFC;
                     }
                 } else if ch_idx == DmaChannel::Spu as usize {
+                    if self.spu_dma_done_cycle != u64::MAX {
+                        return;
+                    }
                     self.catch_up_spu();
                     if ch.from_ram() {
                         for _ in 0..words {
@@ -602,8 +605,16 @@ impl BusState {
             0x1F80_1080..=0x1F80_10FF => {
                 if let Some(ch) = self.dma.write32(phys_addr - 0x1F80_1080, value) {
                     self.run_dma(ch);
-                } else if self.dma.take_irq() {
-                    self.raise_irq(Irq::Dma);
+                } else {
+                    if !self.dma.channels[DmaChannel::Spu as usize].enabled()
+                        && self.spu_dma_done_cycle != u64::MAX
+                    {
+                        self.spu_dma_done_cycle = u64::MAX;
+                        self.recompute_next_event();
+                    }
+                    if self.dma.take_irq() {
+                        self.raise_irq(Irq::Dma);
+                    }
                 }
             }
             0x1F80_1100..=0x1F80_112F => {

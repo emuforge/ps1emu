@@ -765,11 +765,21 @@ impl KernelState {
             }
         }
         if self.outdated_pad_dest != 0 {
-            let p1 = host.pad_poll(0).map_or(0xFFFF, |p| p.1);
-            let p2 = host.pad_poll(1).map_or(0xFFFF, |p| p.1);
-            let packed = u32::from(!p1) | (u32::from(!p2) << 16);
+            let packed = Self::pack_outdated_pad_buttons(host);
             write_ram32(host.ram_mut(), self.outdated_pad_dest, packed);
         }
+    }
+
+    /// Pack controller 1 and 2 buttons in `B(16h) PAD_dr()` format: active-low, byte-swapped
+    /// per port (`0xFFFF` when disconnected or not digital ID `0x41` / `0x23`).
+    fn pack_outdated_pad_buttons<H: BiosHost>(host: &H) -> u32 {
+        let port_word = |port: usize| -> u16 {
+            match host.pad_poll(port) {
+                Some((0x41 | 0x23, buttons, _)) => buttons.swap_bytes(),
+                _ => 0xFFFF,
+            }
+        };
+        u32::from(port_word(0)) | (u32::from(port_word(1)) << 16)
     }
 
     // -------------------------------------------------------------------------
@@ -1698,11 +1708,13 @@ impl KernelState {
                 self.poll_pads_into_ram(host);
                 host.regs_mut()[2] = 2;
             }
-            // OutdatedPadGetButtons()
+            // OutdatedPadGetButtons() / PAD_dr()
             0x16 => {
-                let p1 = host.pad_poll(0).map_or(0xFFFF, |p| p.1);
-                let p2 = host.pad_poll(1).map_or(0xFFFF, |p| p.1);
-                host.regs_mut()[2] = u32::from(!p1) | (u32::from(!p2) << 16);
+                let packed = Self::pack_outdated_pad_buttons(host);
+                if self.outdated_pad_dest != 0 {
+                    write_ram32(host.ram_mut(), self.outdated_pad_dest, packed);
+                }
+                host.regs_mut()[2] = packed;
             }
             // ReturnFromException()
             0x17 => {

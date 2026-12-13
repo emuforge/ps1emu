@@ -486,4 +486,59 @@ mod tests {
         assert!(b.load_state(&state[..state.len() / 2]).is_err());
         assert!(b.load_state(b"NOPE0000").is_err());
     }
+
+    #[test]
+    fn timer2_repeat_target_irq_fires_once_per_period() {
+        let mut sys = System::default();
+        sys.cpu.set_pc(ps1_bios::rom::IDLE_LOOP_PC);
+        // Timer 2: SysClk/8, target = 100, ZRET=1, CMP_IRQ=1, REPEAT=1.
+        // Period = (100 + 1) * 8 = 808 cycles -> ~12 IRQs in 10,000 cycles (NOT 24!).
+        sys.bus.write32(0x1F80_1128, 100);
+        sys.bus.write32(0x1F80_1124, (1 << 9) | (1 << 6) | (1 << 4) | (1 << 3));
+
+        let mut irq_count = 0u32;
+        while sys.cpu.cycles < 10_000 {
+            sys.run_cycles(10);
+            if (sys.bus.i_stat & Irq::Timer2.mask()) != 0 {
+                irq_count += 1;
+                sys.bus.write32(0x1F80_1070, !u32::from(Irq::Timer2.mask()));
+            }
+        }
+        let expected = (sys.cpu.cycles / 808) as u32;
+        assert!(
+            irq_count.abs_diff(expected) <= 1,
+            "expected ~{expected} Timer2 IRQs over {} cycles, got {irq_count}",
+            sys.cpu.cycles
+        );
+    }
+
+    #[test]
+    fn dma4_dpcr_write_does_not_retrigger_in_flight_spu_transfer() {
+        let mut sys = System::default();
+        sys.cpu.set_pc(ps1_bios::rom::IDLE_LOOP_PC);
+        // Put sentinel bytes in SPU RAM at 0x20000 that must NOT be overwritten.
+        sys.bus.write16(0x1F80_1DA6, 0x4000); // 0x20000
+        sys.bus.write16(0x1F80_1DA8, 0x55AA);
+        sys.bus.write16(0x1F80_1DAA, 0xC010); // manual write
+        assert_eq!(sys.bus.spu.ram()[0x20000], 0xAA);
+        assert_eq!(sys.bus.spu.ram()[0x20001], 0x55);
+
+        // Start a 16-word (64-byte) slice-mode DMA4 write at SPU RAM 0x1000.
+        sys.bus.write32(0x0000_2000, 0x1234_5678);
+        sys.bus.write32(0x1F80_10F0, 0x0008_0000); // enable DMA4
+        sys.bus.write16(0x1F80_1DA6, 0x0200); // 0x1000
+        sys.bus.write16(0x1F80_1DAA, 0xC020); // DMA write
+        sys.bus.write32(0x1F80_10C0, 0x0000_2000);
+        sys.bus.write32(0x1F80_10C4, 0x0001_0010); // 1 block x 16 words
+        sys.bus.write32(0x1F80_10C8, 0x0100_0201); // start slice mode
+
+        // While DMA4 is still in-flight (CHCR.24=1, BCR.BA=0), write DPCR to enable DMA2.
+        sys.bus.write32(0x1F80_10F0, 0x0008_0800);
+        sys.run_cycles(512);
+
+        // DMA4 must finish cleanly without re-running BA=0 (65536 blocks) over SPU RAM!
+        assert_eq!(sys.bus.read32(0x1F80_10C8) & (1 << 24), 0);
+        assert_eq!(sys.bus.spu.ram()[0x20000], 0xAA);
+        assert_eq!(sys.bus.spu.ram()[0x20001], 0x55);
+    }
 }
