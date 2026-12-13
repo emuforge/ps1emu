@@ -285,7 +285,10 @@ impl Mdec {
     #[inline]
     pub fn read_status(&self) -> u32 {
         let out_empty = self.out_fifo.is_empty();
-        let busy = self.cmd != ActiveCmd::Idle || !out_empty;
+        // Bit 29 (Command Busy) tracks whether MDEC is still accepting/processing
+        // parameters for an active command; remaining unread words in `out_fifo`
+        // keep bit 31 clear (`out_empty == false`) without stalling `DecDCTinSync`.
+        let busy = self.cmd != ActiveCmd::Idle;
         let dreq_in = self.enable_dma_in && self.cmd != ActiveCmd::Idle;
         let dreq_out = self.enable_dma_out && !out_empty;
         let rem = self.remaining_words.wrapping_sub(1);
@@ -541,8 +544,19 @@ mod tests {
         }
         // Decode 1 word: depth=1 (8-bit), unsigned, 1 param word = (q=1, dc=0) + 0xFE00 EOB
         mdec.write_command(0x2800_0001);
+        assert_ne!(mdec.read_status() & (1 << 29), 0, "busy while awaiting input parameters");
         mdec.write_command(0xFE00_0400);
         assert!(mdec.has_output());
+        assert_eq!(
+            mdec.read_status() & (1 << 29),
+            0,
+            "busy clears once input finishes even while out_fifo still holds unread strips"
+        );
+        assert_eq!(
+            mdec.read_status() & (1 << 31),
+            0,
+            "out_empty bit stays clear while output waits"
+        );
         // Unsigned DC=0 maps to 0x80 across all 64 pixels -> 0x8080_8080
         assert_eq!(mdec.read_data(), 0x8080_8080);
     }
