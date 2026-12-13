@@ -18,6 +18,22 @@ pub const VRAM_HEIGHT: usize = 512;
 /// Total VRAM size in 16-bit halfwords (`512 * 1024 = 524_288`, 1 MiB).
 pub const VRAM_HALFWORD_COUNT: usize = VRAM_WIDTH * VRAM_HEIGHT;
 
+/// Precomputed 15-bit RGB555 (`0..32768`) to 32-bit `RGBA8888` lookup table.
+///
+/// Matches `r = ((px & 0x1F) << 3) as u8; r | (r >> 5)` bit-for-bit for all 32,768 colors.
+static RGB555_TO_RGBA: [[u8; 4]; 32768] = {
+    let mut lut = [[0u8; 4]; 32768];
+    let mut i = 0usize;
+    while i < 32768 {
+        let r = ((i & 0x1F) << 3) as u8;
+        let g = (((i >> 5) & 0x1F) << 3) as u8;
+        let b = (((i >> 10) & 0x1F) << 3) as u8;
+        lut[i] = [r | (r >> 5), g | (g >> 5), b | (b >> 5), 255];
+        i += 1;
+    }
+    lut
+};
+
 /// Active GP0 receive state.
 #[derive(Clone, Debug)]
 enum Gp0Mode {
@@ -424,70 +440,92 @@ impl Gpu {
 
     /// Write a 32-bit command or data word to `GP0` (`0x1F80_1810`).
     pub fn write_gp0(&mut self, word: u32) {
-        match self.mode {
-            Gp0Mode::CpuToVram { dst_x, dst_y, width, height, mut cur_x, mut cur_y } => {
+        match &mut self.mode {
+            Gp0Mode::CpuToVram { dst_x, dst_y, width, height, cur_x, cur_y } => {
+                let d_x = *dst_x;
+                let d_y = *dst_y;
+                let w = *width;
+                let h = *height;
+                let mut cx = *cur_x;
+                let mut cy = *cur_y;
+                let mask = if self.set_mask_bit { 0x8000 } else { 0 };
+                let check_mask = self.check_mask_bit;
+                // Fast path: two halfwords fit on the same scanline without X wrapping or mask check.
+                if !check_mask && cx + 2 <= w && d_x + cx + 2 <= VRAM_WIDTH {
+                    let row = ((d_y + cy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH + d_x + cx;
+                    self.vram[row] = (word as u16) | mask;
+                    self.vram[row + 1] = ((word >> 16) as u16) | mask;
+                    cx += 2;
+                    if cx >= w {
+                        cx = 0;
+                        cy += 1;
+                        if cy >= h {
+                            self.mode = Gp0Mode::Command;
+                            return;
+                        }
+                    }
+                    *cur_x = cx;
+                    *cur_y = cy;
+                    return;
+                }
                 for half in [word as u16, (word >> 16) as u16] {
-                    let vx = (dst_x + cur_x) & (VRAM_WIDTH - 1);
-                    let vy = (dst_y + cur_y) & (VRAM_HEIGHT - 1);
+                    let vx = (d_x + cx) & (VRAM_WIDTH - 1);
+                    let vy = (d_y + cy) & (VRAM_HEIGHT - 1);
                     let idx = vy * VRAM_WIDTH + vx;
-                    if !self.check_mask_bit || (self.vram[idx] & 0x8000) == 0 {
-                        let mask = if self.set_mask_bit { 0x8000 } else { 0 };
+                    if !check_mask || (self.vram[idx] & 0x8000) == 0 {
                         self.vram[idx] = half | mask;
                     }
-                    cur_x += 1;
-                    if cur_x >= width {
-                        cur_x = 0;
-                        cur_y += 1;
-                        if cur_y >= height {
+                    cx += 1;
+                    if cx >= w {
+                        cx = 0;
+                        cy += 1;
+                        if cy >= h {
                             self.mode = Gp0Mode::Command;
                             return;
                         }
                     }
                 }
-                self.mode = Gp0Mode::CpuToVram { dst_x, dst_y, width, height, cur_x, cur_y };
+                *cur_x = cx;
+                *cur_y = cy;
             }
             Gp0Mode::Polyline {
                 gouraud,
                 semi_trans,
-                mut has_prev,
-                mut expecting_color,
-                mut pending_color,
-                mut prev,
+                has_prev,
+                expecting_color,
+                pending_color,
+                prev,
             } => {
+                let g = *gouraud;
+                let st = *semi_trans;
                 // Polyline terminates on (word & 0xF000_F000) == 0x5000_5000 at start of vertex.
-                let at_vertex_start = !gouraud || expecting_color;
+                let at_vertex_start = !g || *expecting_color;
                 if at_vertex_start && (word & 0xF000_F000) == 0x5000_5000 {
                     self.mode = Gp0Mode::Command;
                     return;
                 }
-                if gouraud && expecting_color {
-                    pending_color = unpack_rgb(word);
-                    expecting_color = false;
+                if g && *expecting_color {
+                    *pending_color = unpack_rgb(word);
+                    *expecting_color = false;
                 } else {
+                    let color = *pending_color;
                     let v = Vertex {
                         x: sign_extend_11(word) + self.draw_offset_x,
                         y: sign_extend_11(word >> 16) + self.draw_offset_y,
-                        r: pending_color.0,
-                        g: pending_color.1,
-                        b: pending_color.2,
+                        r: color.0,
+                        g: color.1,
+                        b: color.2,
                         u: 0,
                         v: 0,
                     };
-                    if has_prev {
-                        self.draw_line(prev, v, gouraud, semi_trans);
+                    let prev_vert = if *has_prev { Some(*prev) } else { None };
+                    *prev = v;
+                    *has_prev = true;
+                    *expecting_color = g;
+                    if let Some(p) = prev_vert {
+                        self.draw_line(p, v, g, st);
                     }
-                    prev = v;
-                    has_prev = true;
-                    expecting_color = gouraud;
                 }
-                self.mode = Gp0Mode::Polyline {
-                    gouraud,
-                    semi_trans,
-                    has_prev,
-                    expecting_color,
-                    pending_color,
-                    prev,
-                };
             }
             Gp0Mode::Command => {
                 if self.cmd_len == 0 {
@@ -634,11 +672,18 @@ impl Gpu {
                 if w == 0 || h == 0 {
                     return;
                 }
-                for dy in 0..h {
-                    let row = ((y0 + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
-                    for dx in 0..w {
-                        let vx = (x0 + dx) & (VRAM_WIDTH - 1);
-                        self.vram[row + vx] = fill;
+                if x0 + w <= VRAM_WIDTH {
+                    for dy in 0..h {
+                        let row = ((y0 + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                        self.vram[row + x0..row + x0 + w].fill(fill);
+                    }
+                } else {
+                    let first = VRAM_WIDTH - x0;
+                    let second = w - first;
+                    for dy in 0..h {
+                        let row = ((y0 + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                        self.vram[row + x0..row + VRAM_WIDTH].fill(fill);
+                        self.vram[row..row + second].fill(fill);
                     }
                 }
             }
@@ -786,15 +831,44 @@ impl Gpu {
                 let w = (((wh & 0x3FF).wrapping_sub(1)) & 0x3FF) as usize + 1;
                 let h = ((((wh >> 16) & 0x1FF).wrapping_sub(1)) & 0x1FF) as usize + 1;
                 let mask = if self.set_mask_bit { 0x8000 } else { 0 };
+                let check_mask = self.check_mask_bit;
+                let no_x_wrap = src_x + w <= VRAM_WIDTH && dst_x + w <= VRAM_WIDTH;
                 for dy in 0..h {
                     let sy = ((src_y + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
                     let ty = ((dst_y + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                    let src_start = sy + src_x;
+                    let dst_start = ty + dst_x;
+                    if no_x_wrap && (sy != ty || src_x + w <= dst_x || dst_x + w <= src_x) {
+                        if !check_mask && mask == 0 {
+                            self.vram.copy_within(src_start..src_start + w, dst_start);
+                            continue;
+                        }
+                        let (src_slice, dst_slice) = if src_start < dst_start {
+                            let (left, right) = self.vram.split_at_mut(dst_start);
+                            (&left[src_start..src_start + w], &mut right[..w])
+                        } else {
+                            let (left, right) = self.vram.split_at_mut(src_start);
+                            (&right[..w], &mut left[dst_start..dst_start + w])
+                        };
+                        if !check_mask {
+                            for (&px, dst_px) in src_slice.iter().zip(dst_slice.iter_mut()) {
+                                *dst_px = px | mask;
+                            }
+                        } else {
+                            for (&px, dst_px) in src_slice.iter().zip(dst_slice.iter_mut()) {
+                                if (*dst_px & 0x8000) == 0 {
+                                    *dst_px = px | mask;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     for dx in 0..w {
                         let sx = (src_x + dx) & (VRAM_WIDTH - 1);
                         let tx = (dst_x + dx) & (VRAM_WIDTH - 1);
                         let pixel = self.vram[sy + sx];
                         let dst_idx = ty + tx;
-                        if !self.check_mask_bit || (self.vram[dst_idx] & 0x8000) == 0 {
+                        if !check_mask || (self.vram[dst_idx] & 0x8000) == 0 {
                             self.vram[dst_idx] = pixel | mask;
                         }
                     }
@@ -977,33 +1051,71 @@ impl Gpu {
         let base_y = usize::from(self.display_vram_y);
 
         if self.rgb24_display {
-            for y in 0..height {
-                let row = ((base_y + y) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
-                let dst_row = y * width * 3;
-                for x in 0..width {
-                    let byte_off = base_x * 2 + x * 3;
-                    let r = self.vram_byte(row, byte_off);
-                    let g = self.vram_byte(row, byte_off + 1);
-                    let b = self.vram_byte(row, byte_off + 2);
-                    let d = dst_row + x * 3;
-                    out[d] = r;
-                    out[d + 1] = g;
-                    out[d + 2] = b;
+            if (width & 1) == 0 && base_x * 2 + width * 3 <= VRAM_WIDTH * 2 {
+                let halfs_per_row = (width / 2) * 3;
+                let row_bytes = width * 3;
+                for y in 0..height {
+                    let row = ((base_y + y) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                    let src = &self.vram[row + base_x..row + base_x + halfs_per_row];
+                    let dst = &mut out[y * row_bytes..(y + 1) * row_bytes];
+                    for (&[h0, h1, h2], chunk) in
+                        src.as_chunks::<3>().0.iter().zip(dst.as_chunks_mut::<6>().0.iter_mut())
+                    {
+                        *chunk = [
+                            h0 as u8,
+                            (h0 >> 8) as u8,
+                            h1 as u8,
+                            (h1 >> 8) as u8,
+                            h2 as u8,
+                            (h2 >> 8) as u8,
+                        ];
+                    }
+                }
+            } else {
+                for y in 0..height {
+                    let row = ((base_y + y) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                    let dst_row = y * width * 3;
+                    for x in 0..width {
+                        let byte_off = base_x * 2 + x * 3;
+                        let r = self.vram_byte(row, byte_off);
+                        let g = self.vram_byte(row, byte_off + 1);
+                        let b = self.vram_byte(row, byte_off + 2);
+                        let d = dst_row + x * 3;
+                        out[d] = r;
+                        out[d + 1] = g;
+                        out[d + 2] = b;
+                    }
                 }
             }
         } else {
-            for y in 0..height {
-                let row = ((base_y + y) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
-                let dst_row = y * width * 3;
-                for x in 0..width {
-                    let px = self.vram[row + ((base_x + x) & (VRAM_WIDTH - 1))];
-                    let r = ((px & 0x1F) << 3) as u8;
-                    let g = (((px >> 5) & 0x1F) << 3) as u8;
-                    let b = (((px >> 10) & 0x1F) << 3) as u8;
-                    let d = dst_row + x * 3;
-                    out[d] = r | (r >> 5);
-                    out[d + 1] = g | (g >> 5);
-                    out[d + 2] = b | (b >> 5);
+            let dst_pixels = out.as_chunks_mut::<3>().0;
+            if base_x + width <= VRAM_WIDTH {
+                for y in 0..height {
+                    let row = ((base_y + y) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                    let src = &self.vram[row + base_x..row + base_x + width];
+                    let dst = &mut dst_pixels[y * width..(y + 1) * width];
+                    for (&px, out_px) in src.iter().zip(dst.iter_mut()) {
+                        let c = RGB555_TO_RGBA[usize::from(px & 0x7FFF)];
+                        *out_px = [c[0], c[1], c[2]];
+                    }
+                }
+            } else {
+                let first = VRAM_WIDTH - base_x;
+                let second = width - first;
+                for y in 0..height {
+                    let row = ((base_y + y) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                    let dst = &mut dst_pixels[y * width..(y + 1) * width];
+                    for (&px, out_px) in
+                        self.vram[row + base_x..row + VRAM_WIDTH].iter().zip(&mut dst[..first])
+                    {
+                        let c = RGB555_TO_RGBA[usize::from(px & 0x7FFF)];
+                        *out_px = [c[0], c[1], c[2]];
+                    }
+                    for (&px, out_px) in self.vram[row..row + second].iter().zip(&mut dst[first..])
+                    {
+                        let c = RGB555_TO_RGBA[usize::from(px & 0x7FFF)];
+                        *out_px = [c[0], c[1], c[2]];
+                    }
                 }
             }
         }
@@ -1027,35 +1139,71 @@ impl Gpu {
         let base_y = usize::from(self.display_vram_y);
 
         if self.rgb24_display {
-            for y in 0..height {
-                let row = ((base_y + y) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
-                let dst_row = y * width * 4;
-                for x in 0..width {
-                    let byte_off = base_x * 2 + x * 3;
-                    let r = self.vram_byte(row, byte_off);
-                    let g = self.vram_byte(row, byte_off + 1);
-                    let b = self.vram_byte(row, byte_off + 2);
-                    let d = dst_row + x * 4;
-                    out[d] = r;
-                    out[d + 1] = g;
-                    out[d + 2] = b;
-                    out[d + 3] = 255;
+            if (width & 1) == 0 && base_x * 2 + width * 3 <= VRAM_WIDTH * 2 {
+                let halfs_per_row = (width / 2) * 3;
+                let row_bytes = width * 4;
+                for y in 0..height {
+                    let row = ((base_y + y) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                    let src = &self.vram[row + base_x..row + base_x + halfs_per_row];
+                    let dst = &mut out[y * row_bytes..(y + 1) * row_bytes];
+                    for (&[h0, h1, h2], chunk) in
+                        src.as_chunks::<3>().0.iter().zip(dst.as_chunks_mut::<8>().0.iter_mut())
+                    {
+                        *chunk = [
+                            h0 as u8,
+                            (h0 >> 8) as u8,
+                            h1 as u8,
+                            255,
+                            (h1 >> 8) as u8,
+                            h2 as u8,
+                            (h2 >> 8) as u8,
+                            255,
+                        ];
+                    }
+                }
+            } else {
+                for y in 0..height {
+                    let row = ((base_y + y) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                    let dst_row = y * width * 4;
+                    for x in 0..width {
+                        let byte_off = base_x * 2 + x * 3;
+                        let r = self.vram_byte(row, byte_off);
+                        let g = self.vram_byte(row, byte_off + 1);
+                        let b = self.vram_byte(row, byte_off + 2);
+                        let d = dst_row + x * 4;
+                        out[d] = r;
+                        out[d + 1] = g;
+                        out[d + 2] = b;
+                        out[d + 3] = 255;
+                    }
                 }
             }
         } else {
-            for y in 0..height {
-                let row = ((base_y + y) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
-                let dst_row = y * width * 4;
-                for x in 0..width {
-                    let px = self.vram[row + ((base_x + x) & (VRAM_WIDTH - 1))];
-                    let r = ((px & 0x1F) << 3) as u8;
-                    let g = (((px >> 5) & 0x1F) << 3) as u8;
-                    let b = (((px >> 10) & 0x1F) << 3) as u8;
-                    let d = dst_row + x * 4;
-                    out[d] = r | (r >> 5);
-                    out[d + 1] = g | (g >> 5);
-                    out[d + 2] = b | (b >> 5);
-                    out[d + 3] = 255;
+            let dst_pixels = out.as_chunks_mut::<4>().0;
+            if base_x + width <= VRAM_WIDTH {
+                for y in 0..height {
+                    let row = ((base_y + y) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                    let src = &self.vram[row + base_x..row + base_x + width];
+                    let dst = &mut dst_pixels[y * width..(y + 1) * width];
+                    for (&px, out_px) in src.iter().zip(dst.iter_mut()) {
+                        *out_px = RGB555_TO_RGBA[usize::from(px & 0x7FFF)];
+                    }
+                }
+            } else {
+                let first = VRAM_WIDTH - base_x;
+                let second = width - first;
+                for y in 0..height {
+                    let row = ((base_y + y) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                    let dst = &mut dst_pixels[y * width..(y + 1) * width];
+                    for (&px, out_px) in
+                        self.vram[row + base_x..row + VRAM_WIDTH].iter().zip(&mut dst[..first])
+                    {
+                        *out_px = RGB555_TO_RGBA[usize::from(px & 0x7FFF)];
+                    }
+                    for (&px, out_px) in self.vram[row..row + second].iter().zip(&mut dst[first..])
+                    {
+                        *out_px = RGB555_TO_RGBA[usize::from(px & 0x7FFF)];
+                    }
                 }
             }
         }
@@ -1170,5 +1318,251 @@ mod tests {
 
         gpu.set_scanline_status(240, true, true);
         assert_eq!(gpu.read_gpustat() >> 31, 0, "following vblank start flips back to even");
+    }
+
+    fn ref_read_display_rgb24(gpu: &Gpu, out: &mut Vec<u8>) -> (usize, usize) {
+        let (width, height) = gpu.display_resolution();
+        out.resize(width * height * 3, 0);
+        if gpu.display_disabled {
+            out.fill(0);
+            return (width, height);
+        }
+        let base_x = usize::from(gpu.display_vram_x);
+        let base_y = usize::from(gpu.display_vram_y);
+        if gpu.rgb24_display {
+            for y in 0..height {
+                let row = ((base_y + y) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                let dst_row = y * width * 3;
+                for x in 0..width {
+                    let byte_off = base_x * 2 + x * 3;
+                    out[dst_row + x * 3] = gpu.vram_byte(row, byte_off);
+                    out[dst_row + x * 3 + 1] = gpu.vram_byte(row, byte_off + 1);
+                    out[dst_row + x * 3 + 2] = gpu.vram_byte(row, byte_off + 2);
+                }
+            }
+        } else {
+            for y in 0..height {
+                let row = ((base_y + y) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                let dst_row = y * width * 3;
+                for x in 0..width {
+                    let px = gpu.vram[row + ((base_x + x) & (VRAM_WIDTH - 1))];
+                    let r = ((px & 0x1F) << 3) as u8;
+                    let g = (((px >> 5) & 0x1F) << 3) as u8;
+                    let b = (((px >> 10) & 0x1F) << 3) as u8;
+                    out[dst_row + x * 3] = r | (r >> 5);
+                    out[dst_row + x * 3 + 1] = g | (g >> 5);
+                    out[dst_row + x * 3 + 2] = b | (b >> 5);
+                }
+            }
+        }
+        (width, height)
+    }
+
+    fn ref_read_display_rgba(gpu: &Gpu, out: &mut Vec<u8>) -> (usize, usize) {
+        let (width, height) = gpu.display_resolution();
+        out.resize(width * height * 4, 0);
+        if gpu.display_disabled {
+            for px in out.as_chunks_mut::<4>().0 {
+                *px = [0, 0, 0, 255];
+            }
+            return (width, height);
+        }
+        let base_x = usize::from(gpu.display_vram_x);
+        let base_y = usize::from(gpu.display_vram_y);
+        if gpu.rgb24_display {
+            for y in 0..height {
+                let row = ((base_y + y) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                let dst_row = y * width * 4;
+                for x in 0..width {
+                    let byte_off = base_x * 2 + x * 3;
+                    out[dst_row + x * 4] = gpu.vram_byte(row, byte_off);
+                    out[dst_row + x * 4 + 1] = gpu.vram_byte(row, byte_off + 1);
+                    out[dst_row + x * 4 + 2] = gpu.vram_byte(row, byte_off + 2);
+                    out[dst_row + x * 4 + 3] = 255;
+                }
+            }
+        } else {
+            for y in 0..height {
+                let row = ((base_y + y) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                let dst_row = y * width * 4;
+                for x in 0..width {
+                    let px = gpu.vram[row + ((base_x + x) & (VRAM_WIDTH - 1))];
+                    let r = ((px & 0x1F) << 3) as u8;
+                    let g = (((px >> 5) & 0x1F) << 3) as u8;
+                    let b = (((px >> 10) & 0x1F) << 3) as u8;
+                    out[dst_row + x * 4] = r | (r >> 5);
+                    out[dst_row + x * 4 + 1] = g | (g >> 5);
+                    out[dst_row + x * 4 + 2] = b | (b >> 5);
+                    out[dst_row + x * 4 + 3] = 255;
+                }
+            }
+        }
+        (width, height)
+    }
+
+    #[test]
+    fn rgb555_lut_matches_bit_expansion_for_all_values() {
+        for px in 0u32..=0xFFFF {
+            let r = ((px & 0x1F) << 3) as u8;
+            let g = (((px >> 5) & 0x1F) << 3) as u8;
+            let b = (((px >> 10) & 0x1F) << 3) as u8;
+            let expected = [r | (r >> 5), g | (g >> 5), b | (b >> 5), 255];
+            assert_eq!(RGB555_TO_RGBA[(px & 0x7FFF) as usize], expected);
+        }
+    }
+
+    #[test]
+    fn display_readout_rgb24_and_rgba_bit_exact_including_wrap_and_24bit() {
+        let mut gpu = Gpu::new();
+        // Fill VRAM with deterministic pattern covering all bit combinations.
+        let mut state = 0xA5A5_1234_5678_9ABCu64;
+        for slot in gpu.vram.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *slot = (state >> 16) as u16;
+        }
+
+        let configs = [
+            // (display_disabled, rgb24, mode_word, base_x, base_y)
+            (true, false, 0x0800_0001u32, 0u32, 0u32),
+            (false, false, 0x0800_0000, 0, 0), // 256x240 15-bit non-wrap
+            (false, false, 0x0800_0001, 320, 240), // 320x240 15-bit non-wrap
+            (false, false, 0x0800_0040, 800, 400), // 368x240 15-bit X+Y wrap
+            (false, false, 0x0800_0002, 960, 500), // 512x240 15-bit X+Y wrap
+            (false, false, 0x0800_0027, 1022, 490), // 640x480i 15-bit X+Y wrap
+            (false, true, 0x0800_0011, 0, 0),  // 320x240 24-bit non-wrap
+            (false, true, 0x0800_0013, 0, 100), // 640x240 24-bit non-wrap (640*3=1920 <= 2048)
+            (false, true, 0x0800_0011, 700, 450), // 320x240 24-bit X+Y wrap
+            (false, true, 0x0800_0013, 500, 480), // 640x240 24-bit X+Y wrap
+        ];
+
+        let mut opt_buf = Vec::new();
+        let mut ref_buf = Vec::new();
+        for &(disabled, rgb24, mode, bx, by) in &configs {
+            gpu.write_gp1(0x0300_0000 | u32::from(disabled));
+            gpu.write_gp1(mode | if rgb24 { 1 << 4 } else { 0 });
+            gpu.write_gp1(0x0500_0000 | (by << 10) | bx);
+
+            let res_opt = gpu.read_display_rgb24(&mut opt_buf);
+            let res_ref = ref_read_display_rgb24(&gpu, &mut ref_buf);
+            assert_eq!(res_opt, res_ref);
+            assert_eq!(opt_buf, ref_buf, "rgb24 mismatch for mode={mode:#x}, bx={bx}, by={by}");
+
+            let res_opt = gpu.read_display_rgba(&mut opt_buf);
+            let res_ref = ref_read_display_rgba(&gpu, &mut ref_buf);
+            assert_eq!(res_opt, res_ref);
+            assert_eq!(opt_buf, ref_buf, "rgba mismatch for mode={mode:#x}, bx={bx}, by={by}");
+        }
+    }
+
+    #[test]
+    fn gp0_quick_fill_vram_blit_and_cpu_upload_bit_exact() {
+        let mut gpu = Gpu::new();
+        let mut ref_vram = vec![0u16; VRAM_HALFWORD_COUNT];
+
+        // Seed VRAM identically.
+        for i in 0..VRAM_HALFWORD_COUNT {
+            let val =
+                ((i.wrapping_mul(2654435761) >> 16) as u16) ^ if (i & 3) == 0 { 0x8000 } else { 0 };
+            gpu.vram[i] = val;
+            ref_vram[i] = val;
+        }
+
+        // 1. Wrapping GP0(02h) quick fill: x0=976, y0=508, w=96, h=8.
+        let fill_color = 0x0012_3456u32;
+        let fill16 =
+            ((0x56 >> 3) as u16) | (((0x34 >> 3) as u16) << 5) | (((0x12 >> 3) as u16) << 10);
+        gpu.write_gp0(0x0200_0000 | fill_color);
+        gpu.write_gp0((508 << 16) | 976);
+        gpu.write_gp0((8 << 16) | 96);
+        for dy in 0..8 {
+            let row = ((508 + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+            for dx in 0..96 {
+                ref_vram[row + ((976 + dx) & (VRAM_WIDTH - 1))] = fill16;
+            }
+        }
+        assert_eq!(gpu.vram.as_slice(), ref_vram.as_slice(), "wrapping quick fill mismatch");
+
+        // 2. VRAM-to-VRAM blits: non-overlapping, same-row overlapping (dst > src), wrapping, mask bits.
+        let blits = [
+            (10usize, 20usize, 100usize, 200usize, 64usize, 16usize, false, false),
+            (10, 20, 100, 20, 40, 8, true, false),
+            (10, 20, 100, 20, 40, 8, true, true),
+            (10, 30, 14, 30, 32, 4, false, false), // same-row overlap: dst_x > src_x!
+            (990, 505, 1000, 508, 60, 10, false, true), // X + Y wrap
+        ];
+        for &(sx, sy, dx, dy, w, h, set_m, chk_m) in &blits {
+            let e6 = u32::from(set_m) | (u32::from(chk_m) << 1);
+            gpu.write_gp0(0xE600_0000 | e6);
+            gpu.write_gp0(0x8000_0000);
+            gpu.write_gp0(((sy as u32) << 16) | (sx as u32));
+            gpu.write_gp0(((dy as u32) << 16) | (dx as u32));
+            gpu.write_gp0(((h as u32) << 16) | (w as u32));
+
+            let mask = if set_m { 0x8000 } else { 0 };
+            for ry in 0..h {
+                let srow = ((sy + ry) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                let trow = ((dy + ry) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                for rx in 0..w {
+                    let px = ref_vram[srow + ((sx + rx) & (VRAM_WIDTH - 1))];
+                    let dst_idx = trow + ((dx + rx) & (VRAM_WIDTH - 1));
+                    if !chk_m || (ref_vram[dst_idx] & 0x8000) == 0 {
+                        ref_vram[dst_idx] = px | mask;
+                    }
+                }
+            }
+            assert_eq!(
+                gpu.vram.as_slice(),
+                ref_vram.as_slice(),
+                "VRAM blit mismatch ({sx},{sy})->({dx},{dy}) {w}x{h} set={set_m} chk={chk_m}"
+            );
+        }
+
+        // 3. CPU-to-VRAM uploads: even width, odd width, X wrap, mask bits.
+        let uploads = [
+            (32usize, 40usize, 10usize, 3usize, false, false),
+            (1020, 510, 7, 4, true, false),
+            (100, 100, 5, 3, true, true),
+        ];
+        for &(dx, dy, w, h, set_m, chk_m) in &uploads {
+            let e6 = u32::from(set_m) | (u32::from(chk_m) << 1);
+            gpu.write_gp0(0xE600_0000 | e6);
+            gpu.write_gp0(0xA000_0000);
+            gpu.write_gp0(((dy as u32) << 16) | (dx as u32));
+            gpu.write_gp0(((h as u32) << 16) | (w as u32));
+
+            let mask = if set_m { 0x8000 } else { 0 };
+            let total_halfs = w * h;
+            let total_words = total_halfs.div_ceil(2);
+            let mut cx = 0usize;
+            let mut cy = 0usize;
+            for i in 0..total_words {
+                let word = 0x1357_2468u32.wrapping_add((i as u32).wrapping_mul(0x0101_0305));
+                gpu.write_gp0(word);
+                for half in [word as u16, (word >> 16) as u16] {
+                    if cy >= h {
+                        break;
+                    }
+                    let vx = (dx + cx) & (VRAM_WIDTH - 1);
+                    let vy = (dy + cy) & (VRAM_HEIGHT - 1);
+                    let idx = vy * VRAM_WIDTH + vx;
+                    if !chk_m || (ref_vram[idx] & 0x8000) == 0 {
+                        ref_vram[idx] = half | mask;
+                    }
+                    cx += 1;
+                    if cx >= w {
+                        cx = 0;
+                        cy += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                gpu.vram.as_slice(),
+                ref_vram.as_slice(),
+                "CPU-to-VRAM mismatch ({dx},{dy}) {w}x{h} set={set_m} chk={chk_m}"
+            );
+            assert_ne!(gpu.read_gpustat() & (1 << 26), 0, "GPU should return to Command mode");
+        }
     }
 }
