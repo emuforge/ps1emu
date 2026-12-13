@@ -376,6 +376,7 @@ fn boot_disc(args: &[String]) -> ExitCode {
     let mut dump_wav: Option<&str> = None;
     let mut trace_bios = false;
     let mut trace_hw = false;
+    let mut dump_addrs: Vec<u32> = Vec::new();
     let mut presses: Vec<(u32, u32, u16)> = Vec::new();
     #[cfg(feature = "firmware")]
     let mut firmware_path: Option<&str> = None;
@@ -445,6 +446,14 @@ fn boot_disc(args: &[String]) -> ExitCode {
             }
             "--trace-bios" => trace_bios = true,
             "--trace-hw" => trace_hw = true,
+            "--dump-addr" => {
+                i += 1;
+                if let Some(s) = args.get(i)
+                    && let Ok(a) = u32::from_str_radix(s.trim_start_matches("0x"), 16)
+                {
+                    dump_addrs.push(a);
+                }
+            }
             #[cfg(feature = "firmware")]
             "--firmware" => {
                 i += 1;
@@ -587,15 +596,62 @@ fn boot_disc(args: &[String]) -> ExitCode {
     );
     if trace_bios {
         eprint!("{}", sys.bus.bios.format_call_summary());
-        let base = sys.cpu.pc.saturating_sub(16) & !3;
-        if (0x8000_0000..0x8020_0000).contains(&base) || base < 0x0020_0000 {
-            eprint!("code@0x{base:08X}:");
-            for off in (0..40u32).step_by(4) {
-                let a = ((base.wrapping_add(off)) & 0x1F_FFFF) as usize;
-                let w = u32::from_le_bytes(sys.bus.ram[a..a + 4].try_into().unwrap());
-                eprint!(" {:08X}", w);
+        let r = &sys.cpu.regs;
+        eprintln!(
+            "regs: v0={:08X} v1={:08X} a0={:08X} a1={:08X} a2={:08X} a3={:08X} s0={:08X} s1={:08X} s2={:08X} s3={:08X} s4={:08X} s5={:08X} s6={:08X} s7={:08X} gp={:08X} sp={:08X} fp={:08X} ra={:08X}",
+            r[2],
+            r[3],
+            r[4],
+            r[5],
+            r[6],
+            r[7],
+            r[16],
+            r[17],
+            r[18],
+            r[19],
+            r[20],
+            r[21],
+            r[22],
+            r[23],
+            r[28],
+            r[29],
+            r[30],
+            r[31]
+        );
+        let dump_words = |label: &str, center: u32| {
+            let base = center.saturating_sub(32) & !3;
+            if (0x8000_0000..0x8020_0000).contains(&base) || base < 0x0020_0000 {
+                eprint!("{label}@0x{base:08X}:");
+                for off in (0..96u32).step_by(4) {
+                    let a = ((base.wrapping_add(off)) & 0x1F_FFFF) as usize;
+                    let w = u32::from_le_bytes(sys.bus.ram[a..a + 4].try_into().unwrap());
+                    eprint!(" {:08X}", w);
+                }
+                eprintln!();
             }
-            eprintln!();
+        };
+        dump_words("code", sys.cpu.pc);
+        dump_words("ra_code", sys.cpu.regs[31]);
+        for &addr in &dump_addrs {
+            dump_words(&format!("mem_{addr:08X}"), addr);
+        }
+        // Report any game-patched A0/B0/C0 table entries.
+        for (tbl_idx, (tname, tbase)) in [
+            ("A0", ps1_bios::rom::RAM_A0_TABLE),
+            ("B0", ps1_bios::rom::RAM_B0_TABLE),
+            ("C0", ps1_bios::rom::RAM_C0_TABLE),
+        ]
+        .iter()
+        .enumerate()
+        {
+            for fn_idx in 0..256u32 {
+                let a = ((tbase + fn_idx * 4) & 0x1F_FFFF) as usize;
+                let w = u32::from_le_bytes(sys.bus.ram[a..a + 4].try_into().unwrap());
+                let def = ps1_bios::rom::stub_addr(tbl_idx as u32, fn_idx);
+                if w != def {
+                    eprintln!("patched {tname}[0x{fn_idx:02X}] = 0x{w:08X} (default 0x{def:08X})");
+                }
+            }
         }
     }
 

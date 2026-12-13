@@ -52,6 +52,12 @@ pub const RAM_PCB_SLOT: u32 = 0x8000_0E20;
 pub const RAM_TCB_ARRAY: u32 = 0x8000_1000;
 /// Main RAM base address of the `EvCB` array (`0x1C` bytes per event).
 pub const RAM_EVCB_ARRAY: u32 = 0x8000_2000;
+/// Main RAM stub address for `C(06h) ExceptionHandler` (provides safe kernel-RAM
+/// target metadata at `+0x70/+0x74` for SDK patchers inspecting `GetC0Table()[0x06]`).
+pub const RAM_C0_06_STUB: u32 = 0x8000_6000;
+/// Main RAM scratch target (`0x8000_7000`) referenced by `RAM_C0_06_STUB + 0x70/+0x74`
+/// so SDK patchers write into kernel workspace instead of user game RAM.
+pub const RAM_PATCH_SCRATCH: u32 = 0x8000_7000;
 /// Main RAM kernel exception stack top (`0x8000_FFF0`).
 pub const KERNEL_EXC_STACK: u32 = 0x8000_FFF0;
 

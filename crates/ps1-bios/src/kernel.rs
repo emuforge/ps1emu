@@ -7,10 +7,11 @@ use std::collections::VecDeque;
 use crate::BiosHost;
 use crate::rom::{
     A0_DISPATCH_PC, B0_DISPATCH_PC, C0_DISPATCH_PC, EXC_HANDLER_PC, EXEC_RET_PC, IDLE_LOOP_PC,
-    KERNEL_EXC_STACK, RAM_A0_TABLE, RAM_B0_TABLE, RAM_C0_TABLE, RAM_EVCB_ARRAY, RAM_PCB_SLOT,
-    RAM_SYSINTRP_HEADS, RAM_TCB_ARRAY, RFE_EXIT_PC, ROM_FONT_BASE, ROM_VERSION_STR, TRAP_A0_BASE,
-    TRAP_B0_BASE, TRAP_BOOT, TRAP_C0_BASE, TRAP_EXC_ENTER, TRAP_EXC_NEXT, TRAP_EXC_RFE,
-    TRAP_EXEC_RET, TRAP_WAIT_EVENT, WAIT_EVENT_PC, jr, lui, nop, ori, stub_addr,
+    KERNEL_EXC_STACK, RAM_A0_TABLE, RAM_B0_TABLE, RAM_C0_06_STUB, RAM_C0_TABLE, RAM_EVCB_ARRAY,
+    RAM_PATCH_SCRATCH, RAM_PCB_SLOT, RAM_SYSINTRP_HEADS, RAM_TCB_ARRAY, RFE_EXIT_PC, ROM_FONT_BASE,
+    ROM_VERSION_STR, TRAP_A0_BASE, TRAP_B0_BASE, TRAP_BOOT, TRAP_C0_BASE, TRAP_EXC_ENTER,
+    TRAP_EXC_NEXT, TRAP_EXC_RFE, TRAP_EXEC_RET, TRAP_WAIT_EVENT, WAIT_EVENT_PC, jr, lui, nop, ori,
+    stub_addr,
 };
 
 /// Size of a single Thread Control Block (`TCB`) in Main RAM.
@@ -335,6 +336,15 @@ impl KernelState {
             write_ram32(ram, RAM_B0_TABLE + fn_idx * 4, stub_addr(1, fn_idx));
             write_ram32(ram, RAM_C0_TABLE + fn_idx * 4, stub_addr(2, fn_idx));
         }
+
+        // Place `C(06h) ExceptionHandler` trampoline in kernel RAM so PsyQ `libcard`/`libpad`
+        // patchers that read `GetC0Table()[0x06]` (+0x70/+0x74 lui/ori address pair) patch
+        // safely inside kernel workspace (`RAM_PATCH_SCRATCH = 0x8000_7000`) instead of
+        // decoding ROM stub opcodes into user game RAM (`0x8008_0028`).
+        emit_jump(ram, RAM_C0_06_STUB, 26, EXC_HANDLER_PC);
+        write_ram32(ram, RAM_C0_06_STUB + 0x70, lui(0, (RAM_PATCH_SCRATCH >> 16) as u16));
+        write_ram32(ram, RAM_C0_06_STUB + 0x74, ori(0, 0, RAM_PATCH_SCRATCH as u16));
+        write_ram32(ram, RAM_C0_TABLE + 0x06 * 4, RAM_C0_06_STUB);
 
         // Control Block Table at 0x8000_0100..0x8000_0128.
         write_ram32(ram, 0x8000_0100, RAM_SYSINTRP_HEADS);

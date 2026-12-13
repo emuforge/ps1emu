@@ -486,4 +486,30 @@ mod tests {
         assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x51));
         assert_eq!(host.regs[2], 0xFFFF_FFFF);
     }
+
+    #[test]
+    fn c0_exception_handler_table_entry_points_patchers_into_kernel_scratch() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // GetC0Table() -> RAM_C0_TABLE; C0[0x06] points to RAM_C0_06_STUB.
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x56));
+        let c0_table = host.regs[2];
+        let c0_06 = u32::from_le_bytes(
+            host.ram[((c0_table + 0x18) & 0x1F_FFFF) as usize..][..4].try_into().unwrap(),
+        );
+        assert_eq!(c0_06, rom::RAM_C0_06_STUB);
+
+        // SDK card/pad patchers decode (low16(*(c0_06 + 0x70)) << 16) + low16(*(c0_06 + 0x74)).
+        let w70 = u32::from_le_bytes(
+            host.ram[((c0_06 + 0x70) & 0x1F_FFFF) as usize..][..4].try_into().unwrap(),
+        );
+        let w74 = u32::from_le_bytes(
+            host.ram[((c0_06 + 0x74) & 0x1F_FFFF) as usize..][..4].try_into().unwrap(),
+        );
+        let target = ((w70 & 0xFFFF) << 16).wrapping_add(w74 & 0xFFFF);
+        assert_eq!(target, rom::RAM_PATCH_SCRATCH);
+        assert!((0x8000_0000..0x8001_0000).contains(&target));
+    }
 }
