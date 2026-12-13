@@ -660,4 +660,49 @@ mod tests {
             u32::from_le_bytes(host.ram[(new_pcb & 0x1F_FFFF) as usize..][..4].try_into().unwrap());
         assert_eq!(active_tcb, tcb5);
     }
+
+    #[test]
+    fn dcb_table_exposes_bu_and_dispatches_patched_firstfile() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        host.mc_present[0] = true;
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        let read32 = |ram: &[u8], addr: u32| -> u32 {
+            let idx = (addr & 0x1F_FFFC) as usize;
+            u32::from_le_bytes(ram[idx..idx + 4].try_into().unwrap())
+        };
+        let dcb_base = read32(&host.ram, 0x8000_0150);
+        let dcb_size = read32(&host.ram, 0x8000_0154);
+        assert_eq!(dcb_base, rom::RAM_DCB_ARRAY);
+        assert_eq!(dcb_size, 10 * 0x50);
+
+        let mut bu_dcb = None;
+        for idx in 0..10u32 {
+            let dcb = dcb_base + idx * 0x50;
+            let name_ptr = read32(&host.ram, dcb);
+            if name_ptr != 0 {
+                let off = (name_ptr & 0x1F_FFFF) as usize;
+                if &host.ram[off..off + 3] == b"bu\0" {
+                    bu_dcb = Some(dcb);
+                    break;
+                }
+            }
+        }
+        let bu_dcb = bu_dcb.expect("built-in 'bu' DCB must exist");
+        assert_eq!(read32(&host.ram, bu_dcb + 0x34), rom::DCB_FIRSTFILE_PC);
+
+        let hook_pc = 0x8008_0050u32;
+        let off = ((bu_dcb + 0x34) & 0x1F_FFFC) as usize;
+        host.ram[off..off + 4].copy_from_slice(&hook_pc.to_le_bytes());
+
+        host.ram[0x1_0000..0x1_0007].copy_from_slice(b"bu00:*\0");
+        host.regs[4] = 0x8001_0000;
+        host.regs[5] = 0x8001_0100;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x42));
+        assert_eq!(host.pc, hook_pc);
+        assert_eq!(host.regs[4], rom::RAM_SCRATCH_FCB);
+        assert_eq!(host.regs[5], 0x8001_0000);
+        assert_eq!(host.regs[6], 0x8001_0100);
+    }
 }
