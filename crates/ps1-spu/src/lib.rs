@@ -634,6 +634,15 @@ impl Spu {
         }
     }
 
+    /// Bulk-push stereo 44.1 kHz samples from the CD-ROM into the SPU mixer.
+    pub fn push_cd_audio_slice(&mut self, samples: &[(i16, i16)]) {
+        let cap = 32_768usize.saturating_sub(self.cd_audio_fifo.len());
+        let n = samples.len().min(cap);
+        if n > 0 {
+            self.cd_audio_fifo.extend(samples[..n].iter().copied());
+        }
+    }
+
     /// True when SPU IRQ9 is enabled (`SPUCNT.15` + `SPUCNT.6`) and not yet latched,
     /// so mid-frame SPU catch-up can deliver time-sensitive IRQ9 ticks (e.g. voice timers).
     #[inline]
@@ -669,6 +678,57 @@ impl Spu {
         let a = (addr as usize) & (SPU_RAM_BYTES - 2);
         self.check_irq(a as u32);
         u16::from_le_bytes([self.ram[a], self.ram[a + 1]])
+    }
+
+    /// Bulk-write a contiguous 4-byte-aligned byte slice via DMA4 (RAM -> SPU RAM),
+    /// matching repeated `write_dma_word` calls including IRQ9 checks.
+    pub fn write_dma_bytes(&mut self, src: &[u8]) {
+        let len = src.len();
+        let addr = (self.transfer_cur_addr as usize) & (SPU_RAM_BYTES - 2);
+        if (self.transfer_cur_addr & 1) == 0 && addr + len <= SPU_RAM_BYTES {
+            if (self.spu_cnt & 0x8040) == 0x8040 && !self.irq_flag {
+                let target = ((u32::from(self.irq_addr) << 3) & (SPU_RAM_BYTES as u32 - 1)) as usize;
+                // `ram_write16` triggers IRQ when `(addr & !7) == (target & !7)`.
+                let t_lo = target & !7;
+                let t_hi = t_lo + 8;
+                if addr < t_hi && addr + len > t_lo {
+                    self.irq_flag = true;
+                    self.irq_edge = true;
+                }
+            }
+            self.ram[addr..addr + len].copy_from_slice(src);
+            self.transfer_cur_addr =
+                self.transfer_cur_addr.wrapping_add(len as u32) & (SPU_RAM_BYTES as u32 - 1);
+            return;
+        }
+        for wb in src.as_chunks::<4>().0 {
+            self.write_dma_word(u32::from_le_bytes(*wb));
+        }
+    }
+
+    /// Bulk-read a contiguous 4-byte-aligned byte slice via DMA4 (SPU RAM -> RAM),
+    /// matching repeated `read_dma_word` calls including IRQ9 checks.
+    pub fn read_dma_bytes(&mut self, dst: &mut [u8]) {
+        let len = dst.len();
+        let addr = (self.transfer_cur_addr as usize) & (SPU_RAM_BYTES - 2);
+        if (self.transfer_cur_addr & 1) == 0 && addr + len <= SPU_RAM_BYTES {
+            if (self.spu_cnt & 0x8040) == 0x8040 && !self.irq_flag {
+                let target = ((u32::from(self.irq_addr) << 3) & (SPU_RAM_BYTES as u32 - 1)) as usize;
+                let t_lo = target & !7;
+                let t_hi = t_lo + 8;
+                if addr < t_hi && addr + len > t_lo {
+                    self.irq_flag = true;
+                    self.irq_edge = true;
+                }
+            }
+            dst.copy_from_slice(&self.ram[addr..addr + len]);
+            self.transfer_cur_addr =
+                self.transfer_cur_addr.wrapping_add(len as u32) & (SPU_RAM_BYTES as u32 - 1);
+            return;
+        }
+        for wb in dst.as_chunks_mut::<4>().0 {
+            *wb = self.read_dma_word().to_le_bytes();
+        }
     }
 
     /// Write one 32-bit word via DMA4 (RAM -> SPU RAM).
@@ -920,6 +980,21 @@ impl Spu {
             }
             v.hist2 = i32::from(dst[26]);
             v.hist1 = i32::from(dst[27]);
+        } else if filter == 1 {
+            // Filter 1 has (f0, f1) = (60, 0), so `h2` is unused inside the loop.
+            for (&b, pair) in data.iter().zip(dst.as_chunks_mut::<2>().0) {
+                let c_lo = ((i32::from((b as i16) << 12) >> shift) + ((h1 * 60 + 32) >> 6))
+                    .clamp(-0x8000, 0x7FFF);
+                pair[0] = c_lo as i16;
+                let c_hi = ((i32::from(((b & 0xF0) as i16) << 8) >> shift)
+                    + ((c_lo * 60 + 32) >> 6))
+                    .clamp(-0x8000, 0x7FFF);
+                pair[1] = c_hi as i16;
+                h2 = c_lo;
+                h1 = c_hi;
+            }
+            v.hist1 = h1;
+            v.hist2 = h2;
         } else {
             let (f0, f1) = ADPCM_FILTERS[filter];
             for (&b, pair) in data.iter().zip(dst.as_chunks_mut::<2>().0) {
@@ -1046,7 +1121,7 @@ impl Spu {
         while k < len {
             let samples = &v.samples;
             while k < len && pc < (28 << 12) {
-                let idx = ((pc >> 12) as usize).min(27);
+                let idx = (pc >> 12) as usize;
                 let frac = ((pc >> 4) & 0xFF) as usize;
                 let [g0, g1, g2, g3] = GAUSS_QUAD[frac];
                 let win = &samples[idx..idx + 4];
@@ -1551,12 +1626,17 @@ impl Spu {
         let start = out.len();
         out.resize(start + samples * 2, 0);
 
-        if !CHECK_IRQ && samples >= 4 && active_mask != 0 {
+        // Determine if chunked voice-outer execution is safe: either IRQ9 is unarmed, or
+        // `irq_target` is guaranteed outside capture RAM and active reverb RAM (per-voice
+        // reachability is checked per chunk below).
+        let irq_global_safe = !CHECK_IRQ
+            || (!irq_in_cap && (!reverb_active || irq_target < reverb_base_bytes));
+
+        if irq_global_safe && samples >= 4 && active_mask != 0 {
             const CHUNK: usize = 128;
-            // Worst-case 128 samples * max pitch 4 samples/tick = 512 samples <= 20 blocks (320 bytes).
-            const MAX_CHUNK_RAM_SPAN: u32 = 320;
             let ram_safe_end =
                 if reverb_write_en { reverb_base_bytes } else { SPU_RAM_BYTES as u32 };
+            let irq_block = irq_target & !15;
 
             let mut mix_l = [0i32; CHUNK];
             let mut mix_r = [0i32; CHUNK];
@@ -1571,27 +1651,72 @@ impl Spu {
             while offset < samples {
                 let chunk_len = (samples - offset).min(CHUNK);
 
-                // Check whether all active voices stay clear of capture buffers (0x0000..0x0FFF)
-                // and (when enabled) the reverb work area for this chunk.
-                let mut ram_safe = chunk_len >= 4 && ram_safe_end >= 0x1000 + MAX_CHUNK_RAM_SPAN;
+                // Check whether all active voices stay clear of capture buffers (0x0000..0x0FFF),
+                // active reverb RAM, and (when CHECK_IRQ) `irq_target` for this chunk.
+                let mut ram_safe = chunk_len >= 4 && ram_safe_end >= 0x1000;
                 if ram_safe {
                     let mut m = active_mask;
                     while m != 0 {
                         let i = m.trailing_zeros() as usize;
                         m &= m - 1;
+                        let bit = 1u32 << i;
                         let v = &self.voices[i];
-                        if v.has_block && v.pitch == 0 && v.pitch_counter < (28 << 12) {
+                        let use_pmon = (pmon & bit) != 0;
+                        let max_step = if use_pmon { 0x4000u32 } else { u32::from(v.pitch).min(0x4000) };
+                        let max_pc = u64::from(v.pitch_counter)
+                            + (chunk_len as u64) * u64::from(max_step);
+                        if v.has_block && max_pc < (28 << 12) {
+                            // Voice stays inside its already-decoded 28-sample block: zero RAM reads.
                             continue;
                         }
+                        let adv_blocks = ((max_pc >> 12) / 28) as u32;
+                        let span = adv_blocks.saturating_add(1).saturating_mul(16);
                         let cur = v.cur_addr & (SPU_RAM_BYTES as u32 - 16);
-                        let rep = (u32::from(v.repeat_addr) << 3) & (SPU_RAM_BYTES as u32 - 16);
                         if cur < 0x1000
-                            || cur + MAX_CHUNK_RAM_SPAN > ram_safe_end
-                            || rep < 0x1000
-                            || rep + MAX_CHUNK_RAM_SPAN > ram_safe_end
+                            || cur.saturating_add(span) > ram_safe_end
+                            || (CHECK_IRQ && irq_block >= cur && irq_block < cur.saturating_add(span))
                         {
                             ram_safe = false;
                             break;
+                        }
+                        // Check whether any block reachable from `cur` can jump to `repeat_addr`
+                        // before a `flags & 4` (loop start) updates `repeat_addr` to a safe address.
+                        let rep = (u32::from(v.repeat_addr) << 3) & (SPU_RAM_BYTES as u32 - 16);
+                        let rep_safe = rep >= 0x1000
+                            && rep.saturating_add(span) <= ram_safe_end
+                            && (!CHECK_IRQ || irq_block < rep || irq_block >= rep.saturating_add(span));
+                        if !rep_safe {
+                            let mut can_jump_old_rep = false;
+                            let mut overridden = false;
+                            if v.has_block {
+                                if (v.block_flags & 1) != 0 {
+                                    can_jump_old_rep = true;
+                                }
+                            } else {
+                                let fl = self.ram[(cur as usize) + 1];
+                                if (fl & 4) != 0 {
+                                    overridden = true;
+                                } else if (fl & 1) != 0 && adv_blocks > 0 {
+                                    can_jump_old_rep = true;
+                                }
+                            }
+                            if !can_jump_old_rep && !overridden {
+                                for b in 1..=adv_blocks {
+                                    let baddr = (cur + b * 16) as usize;
+                                    let fl = self.ram[baddr + 1];
+                                    if (fl & 4) != 0 {
+                                        break;
+                                    }
+                                    if (fl & 1) != 0 && b < adv_blocks {
+                                        can_jump_old_rep = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if can_jump_old_rep {
+                                ram_safe = false;
+                                break;
+                            }
                         }
                     }
                 }
@@ -1599,7 +1724,7 @@ impl Spu {
                 if !ram_safe {
                     // Fall back to exact sample-by-sample execution for this chunk.
                     let slice = &mut out[start + offset * 2..start + (offset + chunk_len) * 2];
-                    self.catch_up_sample_by_sample::<false>(
+                    self.catch_up_sample_by_sample::<CHECK_IRQ>(
                         slice,
                         &mut active_mask,
                         vol_sweep_mask,
@@ -1616,8 +1741,8 @@ impl Spu {
                         reverb_base_bytes,
                         muted,
                         irq_target,
-                        false,
-                        0,
+                        irq_in_cap,
+                        irq_cap_mask,
                     );
                     offset += chunk_len;
                     continue;

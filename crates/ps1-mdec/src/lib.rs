@@ -70,6 +70,8 @@ pub struct Mdec {
 
     // Derived caches (not serialized; rebuilt on load from `scale_table` and `rle_block`).
     scale_shifted: [[i32; 8]; 8],
+    scale_symmetric: bool,
+    scale_row0_uniform: bool,
     rle_nz_mask: u64,
 }
 
@@ -174,8 +176,31 @@ impl Mdec {
             color_stage: 0,
             out_fifo: VecDeque::with_capacity(1024),
             scale_shifted: [[0; 8]; 8],
+            scale_symmetric: false,
+            scale_row0_uniform: false,
             rle_nz_mask: 0,
         }
+    }
+
+    fn update_scale_flags(&mut self) {
+        let mut sym = true;
+        for z in 0..8 {
+            let row = &self.scale_shifted[z];
+            let odd = (z & 1) != 0;
+            for x in 0..4 {
+                let expected = if odd { -row[x] } else { row[x] };
+                if row[7 - x] != expected {
+                    sym = false;
+                    break;
+                }
+            }
+            if !sym {
+                break;
+            }
+        }
+        self.scale_symmetric = sym;
+        let s0 = self.scale_shifted[0][0];
+        self.scale_row0_uniform = self.scale_shifted[0].iter().all(|&v| v == s0);
     }
 
     fn rebuild_caches(&mut self) {
@@ -184,6 +209,7 @@ impl Mdec {
                 self.scale_shifted[z][x] = i32::from(self.scale_table[z * 8 + x] >> 3);
             }
         }
+        self.update_scale_flags();
         let mut mask = 0u64;
         for (i, &v) in self.rle_block.iter().enumerate() {
             if v != 0 {
@@ -274,6 +300,7 @@ impl Mdec {
                 self.table_words_received += 1;
                 self.remaining_words = self.remaining_words.saturating_sub(1);
                 if self.remaining_words == 0 {
+                    self.update_scale_flags();
                     self.cmd = ActiveCmd::Idle;
                 }
             }
@@ -292,6 +319,7 @@ impl Mdec {
                 self.table_words_received += 1;
                 self.remaining_words = self.remaining_words.saturating_sub(1);
                 if self.remaining_words == 0 {
+                    self.update_scale_flags();
                     self.cmd = ActiveCmd::Idle;
                 }
             }
@@ -419,6 +447,12 @@ impl Mdec {
         // Pass 0 only populates row 0 of `tmp`; Pass 1 only reads `z = 0`.
         if nz_mask == 1 {
             let dc = self.rle_block[0];
+            if self.scale_row0_uniform {
+                let s0 = self.scale_shifted[0][0];
+                let t = (dc * s0 + 0x0FFF) >> 13;
+                let v = (t * s0 + 0x0FFF) >> 13;
+                return [v; 64];
+            }
             let row0 = &self.scale_shifted[0];
             let mut tmp0 = [0i32; 8];
             for x in 0..8 {
@@ -435,14 +469,75 @@ impl Mdec {
             return dst;
         }
 
-        // Each `rle_block` entry is clamped to [-1024, 1023] and each `scale_shifted`
-        // entry is in [-4096, 4095]. Pass 0 sums stay within +-2^25 (tmp in [-4096, 4096]),
-        // and Pass 1 sums stay within +-2^27, so `i32` arithmetic is exact with a 16x margin
-        // and auto-vectorizes across all 8 `x` lanes while keeping `acc: [i32; 8]` in registers.
+        // Even/odd symmetric IDCT butterfly for standard cosine scale tables:
+        // even rows satisfy `scale[z][7 - x] == scale[z][x]` and odd rows satisfy
+        // `scale[z][7 - x] == -scale[z][x]`. Since all `i32` sums stay within +-2^27
+        // (zero overflow), splitting into 4-lane even/odd accumulators is bit-identical
+        // while halving MAC operations.
         const COL0_MASK: u64 = 0x0101_0101_0101_0101;
         let mut tmp = [[0i32; 8]; 8];
         let mut active_rows = 0u8;
 
+        if self.scale_symmetric {
+            for y in 0..8 {
+                let mut col_bits = (nz_mask >> y) & COL0_MASK;
+                if col_bits == 0 {
+                    continue;
+                }
+                active_rows |= 1u8 << y;
+                let mut even = [0x0FFFi32; 4];
+                let mut odd = [0i32; 4];
+                while col_bits != 0 {
+                    let z = (col_bits.trailing_zeros() >> 3) as usize;
+                    col_bits &= col_bits - 1;
+                    let s = self.rle_block[y + z * 8];
+                    let row = &self.scale_shifted[z];
+                    if (z & 1) == 0 {
+                        for x in 0..4 {
+                            even[x] += s * row[x];
+                        }
+                    } else {
+                        for x in 0..4 {
+                            odd[x] += s * row[x];
+                        }
+                    }
+                }
+                for x in 0..4 {
+                    tmp[y][x] = (even[x] + odd[x]) >> 13;
+                    tmp[y][7 - x] = (even[x] - odd[x]) >> 13;
+                }
+            }
+
+            let mut dst = [0i32; 64];
+            for y in 0..8 {
+                let mut even = [0x0FFFi32; 4];
+                let mut odd = [0i32; 4];
+                let mut rows = active_rows;
+                while rows != 0 {
+                    let z = rows.trailing_zeros() as usize;
+                    rows &= rows - 1;
+                    let t = tmp[z][y];
+                    let row = &self.scale_shifted[z];
+                    if (z & 1) == 0 {
+                        for x in 0..4 {
+                            even[x] += t * row[x];
+                        }
+                    } else {
+                        for x in 0..4 {
+                            odd[x] += t * row[x];
+                        }
+                    }
+                }
+                let out = &mut dst[y * 8..y * 8 + 8];
+                for x in 0..4 {
+                    out[x] = (even[x] + odd[x]) >> 13;
+                    out[7 - x] = (even[x] - odd[x]) >> 13;
+                }
+            }
+            return dst;
+        }
+
+        // General fallback for arbitrary non-symmetric uploaded scale tables.
         // Pass 0: columns of `rle_block` -> transposed rows of `tmp`.
         for y in 0..8 {
             let mut col_bits = (nz_mask >> y) & COL0_MASK;

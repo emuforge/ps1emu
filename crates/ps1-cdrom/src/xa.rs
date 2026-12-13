@@ -216,35 +216,61 @@ impl XaDecoder {
                 out.extend_from_slice(&[(0, 0); 7]);
                 return;
             }
-            // Unwrap the 29-sample ring history once across all 7 zigzag phases so
-            // each phase runs as a contiguous, bounds-check-free dot product.
-            let mut hist_l = [0i32; 29];
-            let mut hist_r = [0i32; 29];
+            // Unwrap the 29-sample ring history once across all 7 zigzag phases into a
+            // 32-lane zero-padded buffer so each phase auto-vectorizes without a scalar tail.
+            let mut hist_l = [0i32; 32];
+            let mut hist_r = [0i32; 32];
             let pos = self.ring_pos;
+            let mut same_lr = true;
             for idx in 0..29 {
                 let ri = pos.wrapping_sub(idx + 1) & 31;
-                hist_l[idx] = i32::from(self.ring_l[ri]);
-                hist_r[idx] = i32::from(self.ring_r[ri]);
+                let l = i32::from(self.ring_l[ri]);
+                let r = i32::from(self.ring_r[ri]);
+                hist_l[idx] = l;
+                hist_r[idx] = r;
+                same_lr &= l == r;
             }
             let mut batch = [(0i16, 0i16); 7];
-            for (dst, table) in batch.iter_mut().zip(&ps1_tables::XA_ZIGZAG) {
-                let l = Self::zigzag_dot(&hist_l, table);
-                let r = Self::zigzag_dot(&hist_r, table);
-                *dst = mix_cd_volume(l, r, atv, false);
+            if same_lr {
+                for (dst, table) in batch.iter_mut().zip(&XA_ZIGZAG_32) {
+                    let s = Self::zigzag_dot(&hist_l, table);
+                    *dst = mix_cd_volume(s, s, atv, false);
+                }
+            } else {
+                for (dst, table) in batch.iter_mut().zip(&XA_ZIGZAG_32) {
+                    let l = Self::zigzag_dot(&hist_l, table);
+                    let r = Self::zigzag_dot(&hist_r, table);
+                    *dst = mix_cd_volume(l, r, atv, false);
+                }
             }
             out.extend_from_slice(&batch);
         }
     }
 
     #[inline]
-    fn zigzag_dot(hist: &[i32; 29], table: &[i16; 29]) -> i16 {
+    fn zigzag_dot(hist: &[i32; 32], table: &[i32; 32]) -> i16 {
         let mut sum: i32 = 0;
-        for i in 0..29 {
-            sum += (hist[i] * i32::from(table[i])) >> 15;
+        for i in 0..32 {
+            sum += (hist[i] * table[i]) >> 15;
         }
         sum.clamp(-0x8000, 0x7FFF) as i16
     }
 }
+
+/// Pre-widened, 32-lane zero-padded zigzag interpolation tables for clean SIMD vectorization.
+const XA_ZIGZAG_32: [[i32; 32]; 7] = {
+    let mut out = [[0i32; 32]; 7];
+    let mut p = 0;
+    while p < 7 {
+        let mut i = 0;
+        while i < 29 {
+            out[p][i] = ps1_tables::XA_ZIGZAG[p][i] as i32;
+            i += 1;
+        }
+        p += 1;
+    }
+    out
+};
 
 /// Mix CD stereo sample `(left, right)` through the CXD1815Q `ATV0..ATV3` matrix.
 ///
@@ -253,6 +279,9 @@ impl XaDecoder {
 pub(crate) fn mix_cd_volume(left: i16, right: i16, atv: [u8; 4], muted: bool) -> (i16, i16) {
     if muted {
         return (0, 0);
+    }
+    if atv == [0x80, 0x00, 0x80, 0x00] {
+        return (left, right);
     }
     let l = i32::from(left);
     let r = i32::from(right);

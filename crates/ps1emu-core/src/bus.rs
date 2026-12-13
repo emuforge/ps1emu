@@ -383,14 +383,34 @@ impl BusState {
                     words = 0x1_0000;
                 }
                 let mut addr = ch.madr & 0x00FF_FFFC;
-                for i in 0..words {
-                    let next_addr = addr.wrapping_sub(4) & 0x00FF_FFFF;
-                    let val = if i + 1 == words { 0x00FF_FFFF } else { next_addr & 0x001F_FFFF };
-                    // Only write if address is within the 8 MiB RAM mirror window.
-                    if addr < 0x0080_0000 {
-                        self.ram_write32(addr, val);
+                let byte_len = (words as usize) * 4;
+                let start_off = (addr & 0x001F_FFFC) as usize;
+                // Fast path: entire reverse clear lies strictly within one 2 MiB bank inside
+                // the 8 MiB RAM mirror without wrapping past offset 0.
+                if addr < 0x0080_0000 && start_off + 4 >= byte_len {
+                    let lo = start_off + 4 - byte_len;
+                    let slice = &mut self.ram[lo..start_off + 4];
+                    let chunks = slice.as_chunks_mut::<4>().0;
+                    // Entry 0 (lowest address, last written) gets end-of-table marker 0x00FF_FFFF;
+                    // every subsequent entry at `lo + j*4` points to `lo + (j-1)*4`.
+                    chunks[0] = 0x00FF_FFFFu32.to_le_bytes();
+                    let mut prev = lo as u32;
+                    for slot in &mut chunks[1..] {
+                        *slot = prev.to_le_bytes();
+                        prev += 4;
                     }
-                    addr = next_addr;
+                    addr = addr.wrapping_sub(words * 4) & 0x00FF_FFFF;
+                } else {
+                    for i in 0..words {
+                        let next_addr = addr.wrapping_sub(4) & 0x00FF_FFFF;
+                        let val =
+                            if i + 1 == words { 0x00FF_FFFF } else { next_addr & 0x001F_FFFF };
+                        // Only write if address is within the 8 MiB RAM mirror window.
+                        if addr < 0x0080_0000 {
+                            self.ram_write32(addr, val);
+                        }
+                        addr = next_addr;
+                    }
                 }
                 if ch.chopping() {
                     self.dma.channels[ch_idx].madr = addr & 0x00FF_FFFF;
@@ -412,12 +432,20 @@ impl BusState {
                                 break;
                             }
                             let header = self.ram_read32(addr);
-                            let count = header >> 24;
-                            let mut cur = addr;
-                            for _ in 0..count {
-                                cur = cur.wrapping_add(4) & 0x001F_FFFC;
-                                let word = self.ram_read32(cur);
-                                self.gpu.write_gp0(word);
+                            let count = (header >> 24) as usize;
+                            if count > 0 {
+                                let start = (addr.wrapping_add(4) & 0x001F_FFFC) as usize;
+                                let byte_len = count * 4;
+                                if start + byte_len <= MAIN_RAM_BYTES {
+                                    self.gpu.write_gp0_bytes(&self.ram[start..start + byte_len]);
+                                } else {
+                                    let mut cur = addr;
+                                    for _ in 0..count {
+                                        cur = cur.wrapping_add(4) & 0x001F_FFFC;
+                                        let word = self.ram_read32(cur);
+                                        self.gpu.write_gp0(word);
+                                    }
+                                }
                             }
                             let next = header & 0x00FF_FFFF;
                             self.dma.channels[ch_idx].madr = next;
@@ -435,11 +463,18 @@ impl BusState {
                         let total = bs * if ba == 0 { 0x1_0000 } else { ba };
                         let step = ch.step();
                         let mut addr = ch.madr & 0x00FF_FFFC;
+                        let byte_len = (total as usize) * 4;
+                        let start = (addr & 0x001F_FFFC) as usize;
                         if ch.from_ram() {
-                            for _ in 0..total {
-                                let word = self.ram_read32(addr);
-                                self.gpu.write_gp0(word);
-                                addr = addr.wrapping_add_signed(step) & 0x00FF_FFFC;
+                            if step == 4 && start + byte_len <= MAIN_RAM_BYTES {
+                                self.gpu.write_gp0_bytes(&self.ram[start..start + byte_len]);
+                                addr = addr.wrapping_add(total * 4) & 0x00FF_FFFC;
+                            } else {
+                                for _ in 0..total {
+                                    let word = self.ram_read32(addr);
+                                    self.gpu.write_gp0(word);
+                                    addr = addr.wrapping_add_signed(step) & 0x00FF_FFFC;
+                                }
                             }
                         } else {
                             for _ in 0..total {
@@ -465,10 +500,16 @@ impl BusState {
                 }
                 let step = ch.step();
                 let mut addr = ch.madr & 0x00FF_FFFC;
-                for _ in 0..words {
-                    let word = self.cdrom.read_dma_word();
-                    self.ram_write32(addr, word);
-                    addr = addr.wrapping_add_signed(step) & 0x00FF_FFFC;
+                let byte_len = (words as usize) * 4;
+                let start = (addr & 0x001F_FFFC) as usize;
+                if step == 4 && start + byte_len <= MAIN_RAM_BYTES {
+                    self.cdrom.read_dma_slice(&mut self.ram[start..start + byte_len]);
+                } else {
+                    for _ in 0..words {
+                        let word = self.cdrom.read_dma_word();
+                        self.ram_write32(addr, word);
+                        addr = addr.wrapping_add_signed(step) & 0x00FF_FFFC;
+                    }
                 }
                 self.dma.finish_channel(ch_idx);
             }
@@ -509,12 +550,22 @@ impl BusState {
                         return;
                     }
                     self.catch_up_spu();
+                    let byte_len = (words as usize) * 4;
+                    let start = (addr & 0x001F_FFFC) as usize;
                     if ch.from_ram() {
-                        for _ in 0..words {
-                            let word = self.ram_read32(addr);
-                            self.spu.write_dma_word(word);
-                            addr = addr.wrapping_add_signed(step) & 0x00FF_FFFC;
+                        if step == 4 && start + byte_len <= MAIN_RAM_BYTES {
+                            self.spu.write_dma_bytes(&self.ram[start..start + byte_len]);
+                            addr = addr.wrapping_add(words * 4) & 0x00FF_FFFC;
+                        } else {
+                            for _ in 0..words {
+                                let word = self.ram_read32(addr);
+                                self.spu.write_dma_word(word);
+                                addr = addr.wrapping_add_signed(step) & 0x00FF_FFFC;
+                            }
                         }
+                    } else if step == 4 && start + byte_len <= MAIN_RAM_BYTES {
+                        self.spu.read_dma_bytes(&mut self.ram[start..start + byte_len]);
+                        addr = addr.wrapping_add(words * 4) & 0x00FF_FFFC;
                     } else {
                         for _ in 0..words {
                             let word = self.spu.read_dma_word();
@@ -1027,9 +1078,13 @@ impl Bus for BusState {
                 ram_size: &mut self.ram_size,
                 current_cycle: self.current_cycle,
                 tty: &mut self.kernel.tty,
+                events_dirty: false,
             };
             let handled = bios.handle_trap(&mut view, code);
-            self.recompute_next_event();
+            let dirty = view.events_dirty;
+            if dirty {
+                self.recompute_next_event();
+            }
             return handled;
         }
         handle_sideload_trap(cpu, &mut self.ram, &mut self.kernel, &mut self.i_stat, code)
@@ -1053,6 +1108,7 @@ struct BusHostView<'a> {
     ram_size: &'a mut u32,
     current_cycle: u64,
     tty: &'a mut Vec<u8>,
+    events_dirty: bool,
 }
 
 impl BiosHost for BusHostView<'_> {
@@ -1113,7 +1169,7 @@ impl BiosHost for BusHostView<'_> {
     }
 
     fn flush_icache(&mut self) {
-        self.cpu.icache.reset();
+        self.cpu.icache.flush_l1();
         self.cpu.icache.control = 0x0001_E988;
     }
 
@@ -1196,15 +1252,23 @@ impl BiosHost for BusHostView<'_> {
                             let idx = (addr & 0x001F_FFFC) as usize;
                             let header =
                                 u32::from_le_bytes(self.ram[idx..idx + 4].try_into().unwrap());
-                            let count = header >> 24;
-                            let mut cur = addr;
-                            for _ in 0..count {
-                                cur = cur.wrapping_add(4) & 0x001F_FFFC;
-                                let widx = (cur & 0x001F_FFFC) as usize;
-                                let w = u32::from_le_bytes(
-                                    self.ram[widx..widx + 4].try_into().unwrap(),
-                                );
-                                self.gpu.write_gp0(w);
+                            let count = (header >> 24) as usize;
+                            if count > 0 {
+                                let start = (addr.wrapping_add(4) & 0x001F_FFFC) as usize;
+                                let byte_len = count * 4;
+                                if start + byte_len <= MAIN_RAM_BYTES {
+                                    self.gpu.write_gp0_bytes(&self.ram[start..start + byte_len]);
+                                } else {
+                                    let mut cur = addr;
+                                    for _ in 0..count {
+                                        cur = cur.wrapping_add(4) & 0x001F_FFFC;
+                                        let widx = (cur & 0x001F_FFFC) as usize;
+                                        let w = u32::from_le_bytes(
+                                            self.ram[widx..widx + 4].try_into().unwrap(),
+                                        );
+                                        self.gpu.write_gp0(w);
+                                    }
+                                }
                             }
                             let next = header & 0x00FF_FFFF;
                             self.dma.channels[ch_idx].madr = next;
@@ -1224,15 +1288,18 @@ impl BiosHost for BusHostView<'_> {
             }
             0x1F80_1100..=0x1F80_112F => {
                 self.timers.write32(phys_addr - 0x1F80_1100, val, self.current_cycle);
+                self.events_dirty = true;
             }
             0x1F80_1800..=0x1F80_1803 => {
                 self.cdrom.step_to(self.current_cycle);
                 self.cdrom.write8((phys_addr & 3) as u8, val as u8);
+                self.events_dirty = true;
             }
             0x1F80_1810 => self.gpu.write_gp0(val),
             0x1F80_1814 => {
                 self.gpu.write_gp1(val);
                 self.timers.set_dotclock_div(self.gpu.dotclock_div());
+                self.events_dirty = true;
             }
             0x1F80_1C00..=0x1F80_1FFF => {
                 let off = (phys_addr - 0x1F80_1C00) as u16;

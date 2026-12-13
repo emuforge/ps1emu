@@ -101,6 +101,16 @@ impl ICache {
         self.control = 0;
     }
 
+    /// Clear L1 cache lines and cache control (for BIOS `FlushCache`), keeping
+    /// the self-validating L2 decode cache intact.
+    ///
+    /// Every L1 refill validates freshly fetched bus words against `l2.words`,
+    /// so stale L2 entries can never produce incorrect instructions.
+    pub fn flush_l1(&mut self) {
+        self.lines.fill(CacheLine::default());
+        self.control = 0;
+    }
+
     /// Rebuild all derived pre-decoded instruction entries from the raw cached words
     /// and clear the derived L2 decode cache.
     ///
@@ -137,7 +147,15 @@ impl ICache {
             }
             if l2.base_addr != base_addr {
                 l2.base_addr = base_addr;
-                l2.valid = 0;
+                l2.valid = 0x0F;
+                for i in 0..4 {
+                    let word = line.words[i];
+                    let d = DecodedInstr::decode(word);
+                    l2.words[i] = word;
+                    l2.decoded[i] = d;
+                    line.decoded[i] = d;
+                }
+                return;
             }
             for i in 0..4 {
                 let word = line.words[i];

@@ -438,6 +438,95 @@ impl Gpu {
         (width, height)
     }
 
+    /// Write a contiguous byte slice of little-endian 32-bit words to `GP0` (`0x1F80_1810`),
+    /// e.g. from DMA2.
+    ///
+    /// Bit-identical to calling `write_gp0` for each word in order, while eliminating
+    /// per-word mode dispatch and state writebacks on `CpuToVram` uploads and linked-list packets.
+    pub fn write_gp0_bytes(&mut self, bytes: &[u8]) {
+        let words = bytes.as_chunks::<4>().0;
+        let mut i = 0usize;
+        while i < words.len() {
+            match &mut self.mode {
+                Gp0Mode::CpuToVram { dst_x, dst_y, width, height, cur_x, cur_y } => {
+                    let d_x = *dst_x;
+                    let d_y = *dst_y;
+                    let w = *width;
+                    let h = *height;
+                    let mut cx = *cur_x;
+                    let mut cy = *cur_y;
+                    let mask = if self.set_mask_bit { 0x8000 } else { 0 };
+                    let check_mask = self.check_mask_bit;
+
+                    if !check_mask && d_x + w <= VRAM_WIDTH && (w & 1) == 0 && (cx & 1) == 0 {
+                        // Fast bulk scanline copy: even width/cursor, no X wrap, no mask check.
+                        let mut done = false;
+                        while i < words.len() {
+                            let row_base = ((d_y + cy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH + d_x;
+                            let pairs_in_row = (w - cx) >> 1;
+                            let n = pairs_in_row.min(words.len() - i);
+                            let dst_row = &mut self.vram[row_base + cx..row_base + cx + n * 2];
+                            let src_words = &words[i..i + n];
+                            if mask == 0 {
+                                for (wb, pair) in
+                                    src_words.iter().zip(dst_row.as_chunks_mut::<2>().0)
+                                {
+                                    pair[0] = u16::from_le_bytes([wb[0], wb[1]]);
+                                    pair[1] = u16::from_le_bytes([wb[2], wb[3]]);
+                                }
+                            } else {
+                                for (wb, pair) in
+                                    src_words.iter().zip(dst_row.as_chunks_mut::<2>().0)
+                                {
+                                    pair[0] = u16::from_le_bytes([wb[0], wb[1]]) | mask;
+                                    pair[1] = u16::from_le_bytes([wb[2], wb[3]]) | mask;
+                                }
+                            }
+                            i += n;
+                            cx += n * 2;
+                            if cx >= w {
+                                cx = 0;
+                                cy += 1;
+                                if cy >= h {
+                                    done = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if done {
+                            self.mode = Gp0Mode::Command;
+                        } else {
+                            *cur_x = cx;
+                            *cur_y = cy;
+                        }
+                    } else {
+                        self.write_gp0(u32::from_le_bytes(words[i]));
+                        i += 1;
+                    }
+                }
+                Gp0Mode::Command => {
+                    let word = u32::from_le_bytes(words[i]);
+                    i += 1;
+                    if self.cmd_len == 0 {
+                        self.start_gp0_command(word);
+                    } else {
+                        self.cmd_buf[self.cmd_len] = word;
+                        self.cmd_len += 1;
+                        if self.cmd_len >= self.cmd_expected {
+                            self.cmd_len = 0;
+                            self.cmd_expected = 0;
+                            self.execute_gp0_packet();
+                        }
+                    }
+                }
+                Gp0Mode::Polyline { .. } => {
+                    self.write_gp0(u32::from_le_bytes(words[i]));
+                    i += 1;
+                }
+            }
+        }
+    }
+
     /// Write a 32-bit command or data word to `GP0` (`0x1F80_1810`).
     pub fn write_gp0(&mut self, word: u32) {
         match &mut self.mode {

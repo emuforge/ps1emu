@@ -1031,6 +1031,22 @@ impl Cdrom {
         lo | (hi << 8)
     }
 
+    /// Bulk-read `dst.len()` bytes (must be a multiple of 4) for DMA3 transfers from the
+    /// active data sector buffer, matching repeated `read_dma_word` calls byte-for-byte.
+    #[inline]
+    pub fn read_dma_slice(&mut self, dst: &mut [u8]) {
+        let len = dst.len();
+        if self.data_pos + len <= self.data_len {
+            let p = self.data_pos;
+            dst.copy_from_slice(&self.data_fifo[p..p + len]);
+            self.data_pos = p + len;
+            return;
+        }
+        for chunk in dst.as_chunks_mut::<4>().0 {
+            *chunk = self.read_dma_word().to_le_bytes();
+        }
+    }
+
     /// Read a 32-bit word for DMA3 transfers from the active data sector buffer.
     #[inline]
     pub fn read_dma_word(&mut self) -> u32 {

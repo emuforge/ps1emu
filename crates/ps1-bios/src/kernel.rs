@@ -1105,28 +1105,22 @@ impl KernelState {
 
     fn deliver_event<H: BiosHost>(&mut self, host: &mut H, class: u32, spec: u32) {
         let (ev_base, ev_count) = self.evcb_table(host.ram());
-        let mut callbacks = Vec::new();
-        {
-            let ram = host.ram_mut();
-            for idx in 0..ev_count {
-                let base = ev_base.wrapping_add(idx * EVCB_SIZE);
-                let status = read_ram32(ram, base + 4);
-                if status != EV_ENABLED {
-                    continue;
-                }
-                if read_ram32(ram, base) == class && read_ram32(ram, base + 8) == spec {
-                    let mode = read_ram32(ram, base + 12);
-                    let func = read_ram32(ram, base + 16);
-                    if mode == EV_MODE_CALLBACK && func != 0 {
-                        callbacks.push(func);
-                    } else {
-                        write_ram32(ram, base + 4, EV_DELIVERED);
-                    }
+        let ram = host.ram_mut();
+        for idx in 0..ev_count {
+            let base = ev_base.wrapping_add(idx * EVCB_SIZE);
+            let status = read_ram32(ram, base + 4);
+            if status != EV_ENABLED {
+                continue;
+            }
+            if read_ram32(ram, base) == class && read_ram32(ram, base + 8) == spec {
+                let mode = read_ram32(ram, base + 12);
+                let func = read_ram32(ram, base + 16);
+                if mode == EV_MODE_CALLBACK && func != 0 {
+                    self.pending_callbacks.push_back(func);
+                } else {
+                    write_ram32(ram, base + 4, EV_DELIVERED);
                 }
             }
-        }
-        for cb in callbacks {
-            self.pending_callbacks.push_back(cb);
         }
     }
 
@@ -1437,29 +1431,49 @@ impl KernelState {
             // bcopy(src, dst, len)
             0x27 => {
                 let n = a2 as usize;
-                let mut tmp = vec![0u8; n];
-                for (i, slot) in tmp.iter_mut().enumerate() {
-                    *slot = host.mem_read8(a0.wrapping_add(i as u32));
-                }
-                for (i, &b) in tmp.iter().enumerate() {
-                    host.mem_write8(a1.wrapping_add(i as u32), b);
+                if let (Some(src), Some(dst)) = (main_ram_range(a0, n), main_ram_range(a1, n)) {
+                    host.ram_mut().copy_within(src..src + n, dst);
+                } else {
+                    let mut tmp = vec![0u8; n];
+                    for (i, slot) in tmp.iter_mut().enumerate() {
+                        *slot = host.mem_read8(a0.wrapping_add(i as u32));
+                    }
+                    for (i, &b) in tmp.iter().enumerate() {
+                        host.mem_write8(a1.wrapping_add(i as u32), b);
+                    }
                 }
             }
             // bzero(dst, len)
             0x28 => {
-                for i in 0..a1 {
-                    host.mem_write8(a0.wrapping_add(i), 0);
+                let n = a1 as usize;
+                if let Some(dst) = main_ram_range(a0, n) {
+                    host.ram_mut()[dst..dst + n].fill(0);
+                } else {
+                    for i in 0..a1 {
+                        host.mem_write8(a0.wrapping_add(i), 0);
+                    }
                 }
             }
             // bcmp(a, b, len)
             0x29 => {
+                let n = a2 as usize;
                 let mut diff = 0u32;
-                for i in 0..a2 {
-                    let x = host.mem_read8(a0.wrapping_add(i));
-                    let y = host.mem_read8(a1.wrapping_add(i));
-                    if x != y {
-                        diff = (i32::from(x) - i32::from(y)) as u32;
-                        break;
+                if let (Some(sa), Some(sb)) = (main_ram_range(a0, n), main_ram_range(a1, n)) {
+                    let ram = host.ram();
+                    for (&x, &y) in ram[sa..sa + n].iter().zip(&ram[sb..sb + n]) {
+                        if x != y {
+                            diff = (i32::from(x) - i32::from(y)) as u32;
+                            break;
+                        }
+                    }
+                } else {
+                    for i in 0..a2 {
+                        let x = host.mem_read8(a0.wrapping_add(i));
+                        let y = host.mem_read8(a1.wrapping_add(i));
+                        if x != y {
+                            diff = (i32::from(x) - i32::from(y)) as u32;
+                            break;
+                        }
                     }
                 }
                 host.regs_mut()[2] = diff;
@@ -1467,32 +1481,52 @@ impl KernelState {
             // memcpy(dst, src, len) / memmove(dst, src, len)
             0x2A | 0x2C => {
                 let n = a2 as usize;
-                let mut tmp = vec![0u8; n];
-                for (i, slot) in tmp.iter_mut().enumerate() {
-                    *slot = host.mem_read8(a1.wrapping_add(i as u32));
-                }
-                for (i, &b) in tmp.iter().enumerate() {
-                    host.mem_write8(a0.wrapping_add(i as u32), b);
+                if let (Some(dst), Some(src)) = (main_ram_range(a0, n), main_ram_range(a1, n)) {
+                    host.ram_mut().copy_within(src..src + n, dst);
+                } else {
+                    let mut tmp = vec![0u8; n];
+                    for (i, slot) in tmp.iter_mut().enumerate() {
+                        *slot = host.mem_read8(a1.wrapping_add(i as u32));
+                    }
+                    for (i, &b) in tmp.iter().enumerate() {
+                        host.mem_write8(a0.wrapping_add(i as u32), b);
+                    }
                 }
                 host.regs_mut()[2] = a0;
             }
             // memset(dst, fill, len)
             0x2B => {
                 let fill = a1 as u8;
-                for i in 0..a2 {
-                    host.mem_write8(a0.wrapping_add(i), fill);
+                let n = a2 as usize;
+                if let Some(dst) = main_ram_range(a0, n) {
+                    host.ram_mut()[dst..dst + n].fill(fill);
+                } else {
+                    for i in 0..a2 {
+                        host.mem_write8(a0.wrapping_add(i), fill);
+                    }
                 }
                 host.regs_mut()[2] = a0;
             }
             // memcmp(a, b, len)
             0x2D => {
+                let n = a2 as usize;
                 let mut diff = 0u32;
-                for i in 0..a2 {
-                    let x = host.mem_read8(a0.wrapping_add(i));
-                    let y = host.mem_read8(a1.wrapping_add(i));
-                    if x != y {
-                        diff = (i32::from(x) - i32::from(y)) as u32;
-                        break;
+                if let (Some(sa), Some(sb)) = (main_ram_range(a0, n), main_ram_range(a1, n)) {
+                    let ram = host.ram();
+                    for (&x, &y) in ram[sa..sa + n].iter().zip(&ram[sb..sb + n]) {
+                        if x != y {
+                            diff = (i32::from(x) - i32::from(y)) as u32;
+                            break;
+                        }
+                    }
+                } else {
+                    for i in 0..a2 {
+                        let x = host.mem_read8(a0.wrapping_add(i));
+                        let y = host.mem_read8(a1.wrapping_add(i));
+                        if x != y {
+                            diff = (i32::from(x) - i32::from(y)) as u32;
+                            break;
+                        }
                     }
                 }
                 host.regs_mut()[2] = diff;
@@ -1500,11 +1534,18 @@ impl KernelState {
             // memchr(src, ch, len)
             0x2E => {
                 let target = a1 as u8;
+                let n = a2 as usize;
                 let mut found = 0u32;
-                for i in 0..a2 {
-                    if host.mem_read8(a0.wrapping_add(i)) == target {
-                        found = a0.wrapping_add(i);
-                        break;
+                if let Some(src) = main_ram_range(a0, n) {
+                    if let Some(pos) = host.ram()[src..src + n].iter().position(|&b| b == target) {
+                        found = a0.wrapping_add(pos as u32);
+                    }
+                } else {
+                    for i in 0..a2 {
+                        if host.mem_read8(a0.wrapping_add(i)) == target {
+                            found = a0.wrapping_add(i);
+                            break;
+                        }
                     }
                 }
                 host.regs_mut()[2] = found;
@@ -2714,6 +2755,23 @@ fn ram_idx(addr: u32, mask: u32) -> usize {
 #[inline]
 fn read_ram8(ram: &[u8], addr: u32) -> u8 {
     ram[ram_idx(addr, 0x001F_FFFF)]
+}
+
+#[inline]
+fn main_ram_range(addr: u32, len: usize) -> Option<usize> {
+    if len == 0 {
+        return Some(0);
+    }
+    let phys = addr & 0x1FFF_FFFF;
+    if (phys & 0x1FE0_0000) == 0x1F80_0000 {
+        return None;
+    }
+    let off = (phys & 0x001F_FFFF) as usize;
+    if off.checked_add(len).is_some_and(|end| end <= 0x0020_0000) {
+        Some(off)
+    } else {
+        None
+    }
 }
 
 #[inline]
