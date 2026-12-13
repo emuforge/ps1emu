@@ -6,9 +6,12 @@ use forge_c::{Assets, Identity};
 use ps1emu_core::disc_id_data;
 
 fn is_disc_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("cue") || e.eq_ignore_ascii_case("chd"))
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        e.eq_ignore_ascii_case("cue")
+            || e.eq_ignore_ascii_case("chd")
+            || e.eq_ignore_ascii_case("disk1")
+            || e.eq_ignore_ascii_case("disk2")
+    }) || forge_disc::Disc::is_in_zip(path)
 }
 
 fn identify(path: &Path) -> Result<Identity, String> {
@@ -24,10 +27,10 @@ fn identify(path: &Path) -> Result<Identity, String> {
 }
 
 const ASSETS: Assets = Assets {
-    system_id: "ps1",
-    system_name: "Sony PlayStation",
-    controller_svg: None,
-    controller_layout: None,
+    system_id: "psx",
+    system_name: "PlayStation",
+    controller_svg: Some(include_str!("../../../assets/controller/ps1emu-controller.svg")),
+    controller_layout: Some(include_str!("../../../assets/controller/ps1emu-layout.toml")),
     icon_png: Some(include_bytes!("../../../packaging/linux/ps1emu.png")),
     license: "MPL-2.0",
     repository: "emuforge/ps1emu",

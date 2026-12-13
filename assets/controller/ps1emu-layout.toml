@@ -1,0 +1,302 @@
+version = 1
+emulator = "ps1emu"
+viewbox = [400, 260]
+title = "PlayStation DualShock"
+
+[[control]]
+id = "up"
+label = "D-Up"
+group = "dpad"
+default_pad = "up"
+shape = "dpad_arm"
+x = 0.2600
+y = 0.3808
+r = 0.0275
+analog = false
+
+[[control]]
+id = "down"
+label = "D-Down"
+group = "dpad"
+default_pad = "down"
+shape = "dpad_arm"
+x = 0.2600
+y = 0.5269
+r = 0.0275
+analog = false
+
+[[control]]
+id = "left"
+label = "D-Left"
+group = "dpad"
+default_pad = "left"
+shape = "dpad_arm"
+x = 0.2125
+y = 0.4538
+r = 0.0275
+analog = false
+
+[[control]]
+id = "right"
+label = "D-Right"
+group = "dpad"
+default_pad = "right"
+shape = "dpad_arm"
+x = 0.3075
+y = 0.4538
+r = 0.0275
+analog = false
+
+[[control]]
+id = "l1"
+label = "L1"
+group = "shoulder"
+default_pad = "l1"
+shape = "pill"
+x = 0.2600
+y = 0.2269
+r = 0.0375
+w = 0.1450
+h = 0.0654
+analog = false
+
+[[control]]
+id = "r1"
+label = "R1"
+group = "shoulder"
+default_pad = "r1"
+shape = "pill"
+x = 0.7400
+y = 0.2269
+r = 0.0375
+w = 0.1450
+h = 0.0654
+analog = false
+
+[[control]]
+id = "l2"
+label = "L2"
+group = "trigger"
+default_pad = "l2"
+shape = "trigger"
+x = 0.2600
+y = 0.0962
+r = 0.0400
+w = 0.1400
+h = 0.0846
+analog = false
+
+[[control]]
+id = "r2"
+label = "R2"
+group = "trigger"
+default_pad = "r2"
+shape = "trigger"
+x = 0.7400
+y = 0.0962
+r = 0.0400
+w = 0.1400
+h = 0.0846
+analog = false
+
+[[control]]
+id = "select"
+label = "Select"
+group = "center"
+default_pad = "select"
+shape = "rect"
+x = 0.4375
+y = 0.4654
+r = 0.0250
+w = 0.0500
+h = 0.0385
+analog = false
+
+[[control]]
+id = "start"
+label = "Start"
+group = "center"
+default_pad = "start"
+shape = "pill"
+x = 0.5625
+y = 0.4654
+r = 0.0250
+w = 0.0500
+h = 0.0462
+analog = false
+
+[[control]]
+id = "triangle"
+label = "Triangle"
+group = "face"
+default_pad = "north"
+shape = "circle"
+x = 0.7400
+y = 0.3692
+r = 0.0300
+analog = false
+
+[[control]]
+id = "circle"
+label = "Circle"
+group = "face"
+default_pad = "east"
+shape = "circle"
+x = 0.7950
+y = 0.4538
+r = 0.0300
+analog = false
+
+[[control]]
+id = "cross"
+label = "Cross"
+group = "face"
+default_pad = "south"
+shape = "circle"
+x = 0.7400
+y = 0.5385
+r = 0.0300
+analog = false
+
+[[control]]
+id = "square"
+label = "Square"
+group = "face"
+default_pad = "west"
+shape = "circle"
+x = 0.6850
+y = 0.4538
+r = 0.0300
+analog = false
+
+[[control]]
+id = "l3"
+label = "L3"
+group = "left_stick"
+default_pad = "l3"
+shape = "stick"
+x = 0.3900
+y = 0.6692
+r = 0.0325
+analog = false
+
+[[control]]
+id = "r3"
+label = "R3"
+group = "right_stick"
+default_pad = "r3"
+shape = "stick"
+x = 0.6100
+y = 0.6692
+r = 0.0325
+analog = false
+
+[[control]]
+id = "left_y_up"
+label = "L-Stick Up"
+group = "left_stick"
+default_pad = "left_up"
+shape = "stick"
+x = 0.3900
+y = 0.6000
+r = 0.0225
+analog = false
+
+[[control]]
+id = "left_y_down"
+label = "L-Stick Down"
+group = "left_stick"
+default_pad = "left_down"
+shape = "stick"
+x = 0.3900
+y = 0.7385
+r = 0.0225
+analog = false
+
+[[control]]
+id = "left_x_left"
+label = "L-Stick Left"
+group = "left_stick"
+default_pad = "left_left"
+shape = "stick"
+x = 0.3450
+y = 0.6692
+r = 0.0225
+analog = false
+
+[[control]]
+id = "left_x_right"
+label = "L-Stick Right"
+group = "left_stick"
+default_pad = "left_right"
+shape = "stick"
+x = 0.4350
+y = 0.6692
+r = 0.0225
+analog = false
+
+[[control]]
+id = "right_y_up"
+label = "R-Stick Up"
+group = "right_stick"
+default_pad = "right_up"
+shape = "stick"
+x = 0.6100
+y = 0.6000
+r = 0.0225
+analog = false
+
+[[control]]
+id = "right_y_down"
+label = "R-Stick Down"
+group = "right_stick"
+default_pad = "right_down"
+shape = "stick"
+x = 0.6100
+y = 0.7385
+r = 0.0225
+analog = false
+
+[[control]]
+id = "right_x_left"
+label = "R-Stick Left"
+group = "right_stick"
+default_pad = "right_left"
+shape = "stick"
+x = 0.5650
+y = 0.6692
+r = 0.0225
+analog = false
+
+[[control]]
+id = "right_x_right"
+label = "R-Stick Right"
+group = "right_stick"
+default_pad = "right_right"
+shape = "stick"
+x = 0.6550
+y = 0.6692
+r = 0.0225
+analog = false
+
+[[stick]]
+id = "left"
+label = "Left Stick"
+x_axis = ["left_x_left", "left_x_right"]
+y_axis = ["left_y_down", "left_y_up"]
+press = "l3"
+x = 0.3900
+y = 0.6692
+r = 0.0550
+gate = "circle"
+
+[[stick]]
+id = "right"
+label = "Right Stick"
+x_axis = ["right_x_left", "right_x_right"]
+y_axis = ["right_y_down", "right_y_up"]
+press = "r3"
+x = 0.6100
+y = 0.6692
+r = 0.0550
+gate = "circle"

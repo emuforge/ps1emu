@@ -1,0 +1,139 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 260" aria-label="PlayStation DualShock controller">
+  <defs>
+    <linearGradient id="ps1Shell" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#C2CCD8"/>
+      <stop offset="55%" stop-color="#9CA8B8"/>
+      <stop offset="100%" stop-color="#7F8C9D"/>
+    </linearGradient>
+    <linearGradient id="ps1Pod" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#8B97A8"/>
+      <stop offset="100%" stop-color="#6F7C8E"/>
+    </linearGradient>
+    <linearGradient id="ps1StickCap" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#283140"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rear L2 & R2 trigger callouts above shoulder bumpers -->
+  <rect x="76" y="14" width="56" height="22" rx="7" fill="#3B4657" stroke="#94A3B8" stroke-width="1.8"/>
+  <rect x="268" y="14" width="56" height="22" rx="7" fill="#3B4657" stroke="#94A3B8" stroke-width="1.8"/>
+  <line x1="104" y1="36" x2="104" y2="51" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="3 2.5"/>
+  <line x1="296" y1="36" x2="296" y2="51" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="3 2.5"/>
+
+  <!-- Upper L1 & R1 shoulder bumpers tucked seamlessly behind the shell -->
+  <path d="M74 78 L75 63 C78 54 88 51 104 51 C120 51 130 54 133 63 L134 78 Z" fill="#525F72" stroke="#CBD5E1" stroke-width="1.8" stroke-linejoin="round"/>
+  <path d="M266 78 L267 63 C270 54 280 51 296 51 C312 51 322 54 325 63 L326 78 Z" fill="#525F72" stroke="#CBD5E1" stroke-width="1.8" stroke-linejoin="round"/>
+
+  <!-- Main PlayStation DualShock shell with curved lower grip horns and twin analog pods -->
+  <path d="M148 76
+           L252 76
+           C262 73 276 68 296 68
+           C324 68 344 88 348 118
+           C354 148 363 182 365 212
+           C366 234 352 246 334 242
+           C318 238 304 218 290 194
+           C283 184 275 186 271 193
+           C265 201 256 205 244 205
+           C228 205 218 197 212 192
+           C208 189 192 189 188 192
+           C182 197 172 205 156 205
+           C144 205 135 201 129 193
+           C125 186 117 184 110 194
+           C96 218 82 238 66 242
+           C48 246 34 234 35 212
+           C37 182 46 148 52 118
+           C56 88 76 68 104 68
+           C124 68 138 73 148 76 Z"
+        fill="url(#ps1Shell)" stroke="#64748B" stroke-width="2.2" stroke-linejoin="round"/>
+
+  <!-- Subtle inner shell bevel highlight for legibility on dark UIs -->
+  <path d="M150 79
+           L250 79
+           C261 76 275 71 296 71
+           C322 71 341 90 345 118
+           C351 148 360 182 362 211
+           C363 231 350 242 335 239
+           C320 235 307 216 293 192
+           C285 180 274 182 268 191
+           C263 198 255 202 244 202
+           C229 202 220 194 214 189
+           C209 186 191 186 186 189
+           C180 194 171 202 156 202
+           C145 202 137 198 132 191
+           C126 182 115 180 107 192
+           C93 216 80 235 65 239
+           C50 242 37 231 38 211
+           C40 182 49 148 55 118
+           C59 90 78 71 104 71
+           C125 71 139 76 150 79 Z"
+        fill="none" stroke="#E2E8F0" stroke-width="1.2" opacity="0.65"/>
+
+  <!-- Molded upper bridge seam and grip contour accents -->
+  <path d="M150 85 H250" fill="none" stroke="#64748B" stroke-width="1.2" opacity="0.5"/>
+  <path d="M62 154 C68 166 80 176 96 180" fill="none" stroke="#64748B" stroke-width="1.3" opacity="0.45"/>
+  <path d="M338 154 C332 166 320 176 304 180" fill="none" stroke="#64748B" stroke-width="1.3" opacity="0.45"/>
+
+  <!-- Left circular pod plate for split 4-way D-pad -->
+  <circle cx="104" cy="118" r="41" fill="url(#ps1Pod)" stroke="#525F72" stroke-width="1.6"/>
+  <circle cx="104" cy="118" r="35" fill="#5D697A" stroke="#CBD5E1" stroke-width="1.1" opacity="0.55"/>
+
+  <!-- Split 4-way PlayStation D-pad buttons pointing inward -->
+  <!-- Up -->
+  <path d="M97 89 H111 Q113 89 113 91 V104 L104 112 L95 104 V91 Q95 89 97 89 Z"
+        fill="#2B3442" stroke="#CBD5E1" stroke-width="1.4" stroke-linejoin="round"/>
+  <polygon points="104,94 100.5,100 107.5,100" fill="#94A3B8" opacity="0.7"/>
+  <!-- Down -->
+  <path d="M97 147 H111 Q113 147 113 145 V132 L104 124 L95 132 V145 Q95 147 97 147 Z"
+        fill="#2B3442" stroke="#CBD5E1" stroke-width="1.4" stroke-linejoin="round"/>
+  <polygon points="104,142 100.5,136 107.5,136" fill="#94A3B8" opacity="0.7"/>
+  <!-- Left -->
+  <path d="M75 111 V125 Q75 127 77 127 H90 L98 118 L90 109 H77 Q75 109 75 111 Z"
+        fill="#2B3442" stroke="#CBD5E1" stroke-width="1.4" stroke-linejoin="round"/>
+  <polygon points="80,118 86,114.5 86,121.5" fill="#94A3B8" opacity="0.7"/>
+  <!-- Right -->
+  <path d="M133 111 V125 Q133 127 131 127 H118 L110 118 L118 109 H131 Q133 109 133 111 Z"
+        fill="#2B3442" stroke="#CBD5E1" stroke-width="1.4" stroke-linejoin="round"/>
+  <polygon points="128,118 122,114.5 122,121.5" fill="#94A3B8" opacity="0.7"/>
+
+  <!-- Center controls: Select (rect), Start (right-pointing triangle), LED dot, Analog mode button -->
+  <rect x="165" y="116" width="20" height="10" rx="2" fill="#475569" stroke="#E2E8F0" stroke-width="1.4"/>
+  <polygon points="216,115.5 235,121 216,126.5" fill="#475569" stroke="#E2E8F0" stroke-width="1.4" stroke-linejoin="round"/>
+
+  <!-- Non-interactive Analog indicator LED and mode button -->
+  <circle cx="200" cy="138" r="2.7" fill="#EF4444" stroke="#475569" stroke-width="1.1"/>
+  <rect x="190" y="145" width="20" height="8" rx="3" fill="#525F72" stroke="#CBD5E1" stroke-width="1.2"/>
+
+  <!-- Right circular pod plate for 4-button face diamond -->
+  <circle cx="296" cy="118" r="41" fill="url(#ps1Pod)" stroke="#525F72" stroke-width="1.6"/>
+  <circle cx="296" cy="118" r="35" fill="#5D697A" stroke="#CBD5E1" stroke-width="1.1" opacity="0.55"/>
+
+  <!-- Triangle (top / north) -->
+  <circle cx="296" cy="96" r="11.5" fill="#2B3442" stroke="#CBD5E1" stroke-width="1.6"/>
+  <polygon points="296,90 290.5,100 301.5,100" fill="none" stroke="#34D399" stroke-width="2" stroke-linejoin="round"/>
+
+  <!-- Circle (right / east) -->
+  <circle cx="318" cy="118" r="11.5" fill="#2B3442" stroke="#CBD5E1" stroke-width="1.6"/>
+  <circle cx="318" cy="118" r="5.4" fill="none" stroke="#F87171" stroke-width="2"/>
+
+  <!-- Cross (bottom / south) -->
+  <circle cx="296" cy="140" r="11.5" fill="#2B3442" stroke="#CBD5E1" stroke-width="1.6"/>
+  <line x1="291.5" y1="135.5" x2="300.5" y2="144.5" stroke="#60A5FA" stroke-width="2.1" stroke-linecap="round"/>
+  <line x1="300.5" y1="135.5" x2="291.5" y2="144.5" stroke="#60A5FA" stroke-width="2.1" stroke-linecap="round"/>
+
+  <!-- Square (left / west) -->
+  <circle cx="274" cy="118" r="11.5" fill="#2B3442" stroke="#CBD5E1" stroke-width="1.6"/>
+  <rect x="269" y="113" width="10" height="10" rx="1" fill="none" stroke="#F472B6" stroke-width="2"/>
+
+  <!-- Left Analog Stick (lower-left central bridge) -->
+  <circle cx="156" cy="174" r="24" fill="#687587" stroke="#525F72" stroke-width="1.4"/>
+  <circle cx="156" cy="174" r="20.5" fill="#222A36" stroke="#94A3B8" stroke-width="1.5"/>
+  <circle cx="156" cy="174" r="14.5" fill="url(#ps1StickCap)" stroke="#CBD5E1" stroke-width="1.5"/>
+  <circle cx="156" cy="174" r="8.5" fill="none" stroke="#94A3B8" stroke-width="1.2" opacity="0.65"/>
+
+  <!-- Right Analog Stick (lower-right central bridge) -->
+  <circle cx="244" cy="174" r="24" fill="#687587" stroke="#525F72" stroke-width="1.4"/>
+  <circle cx="244" cy="174" r="20.5" fill="#222A36" stroke="#94A3B8" stroke-width="1.5"/>
+  <circle cx="244" cy="174" r="14.5" fill="url(#ps1StickCap)" stroke="#CBD5E1" stroke-width="1.5"/>
+  <circle cx="244" cy="174" r="8.5" fill="none" stroke="#94A3B8" stroke-width="1.2" opacity="0.65"/>
+</svg>
