@@ -12,7 +12,7 @@ on ps1emu belongs in its compatibility database on emuforge.org, and never here.
 | Bus, RAM, IRQ, Timers, DMA | `crates/ps1emu-core` | Implemented; passes 15/15 `ps1-tests/dma/otc-test` tests and PS-X EXE sideloading |
 | GPU (exact 1x software rasterizer) | `crates/ps1-gpu` | Implemented; 100% pixel-exact on 7 `ps1-tests/gpu` suites, 10/10 `gp0-e1`, 5/5 `mask-bit` |
 | SPU (24 voices, ADPCM, reverb) | `crates/ps1-spu` | Scaffolded |
-| MDEC (macroblock decoder) | `crates/ps1-mdec` | Scaffolded |
+| MDEC (macroblock decoder) | `crates/ps1-mdec` | Implemented; 99.99% exact on `ps1-tests/mdec/{4bit,8bit}`, 100% within 1 LSB on `frame-15bit-dma` |
 | CD-ROM (CXD1815Q) | `crates/ps1-cdrom` | Scaffolded |
 | Built-in BIOS (`ps1-bios`) | `crates/ps1-bios` | Scaffolded |
 | Savestates (`forge-state`) | `crates/ps1emu-core` | Not started |

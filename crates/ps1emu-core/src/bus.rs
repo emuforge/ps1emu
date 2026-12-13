@@ -357,6 +357,9 @@ impl BusState {
             }
             // DMA0 (MDECin), DMA1 (MDECout), DMA4 (SPU), DMA5 (PIO)
             _ => {
+                if ch_idx == DmaChannel::MdecOut as usize && !self.mdec.has_output() {
+                    return;
+                }
                 let bs = (ch.bcr & 0xFFFF).max(1);
                 let ba = (ch.bcr >> 16) & 0xFFFF;
                 let words = match ch.sync_mode() {
@@ -390,6 +393,14 @@ impl BusState {
                     self.dma.channels[ch_idx].bcr &= 0xFFFF;
                 }
                 self.dma.finish_channel(ch_idx);
+
+                if ch_idx == DmaChannel::MdecIn as usize
+                    && self.mdec.has_output()
+                    && self.dma.channel_master_enabled(DmaChannel::MdecOut as usize)
+                    && self.dma.channels[DmaChannel::MdecOut as usize].enabled()
+                {
+                    self.run_dma(DmaChannel::MdecOut as usize);
+                }
             }
         }
 

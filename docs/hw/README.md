@@ -12,4 +12,5 @@ Facts from psx-spx come from its `stable` version at commit `6d7d1bc106a7e0b616b
 - [Geometry Transformation Engine (GTE)](gte.md): `ps1-gte`, COP2 3D transform, lighting, and UNR division
 - [DMA, Interrupts and Timers](dma-timers.md): `ps1emu-core` bus, 7-channel DMA, `I_STAT`/`I_MASK`, 3 root counters, and PS-X EXE sideloader
 - [Graphics Processing Unit (GPU)](gpu.md): `ps1-gpu`, 1 MiB VRAM, GP0/GP1, and exact 1x software rasterizer
+- [Macroblock Decoder (MDEC)](mdec.md): `ps1-mdec`, RLE decode, 2D IDCT, and YCbCr to RGB conversion
 - [The BIOS](bios.md): `ps1-bios`, the console's BIOS, written for ps1emu

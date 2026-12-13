@@ -18,4 +18,5 @@
   - [Geometry Transformation Engine (GTE)](hw/gte.md)
   - [DMA, Interrupts and Timers](hw/dma-timers.md)
   - [Graphics Processing Unit (GPU)](hw/gpu.md)
+  - [Macroblock Decoder (MDEC)](hw/mdec.md)
   - [The BIOS](hw/bios.md)
