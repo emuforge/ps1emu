@@ -10,7 +10,7 @@ on ps1emu belongs in its compatibility database on emuforge.org, and never here.
 | MIPS R3000A CPU, COP0, I-cache | `crates/ps1-r3000` | Implemented; passes all 55,000 `SingleStepTests/r3000` cases and unit tests |
 | Geometry Transformation Engine (COP2) | `crates/ps1-gte` | Implemented; passes 1150/1150 `ps1-tests/gte/test-all` tests |
 | Bus, RAM, IRQ, Timers, DMA | `crates/ps1emu-core` | Implemented; passes 15/15 `ps1-tests/dma/otc-test` tests and PS-X EXE sideloading |
-| GPU (exact 1x software rasterizer) | `crates/ps1-gpu` | Scaffolded |
+| GPU (exact 1x software rasterizer) | `crates/ps1-gpu` | Implemented; 100% pixel-exact on 7 `ps1-tests/gpu` suites, 10/10 `gp0-e1`, 5/5 `mask-bit` |
 | SPU (24 voices, ADPCM, reverb) | `crates/ps1-spu` | Scaffolded |
 | MDEC (macroblock decoder) | `crates/ps1-mdec` | Scaffolded |
 | CD-ROM (CXD1815Q) | `crates/ps1-cdrom` | Scaffolded |

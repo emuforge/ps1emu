@@ -39,13 +39,18 @@ fn main() -> ExitCode {
 fn print_usage() {
     println!("ps1emu-dev: PlayStation developer CLI");
     println!("Commands:");
-    println!("  info                              Show core hardware configuration");
-    println!("  run-exe <file.exe> [--frames N]   Sideload a PS-X EXE and stream TTY output");
+    println!("  info                                    Show core hardware configuration");
+    println!("  run-exe <file.exe> [options]            Sideload a PS-X EXE and stream TTY output");
+    println!("    --frames N                            Number of frames to run (default 120)");
+    println!("    --dump-vram <out.ppm>                 Write 1024x512 RGB PPM of VRAM at end");
+    println!("    --dump-screen <out.ppm>               Write active display RGB PPM at end");
 }
 
 fn run_exe(args: &[String]) -> ExitCode {
     let mut exe_path: Option<&str> = None;
     let mut frames: u32 = 120;
+    let mut dump_vram: Option<&str> = None;
+    let mut dump_screen: Option<&str> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -62,6 +67,22 @@ fn run_exe(args: &[String]) -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 }
+            }
+            "--dump-vram" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--dump-vram requires a path");
+                    return ExitCode::FAILURE;
+                }
+                dump_vram = Some(&args[i]);
+            }
+            "--dump-screen" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--dump-screen requires a path");
+                    return ExitCode::FAILURE;
+                }
+                dump_screen = Some(&args[i]);
             }
             path if !path.starts_with('-') => exe_path = Some(path),
             other => {
@@ -107,5 +128,38 @@ fn run_exe(args: &[String]) -> ExitCode {
             let _ = stdout.flush();
         }
     }
+
+    if let Some(out_path) = dump_vram {
+        let vram = sys.bus.gpu.vram();
+        let mut rgb = Vec::with_capacity(vram.len() * 3);
+        for &px in vram {
+            let r = ((px & 0x1F) << 3) as u8;
+            let g = (((px >> 5) & 0x1F) << 3) as u8;
+            let b = (((px >> 10) & 0x1F) << 3) as u8;
+            rgb.push(r | (r >> 5));
+            rgb.push(g | (g >> 5));
+            rgb.push(b | (b >> 5));
+        }
+        if let Err(e) = write_ppm(out_path, 1024, 512, &rgb) {
+            eprintln!("failed to write VRAM PPM '{out_path}': {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    if let Some(out_path) = dump_screen {
+        let mut rgb = Vec::new();
+        let (w, h) = sys.bus.gpu.read_display_rgb24(&mut rgb);
+        if let Err(e) = write_ppm(out_path, w, h, &rgb) {
+            eprintln!("failed to write screen PPM '{out_path}': {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
     ExitCode::SUCCESS
+}
+
+fn write_ppm(path: &str, width: usize, height: usize, rgb: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(path)?;
+    write!(file, "P6\n{width} {height}\n255\n")?;
+    file.write_all(rgb)
 }

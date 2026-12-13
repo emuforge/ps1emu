@@ -214,6 +214,11 @@ impl BusState {
                 self.frame_count += 1;
                 self.timers.on_vblank_end(line_cycle);
             }
+            self.gpu.set_scanline_status(
+                self.scanline,
+                self.scanline >= self.vblank_line(),
+                self.frame_count,
+            );
 
             self.next_scanline_cycle += Self::cycles_per_line_for(self.region);
         }
@@ -458,7 +463,10 @@ impl BusState {
             }
             0x1F80_1800..=0x1F80_1803 => self.cdrom.write8((phys_addr & 3) as u8, value as u8),
             0x1F80_1810 => self.gpu.write_gp0(value),
-            0x1F80_1814 => self.gpu.write_gp1(value),
+            0x1F80_1814 => {
+                self.gpu.write_gp1(value);
+                self.timers.set_dotclock_div(self.gpu.dotclock_div());
+            }
             0x1F80_1820 => self.mdec.write_command(value),
             0x1F80_1824 => self.mdec.write_control(value),
             0x1F80_1C00..=0x1F80_1FFF => {

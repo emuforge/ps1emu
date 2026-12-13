@@ -25,7 +25,7 @@ settings in the menu, and how to build `ps1emu-libretro` and `ps1emu-wasm` once 
 
 ```
 cargo run --release -p ps1emu-dev -- info
-cargo run --release -p ps1emu-dev -- run-exe path/to/test.exe --frames 60
+cargo run --release -p ps1emu-dev -- run-exe path/to/test.exe --frames 60 [--dump-vram vram.ppm] [--dump-screen screen.ppm]
 ```
 
 External CPU tests (`SingleStepTests/r3000`, MIT, pinned commit `51e227447d0b93882a8f13c87c6cee72819efdd3`) run automatically via `cargo test -p ps1-r3000 --test single_step --release` when `PS1_R3000_TESTS` points to the `v1/` directory (passing with a note when absent).
