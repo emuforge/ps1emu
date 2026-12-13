@@ -73,7 +73,7 @@ const fn mult_cycles(rs: u32) -> u32 {
 /// Pack `(reg, val)` into a single 64-bit register (`reg == 0` means no pending load).
 #[inline(always)]
 const fn pack_load_delay(reg: u8, val: u32) -> u64 {
-    ((reg as u64) << 32) | (val as u64)
+    if reg != 0 { ((reg as u64) << 32) | (val as u64) } else { 0 }
 }
 
 /// Extract `(reg, val)` from packed 64-bit load delay.
@@ -137,60 +137,149 @@ impl Cpu {
 
         while cycles < limit {
             let cur_pc = pc;
-            let instr = if (flags & FLAG_SLOW) == 0 && (cur_pc & 3) == 0 && cur_pc < 0xA000_0000 {
+            if (flags & FLAG_SLOW) == 0 && (cur_pc & 3) == 0 && cur_pc < 0xA000_0000 {
                 // Fast path: kernel mode, I-cache enabled, cache not isolated, no pending IRQ.
                 // For KUSEG/KSEG0 (`cur_pc < 0xA000_0000`), `virt_to_phys` is `cur_pc & 0x7FFF_FFFF`.
                 let phys_pc = cur_pc & 0x7FFF_FFFF;
                 let line_idx = ((phys_pc >> 4) & 0xFF) as usize;
                 let word_idx = ((phys_pc >> 2) & 3) as usize;
                 let tag = phys_pc & 0xFFFF_F000;
-                let line = &self.icache.lines[line_idx];
-                if line.tag == tag && (line.valid & (1 << word_idx)) != 0 {
-                    cycles = cycles.wrapping_add(1);
-                    line.decoded[word_idx]
-                } else {
-                    let (d, cost) = self.icache.refill_decoded(phys_pc, bus);
-                    cycles = cycles.wrapping_add(u64::from(cost));
-                    if phys_pc >= 0x1F80_1000 && !(0x1FC0_0000..0x1FC8_0000).contains(&phys_pc) {
-                        limit = target_cycle.min(bus.next_event());
-                        flags |= FLAG_IRQ_DIRTY | FLAG_SLOW;
-                    }
-                    d
-                }
-            } else {
-                self.pc = pc;
-                self.next_pc = next_pc;
-                self.cycles = cycles;
-                self.in_delay_slot = (flags & FLAG_IN_DELAY) != 0;
-                self.branch_taken = (flags & FLAG_BRANCH_TAKEN) != 0;
-                self.load_delay = unpack_load_delay(load_delay);
-                let mut out_limit = limit;
-                let mut out_flags = flags;
-                let fetched = self.fetch_slow(bus, target_cycle, &mut out_limit, &mut out_flags);
-                pc = self.pc;
-                next_pc = self.next_pc;
-                cycles = self.cycles;
-                load_delay = pack_load_delay(self.load_delay.0, self.load_delay.1);
-                limit = out_limit;
-                flags = out_flags;
-                match fetched {
-                    Some(d) => d,
-                    None => continue,
-                }
-            };
 
-            self.exec_decoded::<B, false>(
-                bus,
-                target_cycle,
-                instr,
-                cur_pc,
-                &mut pc,
-                &mut next_pc,
-                &mut cycles,
-                &mut limit,
-                &mut load_delay,
-                &mut flags,
-            );
+                let (mut instr, line_dec) = {
+                    let line = &self.icache.lines[line_idx];
+                    if line.tag == tag && line.valid == 0x0F {
+                        (line.decoded[word_idx], line.decoded)
+                    } else if line.tag == tag && (line.valid & (1 << word_idx)) != 0 {
+                        let d = line.decoded[word_idx];
+                        cycles = cycles.wrapping_add(1);
+                        self.exec_one_cold(
+                            bus,
+                            target_cycle,
+                            d,
+                            cur_pc,
+                            &mut pc,
+                            &mut next_pc,
+                            &mut cycles,
+                            &mut limit,
+                            &mut load_delay,
+                            &mut flags,
+                        );
+                        continue;
+                    } else {
+                        let (d, cost) = self.icache.refill_decoded(phys_pc, bus);
+                        if phys_pc >= 0x1F80_1000 && !(0x1FC0_0000..0x1FC8_0000).contains(&phys_pc)
+                        {
+                            cycles = cycles.wrapping_add(u64::from(cost));
+                            limit = target_cycle.min(bus.next_event());
+                            flags |= FLAG_IRQ_DIRTY | FLAG_SLOW;
+                            self.exec_one_cold(
+                                bus,
+                                target_cycle,
+                                d,
+                                cur_pc,
+                                &mut pc,
+                                &mut next_pc,
+                                &mut cycles,
+                                &mut limit,
+                                &mut load_delay,
+                                &mut flags,
+                            );
+                            continue;
+                        }
+                        let refilled = &self.icache.lines[line_idx];
+                        if refilled.valid != 0x0F {
+                            cycles = cycles.wrapping_add(u64::from(cost));
+                            self.exec_one_cold(
+                                bus,
+                                target_cycle,
+                                d,
+                                cur_pc,
+                                &mut pc,
+                                &mut next_pc,
+                                &mut cycles,
+                                &mut limit,
+                                &mut load_delay,
+                                &mut flags,
+                            );
+                            continue;
+                        }
+                        // Add miss penalty minus the 1 cycle added inside the burst loop.
+                        cycles = cycles.wrapping_add(u64::from(cost - 1));
+                        (d, refilled.decoded)
+                    }
+                };
+
+                // Intra-line fast burst: stay inside this validated 4-word line without
+                // repeating I-cache tag/valid/region checks until `pc` leaves the line,
+                // becomes misaligned, hits `limit`, or triggers a slow-mode transition.
+                let line_base_pc = cur_pc & !0xF;
+                let mut b_pc = cur_pc;
+                let mut b_next_pc = next_pc;
+                let mut b_cycles = cycles;
+                let mut b_limit = limit;
+                let mut b_load_delay = load_delay;
+                let mut b_flags = flags;
+                loop {
+                    let cpc = b_pc;
+                    b_cycles = b_cycles.wrapping_add(1);
+                    self.exec_decoded::<B, false>(
+                        bus,
+                        target_cycle,
+                        instr,
+                        cpc,
+                        &mut b_pc,
+                        &mut b_next_pc,
+                        &mut b_cycles,
+                        &mut b_limit,
+                        &mut b_load_delay,
+                        &mut b_flags,
+                    );
+                    if b_cycles >= b_limit
+                        || (b_flags & FLAG_SLOW) != 0
+                        || ((b_pc ^ line_base_pc) & !0xC) != 0
+                    {
+                        break;
+                    }
+                    instr = line_dec[((b_pc >> 2) & 3) as usize];
+                }
+                pc = b_pc;
+                next_pc = b_next_pc;
+                cycles = b_cycles;
+                limit = b_limit;
+                load_delay = b_load_delay;
+                flags = b_flags;
+                continue;
+            }
+
+            self.pc = pc;
+            self.next_pc = next_pc;
+            self.cycles = cycles;
+            self.in_delay_slot = (flags & FLAG_IN_DELAY) != 0;
+            self.branch_taken = (flags & FLAG_BRANCH_TAKEN) != 0;
+            self.load_delay = unpack_load_delay(load_delay);
+            let mut out_limit = limit;
+            let mut out_flags = flags;
+            let fetched = self.fetch_slow(bus, target_cycle, &mut out_limit, &mut out_flags);
+            pc = self.pc;
+            next_pc = self.next_pc;
+            cycles = self.cycles;
+            load_delay = pack_load_delay(self.load_delay.0, self.load_delay.1);
+            limit = out_limit;
+            flags = out_flags;
+            if let Some(d) = fetched {
+                self.exec_one_cold(
+                    bus,
+                    target_cycle,
+                    d,
+                    cur_pc,
+                    &mut pc,
+                    &mut next_pc,
+                    &mut cycles,
+                    &mut limit,
+                    &mut load_delay,
+                    &mut flags,
+                );
+            }
         }
 
         self.pc = pc;
@@ -379,6 +468,38 @@ impl Cpu {
             0,
         );
         self.cycles = self.cycles.wrapping_add(1);
+    }
+
+    /// Out-of-line single-instruction execution wrapper for cold/partial-line paths
+    /// so `run_until` keeps exactly one inlined copy of `exec_decoded`.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_one_cold<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        target_cycle: u64,
+        instr: DecodedInstr,
+        cur_pc: u32,
+        pc: &mut u32,
+        next_pc: &mut u32,
+        cycles: &mut u64,
+        limit: &mut u64,
+        load_delay: &mut u64,
+        flags: &mut u32,
+    ) {
+        self.exec_decoded::<B, false>(
+            bus,
+            target_cycle,
+            instr,
+            cur_pc,
+            pc,
+            next_pc,
+            cycles,
+            limit,
+            load_delay,
+            flags,
+        );
     }
 
     /// Core pre-decoded instruction executor.
@@ -1188,22 +1309,25 @@ impl Cpu {
         };
 
         // Shared writeback / load-delay epilogue keeps the match arms tiny.
-        let preg = (pending_load >> 32) as u8;
+        // Testing `pending_load != 0` directly avoids a 32-bit shift on the ~85% non-load path.
         match outcome {
             StepWrite::Reg(dst, val) => {
-                if preg != 0 {
-                    self.regs[(preg & 31) as usize] = pending_load as u32;
+                if pending_load != 0 {
+                    self.regs[((pending_load >> 32) & 31) as usize] = pending_load as u32;
                 }
                 self.regs[(dst & 31) as usize] = val;
             }
             StepWrite::None => {
-                if preg != 0 {
-                    self.regs[(preg & 31) as usize] = pending_load as u32;
+                if pending_load != 0 {
+                    self.regs[((pending_load >> 32) & 31) as usize] = pending_load as u32;
                 }
             }
             StepWrite::Load(dst, val) => {
-                if preg != 0 && preg != dst {
-                    self.regs[(preg & 31) as usize] = pending_load as u32;
+                if pending_load != 0 {
+                    let preg = (pending_load >> 32) as u8;
+                    if preg != dst {
+                        self.regs[(preg & 31) as usize] = pending_load as u32;
+                    }
                 }
                 if dst != 0 {
                     *load_delay = pack_load_delay(dst, val);

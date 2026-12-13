@@ -885,4 +885,263 @@ mod tests {
         cpu.run_until(&mut bus, target);
         assert_eq!(cpu.regs[2], 0x42);
     }
+
+    #[test]
+    fn l2_decode_cache_handles_thrash_partial_refill_smc_and_savestate() {
+        let mut bus_a = FlatBus::new(16 * 1024);
+        // Place two lines that collide in the 4 KiB L1 I-cache (line 0: 0x0000 and 0x1000)
+        // but occupy distinct slots in the 64 KiB L2 decode cache.
+        // Line at 0x0000:
+        //   0x0000: ori   $2, $0, 0x0010
+        //   0x0004: addiu $2, $2, 1
+        //   0x0008: addiu $2, $2, 2
+        //   0x000C: addiu $2, $2, 3
+        bus_a.write_word(0x0000, 0x3402_0010);
+        bus_a.write_word(0x0004, 0x2442_0001);
+        bus_a.write_word(0x0008, 0x2442_0002);
+        bus_a.write_word(0x000C, 0x2442_0003);
+        bus_a.write_word(0x0010, 0x0000_0000);
+
+        // Colliding L1 line at 0x1000 (entered at word 2 for partial-line refill!):
+        //   0x1000: ori   $3, $0, 0x00AA
+        //   0x1004: addiu $3, $3, 1
+        //   0x1008: ori   $3, $0, 0x0020
+        //   0x100C: addiu $3, $3, 5
+        bus_a.write_word(0x1000, 0x3403_00AA);
+        bus_a.write_word(0x1004, 0x2463_0001);
+        bus_a.write_word(0x1008, 0x3403_0020);
+        bus_a.write_word(0x100C, 0x2463_0005);
+        bus_a.write_word(0x1010, 0x0000_0000);
+
+        let mut bus_b = FlatBus::new(16 * 1024);
+        bus_b.mem = bus_a.mem.clone();
+
+        let mut cpu_a = Cpu::new();
+        let mut cpu_b = Cpu::new();
+        for cpu in [&mut cpu_a, &mut cpu_b] {
+            cpu.icache.control = 1 << 11;
+            cpu.set_pc(0x8000_0000);
+        }
+
+        // 1. Execute full line at 0x0000 (populates L1 line 0 and L2 slot 0).
+        // Cost: 7 + 1 + 1 + 1 = 10 cycles.
+        cpu_a.run_until(&mut bus_a, 10);
+        while cpu_b.cycles < 10 {
+            cpu_b.step(&mut bus_b);
+        }
+        assert_eq!(cpu_a.regs[2], 0x16);
+        assert_cpus_bit_exact(&mut cpu_a, &mut cpu_b);
+
+        // 2. Jump into word 2 of colliding L1 line 0x1008 (partial-line refill of words 2..4,
+        //    evicting 0x0000 from L1 while 0x0000 remains in L2!).
+        // Cost: (3 + 2) + 1 = 6 cycles.
+        cpu_a.set_pc(0x8000_1008);
+        cpu_b.set_pc(0x8000_1008);
+        let target = cpu_a.cycles + 6;
+        cpu_a.run_until(&mut bus_a, target);
+        while cpu_b.cycles < target {
+            cpu_b.step(&mut bus_b);
+        }
+        assert_eq!(cpu_a.regs[3], 0x25);
+        assert_cpus_bit_exact(&mut cpu_a, &mut cpu_b);
+
+        // 3. Re-enter 0x1000 (same L1 tag, word 0 invalid -> full refill 0..4, reusing L2 words 2..4
+        //    and decoding words 0..2). Cost: 7 + 1 + 1 + 1 = 10 cycles.
+        cpu_a.set_pc(0x8000_1000);
+        cpu_b.set_pc(0x8000_1000);
+        let target = cpu_a.cycles + 10;
+        cpu_a.run_until(&mut bus_a, target);
+        while cpu_b.cycles < target {
+            cpu_b.step(&mut bus_b);
+        }
+        assert_eq!(cpu_a.regs[3], 0x25);
+        assert_cpus_bit_exact(&mut cpu_a, &mut cpu_b);
+
+        // 4. Return to 0x8000_0000 (L1 miss -> full L2 decode cache hit!).
+        cpu_a.regs[2] = 0;
+        cpu_b.regs[2] = 0;
+        cpu_a.set_pc(0x8000_0000);
+        cpu_b.set_pc(0x8000_0000);
+        let target = cpu_a.cycles + 10;
+        cpu_a.run_until(&mut bus_a, target);
+        while cpu_b.cycles < target {
+            cpu_b.step(&mut bus_b);
+        }
+        assert_eq!(cpu_a.regs[2], 0x16);
+        assert_cpus_bit_exact(&mut cpu_a, &mut cpu_b);
+
+        // 5. Self-modifying code: overwrite word 1 at 0x0004 in RAM with `addiu $2, $2, 0x40`,
+        //    flush L1 line 0 via SR.IsC + TAG_TEST, and verify L2 detects the raw-word mismatch
+        //    and executes the new instruction (NOT the stale L2 decode!).
+        bus_a.write_word(0x0004, 0x2442_0040);
+        bus_b.write_word(0x0004, 0x2442_0040);
+        for cpu in [&mut cpu_a, &mut cpu_b] {
+            cpu.cop0.sr |= cop0::SR_ISC;
+            cpu.icache.control = (1 << 11) | (1 << 2);
+            cpu.icache.isolated_write(0x0000, 0);
+            cpu.icache.control = 1 << 11;
+            cpu.cop0.sr &= !cop0::SR_ISC;
+            cpu.regs[2] = 0;
+            cpu.set_pc(0x8000_0000);
+        }
+        let target = cpu_a.cycles + 10;
+        cpu_a.run_until(&mut bus_a, target);
+        while cpu_b.cycles < target {
+            cpu_b.step(&mut bus_b);
+        }
+        assert_eq!(cpu_a.regs[2], 0x55); // 0x10 + 0x40 + 2 + 3 = 0x55
+        assert_cpus_bit_exact(&mut cpu_a, &mut cpu_b);
+
+        // 6. Savestate round-trip: save CPU, load into fresh CPU, overwrite RAM word 2,
+        //    evict L1 line 0 and verify loaded CPU (whose L2 was cleared on load) decodes
+        //    the current RAM contents accurately and matches original bytes.
+        let saved = save_cpu_bytes(&mut cpu_a);
+        let mut cpu_loaded = Cpu::new();
+        let mut io = forge_state::StateIo::load(saved);
+        forge_state::Stateful::state(&mut cpu_loaded, &mut io);
+        assert!(io.failed().is_none(), "CPU savestate load must succeed");
+        assert_cpus_bit_exact(&mut cpu_a, &mut cpu_loaded);
+
+        bus_a.write_word(0x0008, 0x2442_0010);
+        for cpu in [&mut cpu_a, &mut cpu_loaded] {
+            cpu.set_pc(0x8000_1000); // evict L1 line 0
+        }
+        let mut bus_loaded = FlatBus::new(16 * 1024);
+        bus_loaded.mem = bus_a.mem.clone();
+        let target = cpu_a.cycles + 10;
+        cpu_a.run_until(&mut bus_a, target);
+        cpu_loaded.run_until(&mut bus_loaded, target);
+
+        for cpu in [&mut cpu_a, &mut cpu_loaded] {
+            cpu.regs[2] = 0;
+            cpu.set_pc(0x8000_0000);
+        }
+        let target = cpu_a.cycles + 10;
+        cpu_a.run_until(&mut bus_a, target);
+        cpu_loaded.run_until(&mut bus_loaded, target);
+        assert_eq!(cpu_loaded.regs[2], 0x63); // 0x10 + 0x40 + 0x10 + 3 = 0x63
+        assert_cpus_bit_exact(&mut cpu_a, &mut cpu_loaded);
+    }
+
+    #[test]
+    fn intra_line_burst_handles_tight_loop_misaligned_jr_and_midline_cache_control() {
+        // 1. Tight 3-instruction loop entirely within one 16-byte cache line (0x8000_0100..0x10F).
+        {
+            let mut bus_a = FlatBus::new(4096);
+            // 0x100: addiu $2, $2, -1
+            // 0x104: bne   $2, $0, -2 (back to 0x100)
+            // 0x108: addu  $3, $3, $2 (delay slot)
+            // 0x10C: ori   $4, $0, 0x7777 (exit marker)
+            bus_a.write_word(0x100, 0x2442_FFFF);
+            bus_a.write_word(0x104, 0x1440_FFFE);
+            bus_a.write_word(0x108, 0x0062_1821);
+            bus_a.write_word(0x10C, 0x3404_7777);
+            let mut bus_b = FlatBus::new(4096);
+            bus_b.mem = bus_a.mem.clone();
+
+            let mut cpu_a = Cpu::new();
+            let mut cpu_b = Cpu::new();
+            for cpu in [&mut cpu_a, &mut cpu_b] {
+                cpu.icache.control = 1 << 11;
+                cpu.regs[2] = 20;
+                cpu.set_pc(0x8000_0100);
+            }
+
+            // 7 + 1 + 1 = 9 cycles for first iter, then 19 * 3 = 57 cycles, + 1 for exit marker = 67.
+            cpu_a.run_until(&mut bus_a, 67);
+            while cpu_b.cycles < 67 {
+                cpu_b.step(&mut bus_b);
+            }
+            assert_eq!(cpu_a.regs[2], 0);
+            assert_eq!(cpu_a.regs[3], (0..20u32).sum::<u32>());
+            assert_eq!(cpu_a.regs[4], 0x7777);
+            assert_cpus_bit_exact(&mut cpu_a, &mut cpu_b);
+        }
+
+        // 2. Misaligned JR targeting an address inside the SAME 16-byte cache line (0x8000_0202)
+        //    must break out of the burst loop and trap AddressErrorLoad!
+        {
+            let mut bus_a = FlatBus::new(4096);
+            // Exception handler at 0x80: ori $10, $0, 0xBEEF
+            bus_a.write_word(0x080, 0x340A_BEEF);
+            // Line at 0x200:
+            //   0x200: jr    $5        ($5 = 0x8000_0202, misaligned inside same 16-byte line!)
+            //   0x204: ori   $6, $0, 1 (delay slot inside same line)
+            //   0x208: ori   $7, $0, 9 (must NOT execute!)
+            //   0x20C: nop
+            bus_a.write_word(0x200, 0x00A0_0008);
+            bus_a.write_word(0x204, 0x3406_0001);
+            bus_a.write_word(0x208, 0x3407_0009);
+            bus_a.write_word(0x20C, 0x0000_0000);
+            let mut bus_b = FlatBus::new(4096);
+            bus_b.mem = bus_a.mem.clone();
+
+            let mut cpu_a = Cpu::new();
+            let mut cpu_b = Cpu::new();
+            for cpu in [&mut cpu_a, &mut cpu_b] {
+                cpu.cop0.sr = 0; // BEV = 0 -> vector 0x8000_0080
+                cpu.icache.control = 1 << 11;
+                cpu.regs[5] = 0x8000_0202;
+                cpu.set_pc(0x8000_0200);
+            }
+
+            // 7 (refill + jr) + 1 (delay slot) + 1 (AdEL trap) + 7 (handler refill + ori) = 16 cycles.
+            cpu_a.run_until(&mut bus_a, 16);
+            while cpu_b.cycles < 16 {
+                cpu_b.step(&mut bus_b);
+            }
+            assert_eq!(cpu_a.regs[6], 1);
+            assert_eq!(cpu_a.regs[7], 0);
+            assert_eq!(cpu_a.regs[10], 0xBEEF);
+            assert_eq!(cpu_a.cop0.bad_vaddr, 0x8000_0202);
+            assert_eq!((cpu_a.cop0.cause >> 2) & 0x1F, Exception::AddressErrorLoad as u32);
+            assert_cpus_bit_exact(&mut cpu_a, &mut cpu_b);
+        }
+
+        // 3. Disabling I-cache via `0xFFFE_0130` mid-line AND isolating cache via `MTC0 SR.IsC`
+        //    mid-line must immediately exit the intra-line burst loop and charge accurate cycles!
+        {
+            let mut bus_a = FlatBus::new(4096);
+            // Line at 0x300:
+            //   0x300: sw    $0, 0x0130($5)  ($5 = 0xFFFE_0000 -> disables I-cache!)
+            //   0x304: ori   $6, $0, 0x11    (must fetch uncached: 4 cycles, NOT 1!)
+            //   0x308: sw    $7, 0x0130($5)  ($7 = 1<<11 -> re-enables I-cache!)
+            //   0x30C: mtc0  $8, $12         ($8 = SR_ISC -> isolates cache!)
+            //   0x310: sw    $9, 0x0000($10) (isolated write to cache line 0, NOT RAM!)
+            //   0x314: mtc0  $0, $12         (clear SR_ISC)
+            //   0x318: nop
+            bus_a.write_word(0x300, 0xACA0_0130);
+            bus_a.write_word(0x304, 0x3406_0011);
+            bus_a.write_word(0x308, 0xACA7_0130);
+            bus_a.write_word(0x30C, 0x4088_6000);
+            bus_a.write_word(0x310, 0xAD49_0000);
+            bus_a.write_word(0x314, 0x4080_6000);
+            bus_a.write_word(0x318, 0x0000_0000);
+            let mut bus_b = FlatBus::new(4096);
+            bus_b.mem = bus_a.mem.clone();
+
+            let mut cpu_a = Cpu::new();
+            let mut cpu_b = Cpu::new();
+            for cpu in [&mut cpu_a, &mut cpu_b] {
+                cpu.cop0.sr = 0;
+                cpu.icache.control = 1 << 11;
+                cpu.regs[5] = 0xFFFE_0000;
+                cpu.regs[7] = 1 << 11;
+                cpu.regs[8] = cop0::SR_ISC;
+                cpu.regs[9] = 0x340B_0042; // `ori $11, $0, 0x42`
+                cpu.regs[10] = 0x8000_0000;
+                cpu.set_pc(0x8000_0300);
+            }
+
+            cpu_a.run_until(&mut bus_a, 40);
+            while cpu_b.cycles < 40 {
+                cpu_b.step(&mut bus_b);
+            }
+            assert_eq!(cpu_a.regs[6], 0x11);
+            // RAM at 0x0000 must still be 0 because `sw $9, 0($10)` ran with SR.IsC=1!
+            assert_eq!(bus_a.read32(0x0000), 0);
+            assert_eq!(bus_a.mem, bus_b.mem);
+            assert_cpus_bit_exact(&mut cpu_a, &mut cpu_b);
+        }
+    }
 }

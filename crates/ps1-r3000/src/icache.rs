@@ -15,6 +15,9 @@ use crate::decode::DecodedInstr;
 /// Number of direct-mapped cache lines (`256 * 16 bytes = 4 KiB`).
 pub const ICACHE_LINES: usize = 256;
 
+/// Number of direct-mapped L2 pre-decoded lines (`4096 * 16 bytes = 64 KiB` of PS1 code).
+const L2_DECODE_LINES: usize = 4096;
+
 /// BIU/Cache Control register bit 2: tag test mode (when `SR.IsC` is set, writes target tags).
 const CACHE_CTRL_TAG_TEST: u32 = 1 << 2;
 /// BIU/Cache Control register bit 11: instruction cache enable (`IS1`).
@@ -39,10 +42,32 @@ pub(crate) struct CacheLine {
 
 const _: () = assert!(core::mem::size_of::<CacheLine>() == 64);
 
+/// Self-validating L2 pre-decoded cache line holding up to 4 decoded instructions
+/// alongside their raw words and physical 16-byte base address.
+///
+/// Excluded from `forge-state` serialization; cleared on reset and state load.
+/// Every L2 hit checks `base_addr`, `valid`, and the freshly fetched raw words,
+/// so self-modifying code, DMA overwrites, and MMIO never see stale decodes.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C, align(64))]
+struct L2DecodeLine {
+    /// Physical 16-byte-aligned base address (`phys_addr & !0xF`).
+    base_addr: u32,
+    /// Per-word valid bitmask (bits 0..=3 correspond to words 0..=3).
+    valid: u8,
+    /// Pre-decoded instruction entries mirroring `words`.
+    decoded: [DecodedInstr; 4],
+    /// Raw 32-bit instruction words last decoded for `base_addr`.
+    words: [u32; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<L2DecodeLine>() == 64);
+
 /// PlayStation R3000A 4 KiB instruction cache and BIU/Cache Control register.
 #[derive(Clone, Debug)]
 pub struct ICache {
     pub(crate) lines: Box<[CacheLine; ICACHE_LINES]>,
+    l2: Box<[L2DecodeLine; L2_DECODE_LINES]>,
     /// Internal `0xFFFE_0130` BIU/Cache Configuration register.
     pub control: u32,
 }
@@ -61,17 +86,23 @@ impl ICache {
                 .into_boxed_slice()
                 .try_into()
                 .expect("exact I-cache size"),
+            l2: vec![L2DecodeLine::default(); L2_DECODE_LINES]
+                .into_boxed_slice()
+                .try_into()
+                .expect("exact L2 decode cache size"),
             control: 0,
         }
     }
 
-    /// Clear all cache lines and reset cache control.
+    /// Clear all cache lines, the derived L2 decode cache, and cache control.
     pub fn reset(&mut self) {
         self.lines.fill(CacheLine::default());
+        self.l2.fill(L2DecodeLine::default());
         self.control = 0;
     }
 
-    /// Rebuild all derived pre-decoded instruction entries from the raw cached words.
+    /// Rebuild all derived pre-decoded instruction entries from the raw cached words
+    /// and clear the derived L2 decode cache.
     ///
     /// Called automatically when loading a `forge-state` savestate.
     pub fn rebuild_decoded(&mut self) {
@@ -80,12 +111,66 @@ impl ICache {
                 line.decoded[i] = DecodedInstr::decode(line.words[i]);
             }
         }
+        self.l2.fill(L2DecodeLine::default());
     }
 
     /// Returns `true` when the instruction cache is enabled (`FFFE0130h` bit 11).
     #[inline(always)]
     pub fn enabled(&self) -> bool {
         (self.control & CACHE_CTRL_ICACHE_ENABLE) != 0
+    }
+
+    /// Populate `line.decoded[fill_start..4]` from `line.words[fill_start..4]`,
+    /// reusing verified entries from the L2 pre-decoded line cache whenever raw
+    /// instruction words match.
+    #[inline(always)]
+    fn decode_words_with_l2(
+        l2: &mut L2DecodeLine,
+        line: &mut CacheLine,
+        base_addr: u32,
+        fill_start: usize,
+    ) {
+        if fill_start == 0 {
+            if l2.base_addr == base_addr && l2.valid == 0x0F && l2.words == line.words {
+                line.decoded = l2.decoded;
+                return;
+            }
+            if l2.base_addr != base_addr {
+                l2.base_addr = base_addr;
+                l2.valid = 0;
+            }
+            for i in 0..4 {
+                let word = line.words[i];
+                let bit = 1u8 << i;
+                if (l2.valid & bit) != 0 && l2.words[i] == word {
+                    line.decoded[i] = l2.decoded[i];
+                } else {
+                    let d = DecodedInstr::decode(word);
+                    l2.words[i] = word;
+                    l2.decoded[i] = d;
+                    l2.valid |= bit;
+                    line.decoded[i] = d;
+                }
+            }
+        } else {
+            if l2.base_addr != base_addr {
+                l2.base_addr = base_addr;
+                l2.valid = 0;
+            }
+            for i in fill_start..4 {
+                let word = line.words[i];
+                let bit = 1u8 << i;
+                if (l2.valid & bit) != 0 && l2.words[i] == word {
+                    line.decoded[i] = l2.decoded[i];
+                } else {
+                    let d = DecodedInstr::decode(word);
+                    l2.words[i] = word;
+                    l2.decoded[i] = d;
+                    l2.valid |= bit;
+                    line.decoded[i] = d;
+                }
+            }
+        }
     }
 
     /// Fetch a 32-bit instruction word from a cacheable physical address (`KUSEG`/`KSEG0`).
@@ -113,18 +198,26 @@ impl ICache {
         // If the tag matched but the requested word was invalid, refill all 4 words.
         let fill_start = if line.tag == tag { 0 } else { word_idx };
         let base_addr = phys_addr & !0xF;
-        if line.tag != tag {
+        let l2 = &mut self.l2[((base_addr >> 4) & (L2_DECODE_LINES as u32 - 1)) as usize];
+        if fill_start == 0 {
             line.tag = tag;
-            line.valid = 0;
+            line.valid = 0x0F;
+            line.words[0] = read_word(base_addr);
+            line.words[1] = read_word(base_addr + 4);
+            line.words[2] = read_word(base_addr + 8);
+            line.words[3] = read_word(base_addr + 12);
+            Self::decode_words_with_l2(l2, line, base_addr, 0);
+            (line.words[word_idx], 7)
+        } else {
+            line.tag = tag;
+            line.valid = (0x0Fu8 << fill_start) & 0x0F;
+            for (i, slot) in line.words.iter_mut().enumerate().skip(fill_start) {
+                *slot = read_word(base_addr + ((i as u32) << 2));
+            }
+            Self::decode_words_with_l2(l2, line, base_addr, fill_start);
+            let filled = (4 - fill_start) as u32;
+            (line.words[word_idx], 3 + filled)
         }
-        for i in fill_start..4 {
-            let word = read_word(base_addr + ((i as u32) << 2));
-            line.words[i] = word;
-            line.decoded[i] = DecodedInstr::decode(word);
-            line.valid |= 1 << i;
-        }
-        let filled = (4 - fill_start) as u32;
-        (line.words[word_idx], 3 + filled)
     }
 
     /// Refill a missed cache line and return `(decoded_instr, cycle_cost)`.
@@ -141,22 +234,30 @@ impl ICache {
         let line_idx = ((phys_addr >> 4) & 0xFF) as usize;
         let word_idx = ((phys_addr >> 2) & 3) as usize;
         let tag = phys_addr & 0xFFFF_F000;
+        let base_addr = phys_addr & !0xF;
         let line = &mut self.lines[line_idx];
+        let l2 = &mut self.l2[((base_addr >> 4) & (L2_DECODE_LINES as u32 - 1)) as usize];
 
         let fill_start = if line.tag == tag { 0 } else { word_idx };
-        let base_addr = phys_addr & !0xF;
-        if line.tag != tag {
+        if fill_start == 0 {
             line.tag = tag;
-            line.valid = 0;
+            line.valid = 0x0F;
+            line.words[0] = bus.fetch32(base_addr);
+            line.words[1] = bus.fetch32(base_addr + 4);
+            line.words[2] = bus.fetch32(base_addr + 8);
+            line.words[3] = bus.fetch32(base_addr + 12);
+            Self::decode_words_with_l2(l2, line, base_addr, 0);
+            (line.decoded[word_idx], 7)
+        } else {
+            line.tag = tag;
+            line.valid = (0x0Fu8 << fill_start) & 0x0F;
+            for (i, slot) in line.words.iter_mut().enumerate().skip(fill_start) {
+                *slot = bus.fetch32(base_addr + ((i as u32) << 2));
+            }
+            Self::decode_words_with_l2(l2, line, base_addr, fill_start);
+            let filled = (4 - fill_start) as u32;
+            (line.decoded[word_idx], 3 + filled)
         }
-        for i in fill_start..4 {
-            let word = bus.fetch32(base_addr + ((i as u32) << 2));
-            line.words[i] = word;
-            line.decoded[i] = DecodedInstr::decode(word);
-            line.valid |= 1 << i;
-        }
-        let filled = (4 - fill_start) as u32;
-        (line.decoded[word_idx], 3 + filled)
     }
 
     /// Fetch a pre-decoded instruction from a cacheable physical address (`KUSEG`/`KSEG0`),
