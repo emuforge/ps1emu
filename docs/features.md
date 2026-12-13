@@ -43,7 +43,7 @@ Nothing is done yet: this is the plan that the owner accepted.
 | DMA (all seven channels), the three root counters, the interrupt controller | planned |
 | Controller port: digital pad, analog controller with rumble, mouse, light gun (best effort), and the multitap | planned (the order in [the roadmap](../ROADMAP.md)) |
 | Memory cards, of 128 KiB | planned |
-| Disc formats: CUE with BIN (`MODE2/2352`), CHD and ZIP, through forge-disc | planned |
+| Disc formats: CUE with BIN (`MODE2/2352`), CHD and ZIP, through forge-disc; PBP planned later | planned |
 | Multi-disc games: a playlist (`.m3u`) opens as one game and the disc can be changed while it runs | planned. Needs shared work in forge: [the roadmap](../ROADMAP.md) |
 | The discs' subchannel Q data, and the `.sbi` files that carry it for some discs | planned. Shared work in forge, which other disc consoles will use |
 | Each region: NTSC-U, NTSC-J and PAL, found from the disc (60 Hz and 50 Hz) | planned |

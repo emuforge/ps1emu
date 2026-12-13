@@ -1,12 +1,47 @@
 # Architecture
 
-How ps1emu is put together, and how its parts run and talk to each other. Nothing is
-built yet, so this only says what belongs here. Write each part with its code:
+How ps1emu is put together, how its clocks and event horizon work, and how each hardware crate communicates with the rest of the PlayStation.
 
-- **The parts:** the crates and the main files, and what each has.
-- **Time:** the console's clocks, which part leads, in which order the others run, and
-  when they have to catch up.
-- **How they talk:** for each pair of processors and chips, where they meet, such as
-  shared memory, ports, interrupts and DMA. Also who can stop or hold up whom.
-- **What runs late,** and why nothing can see that.
-- **Pictures, sound and savestates:** what the core gives a front end.
+## The crates
+
+Every hardware subsystem lives in its own pure-Rust `#![forbid(unsafe_code)]` crate with zero cross-dependencies between sibling hardware crates. `ps1emu-core` owns all subsystem instances and connects them through the monomorphized `ps1_r3000::Bus` trait, avoiding dynamic dispatch on hot memory and COP2 paths.
+
+| Crate / App | Owns |
+|---|---|
+| `crates/ps1-r3000` | MIPS R3000A CPU interpreter, COP0 (system control and exceptions), 4 KiB instruction cache, 1 KiB scratchpad, load/branch delay slots, and the `Bus` trait |
+| `crates/ps1-gte` | Geometry Transformation Engine (COP2): 32 data registers, 32 control registers, all 23 commands, 44-bit MAC saturation, IR clamping, FLAG bits, and UNR division |
+| `crates/ps1-gpu` | PlayStation GPU: 1 MiB VRAM, GP0/GP1 command path, GPUSTAT, exact 1x software rasterizer, 15-bit and 24-bit display readout, and scanline timing |
+| `crates/ps1-spu` | Sound Processing Unit: 512 KiB SPU RAM, 24 ADPCM voices, 4-point Gaussian interpolation, ADSR envelopes, pitch modulation, noise, reverb, and CD/XA mixing |
+| `crates/ps1-cdrom` | CXD1815Q CD-ROM controller state machine, Mode 2 Form 1/2 sectors, XA-ADPCM, CD-DA audio, and position/subchannel reporting |
+| `crates/ps1-mdec` | Macroblock Decoder: RLE decode, dequantization, 2D IDCT, and YCbCr to RGB15/RGB24 conversion |
+| `crates/ps1-bios` | Built-in MPL-2.0 BIOS replacement (512 KiB emitted MIPS R3000A ROM image, RAM kernel tables, Rust service trap handlers, and original bitmap font) |
+| `crates/ps1emu-core` | Top-level `System`: 2 MiB Main RAM, memory control, interrupt controller (`I_STAT`/`I_MASK`), 3 root counter timers, 7 DMA channels, SIO0 (controllers and memory cards), single-horizon event scheduler, and front-end core interface |
+| `apps/ps1emu-dev` | Developer CLI: PS-X EXE sideloader, external CPU/hardware test runner, headless benchmarks, and (later) opt-in `firmware` boundary watcher |
+
+## Time and the event horizon
+
+- **Master CPU clock:** `33_868_800 Hz` (`44_100 * 768`), owned by `ps1-r3000::Cpu`.
+- **GPU clock:** `53_693_175 Hz` (NTSC, 263 scanlines/frame, 3413 GPU cycles/scanline, approx. 2152.9 CPU cycles/scanline) or `53_203_425 Hz` (PAL, 314 scanlines/frame, 3406 GPU cycles/scanline).
+- **SPU sample clock:** `44_100 Hz`, exactly one stereo sample every `768` CPU cycles.
+
+To avoid per-instruction catch-up overhead across subsystems:
+
+1. `System` maintains a single `next_event: u64` cycle horizon equal to the earliest scheduled event across GPU scanline/HBlank/VBlank transitions, Timer 0/1/2 target or overflow matches, CD-ROM command/sector responses, DMA transfers, SIO0 byte completions, and SPU batch boundaries.
+2. `ps1-r3000::Cpu` runs tight instruction batches until `cycles >= bus.next_event()` or an unmasked interrupt fires. No peripheral is stepped on every CPU instruction.
+3. Hot reads and writes to Main RAM (`0x0000_0000..0x001F_FFFF`, mirrored across KUSEG/KSEG0/KSEG1) and Scratchpad (`0x1F80_0000..0x1F80_03FF`) resolve directly in inline slice fastpaths without entering peripheral I/O dispatch.
+
+## How parts talk
+
+- **CPU <-> GTE (COP2):** `ps1_r3000::Bus` exposes inline COP2 register read/write and command hooks, which `ps1emu-core` forwards directly to `ps1_gte::Gte`.
+- **CPU <-> Peripherals:** Memory-mapped I/O in `0x1F80_1000..0x1F80_1FFF` routes by address to Memory Control, SIO0, Interrupt Controller (`I_STAT`/`I_MASK`), DMA (channels 0 to 6 + `DPCR`/`DICR`), Timers 0 to 2, CD-ROM, GPU (`GP0`/`GP1`/`GPUREAD`/`GPUSTAT`), MDEC, and SPU.
+- **Interrupts:** Each peripheral exposes edge-triggered IRQ requests to `ps1emu-core`, which latches bits 0..10 into `I_STAT`. `Bus::irq_pending()` is a single bitwise check `(i_stat & i_mask) != 0` feeding COP0 `Cause.IP2` (bit 10).
+- **DMA:** `ps1emu-core` coordinates all 7 DMA channels (0: MDECin, 1: MDECout, 2: GPU, 3: CDROM, 4: SPU, 5: PIO, 6: OTC) directly between Main RAM and each subsystem's FIFO/word interface.
+
+## What runs late
+
+- **SPU audio generation** catches up lazily in batches (at scanline/frame boundaries or whenever the CPU reads/writes an SPU register or triggers SPU DMA), producing bit-identical 44.1 kHz samples without per-instruction stepping.
+- **Root counter timers** compute elapsed ticks from the CPU cycle delta on register read/write and schedule their next target/overflow horizon into `next_event`.
+
+## Pictures, sound and savestates
+
+All buffers (2 MiB Main RAM, 1 MiB VRAM, 512 KiB SPU RAM, frame output, audio output) are fixed-size allocations created once at reset so steady-state emulation performs zero heap allocations. Versioned savestates (`forge-state`) and front-end integration (`forge-app`, `forge-libretro`, `forge-wasm`, `forge-c`) will sit on top of `ps1emu-core` once the hardware core runs games.

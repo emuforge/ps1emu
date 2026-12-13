@@ -9,5 +9,14 @@ repository.workspace = true
 homepage.workspace = true
 publish.workspace = true
 
+[dependencies]
+ps1-bios = { path = "../ps1-bios" }
+ps1-cdrom = { path = "../ps1-cdrom" }
+ps1-gpu = { path = "../ps1-gpu" }
+ps1-gte = { path = "../ps1-gte" }
+ps1-mdec = { path = "../ps1-mdec" }
+ps1-r3000 = { path = "../ps1-r3000" }
+ps1-spu = { path = "../ps1-spu" }
+
 [lints]
 workspace = true

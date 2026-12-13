@@ -3,5 +3,49 @@
 version = 4
 
 [[package]]
+name = "ps1-bios"
+version = "0.1.0"
+
+[[package]]
+name = "ps1-cdrom"
+version = "0.1.0"
+
+[[package]]
+name = "ps1-gpu"
+version = "0.1.0"
+
+[[package]]
+name = "ps1-gte"
+version = "0.1.0"
+
+[[package]]
+name = "ps1-mdec"
+version = "0.1.0"
+
+[[package]]
+name = "ps1-r3000"
+version = "0.1.0"
+
+[[package]]
+name = "ps1-spu"
+version = "0.1.0"
+
+[[package]]
 name = "ps1emu-core"
 version = "0.1.0"
+dependencies = [
+ "ps1-bios",
+ "ps1-cdrom",
+ "ps1-gpu",
+ "ps1-gte",
+ "ps1-mdec",
+ "ps1-r3000",
+ "ps1-spu",
+]
+
+[[package]]
+name = "ps1emu-dev"
+version = "0.1.0"
+dependencies = [
+ "ps1emu-core",
+]

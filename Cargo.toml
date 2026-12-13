@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "apps/*"]
 # An extra has its own workspace and lock file, so that it cannot change what
 # the standard build is made of.
 exclude = ["extras"]

@@ -1,0 +1,13 @@
+[package]
+name = "ps1-spu"
+description = "PlayStation Sound Processing Unit (SPU): 24 ADPCM voices, 512 KiB RAM, Gaussian interpolation and reverb."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

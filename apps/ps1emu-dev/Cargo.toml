@@ -1,0 +1,16 @@
+[package]
+name = "ps1emu-dev"
+description = "Developer CLI for ps1emu: test runner, PS-X EXE sideloader and diagnostics."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[dependencies]
+ps1emu-core = { path = "../../crates/ps1emu-core" }
+
+[lints]
+workspace = true
