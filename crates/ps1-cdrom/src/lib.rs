@@ -1170,14 +1170,13 @@ impl Cdrom {
                     return;
                 }
                 match params[0] {
+                    // 19h,04h: Start SCEx reading and reset counters.
+                    // 19h,05h: Read SCEx counters (total_read, scex_matched).
+                    // On genuine unmodded hardware outside the lead-in wobble groove, no SCEx
+                    // strings arrive, so both counters stay (0, 0). Returning non-zero mimics
+                    // a modchip and triggers anti-modchip lockout in retail games.
                     0x04 => self.enqueue_response(3, vec![stat]),
-                    0x05 => {
-                        let ok = u8::from(
-                            self.has_disc()
-                                && self.disc.as_ref().is_some_and(DiscImage::is_data_disc),
-                        );
-                        self.enqueue_response(3, vec![ok, ok]);
-                    }
+                    0x05 => self.enqueue_response(3, vec![0, 0]),
                     // 10 Jan 1997, vC2 (PU-18 US/EUR retail)
                     0x20 => self.enqueue_response(3, vec![0x97, 0x01, 0x10, 0xC2]),
                     // Switches: bit 0 = POS0, bit 1 = DoorOpen
@@ -1803,5 +1802,28 @@ mod tests {
         assert_eq!(bcd_msf_to_lba(0x00, 0x02, 0x16), Some(16));
         assert_eq!(bcd_msf_to_lba(0x00, 0x60, 0x00), None);
         assert_eq!(bcd_msf_to_lba(0x00, 0x02, 0x75), None);
+    }
+
+    #[test]
+    fn test_04_and_05_report_zero_scex_counters_outside_lead_in() {
+        let mut cd = Cdrom::new();
+        cd.insert_memory_disc(
+            vec![Track { number: 1, kind: TrackKind::Data, pause: 0, start: 0, end: 2 }],
+            vec![make_mode2_sector(0, 0x11), make_mode2_sector(1, 0x22)],
+        );
+
+        // Test(0x04): Start SCEx reading and reset counters -> INT3(stat).
+        cd.write8(0, 0);
+        cd.write8(2, 0x04);
+        cd.write8(1, 0x19);
+        cd.step_to(30_000);
+        assert_eq!(ack_int(&mut cd).0, 3);
+
+        // Test(0x05): Read SCEx counters on a normal data disc -> INT3(0, 0).
+        cd.write8(0, 0);
+        cd.write8(2, 0x05);
+        cd.write8(1, 0x19);
+        cd.step_to(60_000);
+        assert_eq!(ack_int(&mut cd), (3, vec![0, 0]));
     }
 }
