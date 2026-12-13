@@ -13,6 +13,92 @@ const _: () = assert!(VRAM_WIDTH == 1024 && VRAM_HEIGHT == 512 && VRAM_HALFWORD_
 const DITHER_TABLE: [[i32; 4]; 4] =
     [[-4, 0, -3, 1], [2, -2, 3, -1], [-3, 1, -4, 0], [3, -1, 2, -2]];
 
+/// PlayStation 4x4 Bayer dithering offsets biased by `+4` (`0..=7`), for direct LUT indexing.
+const DITHER_TABLE_BIAS4: [[i32; 4]; 4] = [[0, 4, 1, 5], [6, 2, 7, 3], [1, 5, 0, 4], [7, 3, 6, 2]];
+
+/// Row-indexed base offsets (`(d + 4) << 4`) into a 128-entry (`8 x 16`) 4bpp flat-dither LUT.
+const DITHER_LUT_ROW: [[usize; 4]; 4] =
+    [[0, 64, 16, 80], [96, 32, 112, 48], [16, 80, 0, 64], [112, 48, 96, 32]];
+
+/// Build a 512-entry dither + clamp + 5-bit pack lookup table shifted by `shift` bits.
+///
+/// Entry `i` equals `(((i as i32 - 4).clamp(0, 255) >> 3) as u16) << shift`.
+/// Handles both:
+/// - untextured Gouraud dithering (`c in 0..=255`, `d4 in 0..=7` -> index `0..=262`), and
+/// - modulated texture dithering (`m = (tex5 * shade8) >> 4 in 0..=494`, `d4 in 0..=7` -> index `0..=501`).
+///
+/// For any `m >= 256` and `d in -4..=+3`, `(m.min(255) + d) >> 3 == (255 + d) >> 3 == 31`
+/// and `(m + d).clamp(0, 255) >> 3 == 31`, so pre-clamping `m` to 255 is mathematically redundant.
+const fn make_dither_clamp5(shift: u32) -> [u16; 512] {
+    let mut lut = [0u16; 512];
+    let mut i = 0usize;
+    while i < 512 {
+        let v = i as i32 - 4;
+        let clamped = if v < 0 {
+            0
+        } else if v > 255 {
+            255
+        } else {
+            v
+        };
+        lut[i] = ((clamped >> 3) as u16) << shift;
+        i += 1;
+    }
+    lut
+}
+
+static DITHER_CLAMP5_R: [u16; 512] = make_dither_clamp5(0);
+static DITHER_CLAMP5_G: [u16; 512] = make_dither_clamp5(5);
+static DITHER_CLAMP5_B: [u16; 512] = make_dither_clamp5(10);
+
+/// Build a 64-entry undithered modulation clamp + 5-bit pack lookup table shifted by `shift` bits.
+///
+/// For `tex5 in 0..=31` and `shade8 in 0..=255`, `(tex5 * shade8) >> 7` is in `0..=61 < 64`.
+const fn make_mod_clamp5(shift: u32) -> [u16; 64] {
+    let mut lut = [0u16; 64];
+    let mut i = 0usize;
+    while i < 64 {
+        let v = if i > 31 { 31 } else { i };
+        lut[i] = (v as u16) << shift;
+        i += 1;
+    }
+    lut
+}
+
+static MOD_CLAMP5_R: [u16; 64] = make_mod_clamp5(0);
+static MOD_CLAMP5_G: [u16; 64] = make_mod_clamp5(5);
+static MOD_CLAMP5_B: [u16; 64] = make_mod_clamp5(10);
+
+/// Pre-unpacked (or pre-modulated) 4bpp CLUT entry with mask bit pre-combined.
+#[derive(Clone, Copy, Default)]
+struct Clut4Entry {
+    r: u16,
+    g: u16,
+    b: u16,
+    mask: u16,
+}
+
+/// Returns `true` when fixed-point 20.12 RGB values at both ends of a scanline span are in `0..=255`.
+///
+/// Because every pixel in the triangle span is a convex combination of vertex colors in `0..=255`,
+/// `|span_steps * dc_dx| <= 1_048_575 << 2^31`, so stepping cannot wrap `i32` and every pixel
+/// along the span is guaranteed to have `(c >> 12)` in `0..=255`.
+#[inline(always)]
+const fn span_rgb_in_range(
+    r_start: i32,
+    g_start: i32,
+    b_start: i32,
+    span_steps: i32,
+    r_dx: i32,
+    g_dx: i32,
+    b_dx: i32,
+) -> bool {
+    let r_end = r_start.wrapping_add(span_steps.wrapping_mul(r_dx));
+    let g_end = g_start.wrapping_add(span_steps.wrapping_mul(g_dx));
+    let b_end = b_start.wrapping_add(span_steps.wrapping_mul(b_dx));
+    ((r_start | r_end | g_start | g_end | b_start | b_end) & !0x000F_FFFF) == 0
+}
+
 /// Vertex attributes unpacked from a GP0 polygon or line command.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Vertex {
@@ -279,33 +365,54 @@ fn split_vram_disjoint_slices(
     }
 }
 
-/// Sample a texel at `(u, v)` without texture window masking, using cached 4bpp CLUT when `DEPTH == 0`.
+/// Fetch a 4bpp texture nibble (`0..16`) at `(u, v)` with optional texture window masking.
 #[inline(always)]
-fn sample_texel_notexwin<const DEPTH: u8>(
+fn sample_nibble_4bpp<const HAS_TEXWIN: bool>(
+    vram: &[u16; VRAM_HALFWORD_COUNT],
+    tex: &TexParams,
+    u: i32,
+    v: i32,
+) -> usize {
+    let tu = if HAS_TEXWIN { ((u as u8) & tex.win_mask_x) | tex.win_off_x } else { u as u8 };
+    let tv = if HAS_TEXWIN { ((v as u8) & tex.win_mask_y) | tex.win_off_y } else { v as u8 };
+    let vy = (tex.page_y + usize::from(tv)) & (VRAM_HEIGHT - 1);
+    let vx = (tex.page_x + usize::from(tu >> 2)) & (VRAM_WIDTH - 1);
+    let word = vram[(vy << 10) | vx];
+    usize::from((word >> ((tu & 3) << 2)) & 0xF)
+}
+
+/// Sample a texel at `(u, v)` with compile-time depth, texture-window, and 4bpp CLUT cache control.
+#[inline(always)]
+fn sample_texel_fast<const DEPTH: u8, const HAS_TEXWIN: bool, const CACHE_CLUT: bool>(
     vram: &[u16; VRAM_HALFWORD_COUNT],
     tex: &TexParams,
     clut16: &[u16; 16],
     u: i32,
     v: i32,
 ) -> u16 {
-    let tu = u as u8;
-    let tv = v as u8;
+    let tu = if HAS_TEXWIN { ((u as u8) & tex.win_mask_x) | tex.win_off_x } else { u as u8 };
+    let tv = if HAS_TEXWIN { ((v as u8) & tex.win_mask_y) | tex.win_off_y } else { v as u8 };
     let vy = (tex.page_y + usize::from(tv)) & (VRAM_HEIGHT - 1);
     let row = vy << 10;
 
     match DEPTH {
-        // 4-bit CLUT (cached on stack)
+        // 4-bit CLUT (cached on stack when `CACHE_CLUT` is true)
         0 => {
             let vx = (tex.page_x + usize::from(tu >> 2)) & (VRAM_WIDTH - 1);
             let word = vram[row | vx];
-            let idx = usize::from((word >> ((tu & 3) * 4)) & 0xF);
-            clut16[idx]
+            let idx = usize::from((word >> ((tu & 3) << 2)) & 0xF);
+            if CACHE_CLUT {
+                clut16[idx]
+            } else {
+                let cx = (tex.clut_x + idx) & (VRAM_WIDTH - 1);
+                vram[((tex.clut_y & (VRAM_HEIGHT - 1)) << 10) | cx]
+            }
         }
         // 8-bit CLUT
         1 => {
             let vx = (tex.page_x + usize::from(tu >> 1)) & (VRAM_WIDTH - 1);
             let word = vram[row | vx];
-            let idx = usize::from((word >> ((tu & 1) * 8)) & 0xFF);
+            let idx = usize::from((word >> ((tu & 1) << 3)) & 0xFF);
             let cx = (tex.clut_x + idx) & (VRAM_WIDTH - 1);
             vram[((tex.clut_y & (VRAM_HEIGHT - 1)) << 10) | cx]
         }
@@ -353,39 +460,6 @@ fn fill_span_flat_semi<const MODE: u8>(
 }
 
 impl Gpu {
-    /// Sample a texel at `(u, v)` using `tex` (applying texture window and CLUT lookup).
-    #[inline(always)]
-    fn sample_texel(&self, tex: &TexParams, u: i32, v: i32) -> u16 {
-        let tu = ((u as u8) & tex.win_mask_x) | tex.win_off_x;
-        let tv = ((v as u8) & tex.win_mask_y) | tex.win_off_y;
-        let vy = (tex.page_y + usize::from(tv)) & (VRAM_HEIGHT - 1);
-        let row = vy << 10;
-
-        match tex.depth {
-            // 4-bit CLUT
-            0 => {
-                let vx = (tex.page_x + usize::from(tu >> 2)) & (VRAM_WIDTH - 1);
-                let word = self.vram[row | vx];
-                let idx = usize::from((word >> ((tu & 3) * 4)) & 0xF);
-                let cx = (tex.clut_x + idx) & (VRAM_WIDTH - 1);
-                self.vram[((tex.clut_y & (VRAM_HEIGHT - 1)) << 10) | cx]
-            }
-            // 8-bit CLUT
-            1 => {
-                let vx = (tex.page_x + usize::from(tu >> 1)) & (VRAM_WIDTH - 1);
-                let word = self.vram[row | vx];
-                let idx = usize::from((word >> ((tu & 1) * 8)) & 0xFF);
-                let cx = (tex.clut_x + idx) & (VRAM_WIDTH - 1);
-                self.vram[((tex.clut_y & (VRAM_HEIGHT - 1)) << 10) | cx]
-            }
-            // 15-bit direct
-            _ => {
-                let vx = (tex.page_x + usize::from(tu)) & (VRAM_WIDTH - 1);
-                self.vram[row | vx]
-            }
-        }
-    }
-
     /// Write one rasterized pixel to VRAM at `(x, y)` respecting mask bit, dithering,
     /// and semi-transparency.
     #[inline(always)]
@@ -704,99 +778,156 @@ impl Gpu {
                 min_y as usize,
                 max_y as usize,
             );
+        let flat_rgb = (v0.r.clamp(0, 255), v0.g.clamp(0, 255), v0.b.clamp(0, 255));
 
-        if no_texwin && !check_mask && !clut_overlaps {
-            let clut16 = if tex.depth == 0 { load_clut16(&self.vram, tex) } else { [0u16; 16] };
-            let flat_rgb = (v0.r.clamp(0, 255), v0.g.clamp(0, 255), v0.b.clamp(0, 255));
-            if raw_tex {
-                match (tex.depth.min(2), semi_trans) {
-                    (0, false) => self.draw_triangle_tex_raw::<0, false>(
-                        edges, grads, tex, &clut16, blend_mode, set_mask,
-                    ),
-                    (0, true) => self.draw_triangle_tex_raw::<0, true>(
-                        edges, grads, tex, &clut16, blend_mode, set_mask,
-                    ),
-                    (1, false) => self.draw_triangle_tex_raw::<1, false>(
-                        edges, grads, tex, &clut16, blend_mode, set_mask,
-                    ),
-                    (1, true) => self.draw_triangle_tex_raw::<1, true>(
-                        edges, grads, tex, &clut16, blend_mode, set_mask,
-                    ),
-                    (_, false) => self.draw_triangle_tex_raw::<2, false>(
-                        edges, grads, tex, &clut16, blend_mode, set_mask,
-                    ),
-                    (_, true) => self.draw_triangle_tex_raw::<2, true>(
-                        edges, grads, tex, &clut16, blend_mode, set_mask,
-                    ),
-                }
-            } else if !semi_trans {
-                match (tex.depth.min(2), gouraud, dither) {
-                    (0, false, false) => self.draw_triangle_tex_mod_opaque::<0, false, false>(
-                        edges, grads, flat_rgb, tex, &clut16, set_mask,
-                    ),
-                    (0, false, true) => self.draw_triangle_tex_mod_opaque::<0, false, true>(
-                        edges, grads, flat_rgb, tex, &clut16, set_mask,
-                    ),
-                    (0, true, false) => self.draw_triangle_tex_mod_opaque::<0, true, false>(
-                        edges, grads, flat_rgb, tex, &clut16, set_mask,
-                    ),
-                    (0, true, true) => self.draw_triangle_tex_mod_opaque::<0, true, true>(
-                        edges, grads, flat_rgb, tex, &clut16, set_mask,
-                    ),
-                    (1, false, false) => self.draw_triangle_tex_mod_opaque::<1, false, false>(
-                        edges, grads, flat_rgb, tex, &clut16, set_mask,
-                    ),
-                    (1, false, true) => self.draw_triangle_tex_mod_opaque::<1, false, true>(
-                        edges, grads, flat_rgb, tex, &clut16, set_mask,
-                    ),
-                    (1, true, false) => self.draw_triangle_tex_mod_opaque::<1, true, false>(
-                        edges, grads, flat_rgb, tex, &clut16, set_mask,
-                    ),
-                    (1, true, true) => self.draw_triangle_tex_mod_opaque::<1, true, true>(
-                        edges, grads, flat_rgb, tex, &clut16, set_mask,
-                    ),
-                    (_, false, false) => self.draw_triangle_tex_mod_opaque::<2, false, false>(
-                        edges, grads, flat_rgb, tex, &clut16, set_mask,
-                    ),
-                    (_, false, true) => self.draw_triangle_tex_mod_opaque::<2, false, true>(
-                        edges, grads, flat_rgb, tex, &clut16, set_mask,
-                    ),
-                    (_, true, false) => self.draw_triangle_tex_mod_opaque::<2, true, false>(
-                        edges, grads, flat_rgb, tex, &clut16, set_mask,
-                    ),
-                    (_, true, true) => self.draw_triangle_tex_mod_opaque::<2, true, true>(
-                        edges, grads, flat_rgb, tex, &clut16, set_mask,
-                    ),
-                }
+        if !check_mask && !clut_overlaps {
+            if no_texwin {
+                self.draw_triangle_tex_unmasked::<false>(
+                    edges, grads, flat_rgb, gouraud, raw_tex, semi_trans, dither, blend_mode,
+                    set_mask, tex,
+                );
             } else {
-                match (tex.depth.min(2), gouraud) {
-                    (0, false) => self.draw_triangle_tex_mod_semi::<0, false>(
-                        edges, grads, flat_rgb, tex, &clut16, dither, blend_mode, set_mask,
-                    ),
-                    (0, true) => self.draw_triangle_tex_mod_semi::<0, true>(
-                        edges, grads, flat_rgb, tex, &clut16, dither, blend_mode, set_mask,
-                    ),
-                    (1, false) => self.draw_triangle_tex_mod_semi::<1, false>(
-                        edges, grads, flat_rgb, tex, &clut16, dither, blend_mode, set_mask,
-                    ),
-                    (1, true) => self.draw_triangle_tex_mod_semi::<1, true>(
-                        edges, grads, flat_rgb, tex, &clut16, dither, blend_mode, set_mask,
-                    ),
-                    (_, false) => self.draw_triangle_tex_mod_semi::<2, false>(
-                        edges, grads, flat_rgb, tex, &clut16, dither, blend_mode, set_mask,
-                    ),
-                    (_, true) => self.draw_triangle_tex_mod_semi::<2, true>(
-                        edges, grads, flat_rgb, tex, &clut16, dither, blend_mode, set_mask,
-                    ),
-                }
+                self.draw_triangle_tex_unmasked::<true>(
+                    edges, grads, flat_rgb, gouraud, raw_tex, semi_trans, dither, blend_mode,
+                    set_mask, tex,
+                );
             }
             return;
         }
 
-        // General span-based textured fallback (active texture window, mask check, or self-overlapping CLUT).
-        self.draw_triangle_tex_general(
-            edges, grads, gouraud, raw_tex, semi_trans, dither, blend_mode, set_mask, tex,
-        );
+        // General span-based textured fallback (mask check or self-overlapping 4bpp CLUT).
+        let clut16 = if tex.depth == 0 && !clut_overlaps {
+            load_clut16(&self.vram, tex)
+        } else {
+            [0u16; 16]
+        };
+        match tex.depth.min(2) {
+            0 if !clut_overlaps => self.draw_triangle_tex_general::<0, true>(
+                edges, grads, flat_rgb, gouraud, raw_tex, semi_trans, dither, blend_mode, set_mask,
+                tex, &clut16,
+            ),
+            0 => self.draw_triangle_tex_general::<0, false>(
+                edges, grads, flat_rgb, gouraud, raw_tex, semi_trans, dither, blend_mode, set_mask,
+                tex, &clut16,
+            ),
+            1 => self.draw_triangle_tex_general::<1, false>(
+                edges, grads, flat_rgb, gouraud, raw_tex, semi_trans, dither, blend_mode, set_mask,
+                tex, &clut16,
+            ),
+            _ => self.draw_triangle_tex_general::<2, false>(
+                edges, grads, flat_rgb, gouraud, raw_tex, semi_trans, dither, blend_mode, set_mask,
+                tex, &clut16,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_triangle_tex_unmasked<const HAS_TEXWIN: bool>(
+        &mut self,
+        edges: TriEdges,
+        grads: TriGrads,
+        flat_rgb: (i32, i32, i32),
+        gouraud: bool,
+        raw_tex: bool,
+        semi_trans: bool,
+        dither: bool,
+        blend_mode: u8,
+        set_mask: u16,
+        tex: &TexParams,
+    ) {
+        let clut16 = if tex.depth == 0 { load_clut16(&self.vram, tex) } else { [0u16; 16] };
+        if raw_tex {
+            match (tex.depth.min(2), semi_trans) {
+                (0, false) => self.draw_triangle_tex_raw::<0, false, HAS_TEXWIN>(
+                    edges, grads, tex, &clut16, blend_mode, set_mask,
+                ),
+                (0, true) => self.draw_triangle_tex_raw::<0, true, HAS_TEXWIN>(
+                    edges, grads, tex, &clut16, blend_mode, set_mask,
+                ),
+                (1, false) => self.draw_triangle_tex_raw::<1, false, HAS_TEXWIN>(
+                    edges, grads, tex, &clut16, blend_mode, set_mask,
+                ),
+                (1, true) => self.draw_triangle_tex_raw::<1, true, HAS_TEXWIN>(
+                    edges, grads, tex, &clut16, blend_mode, set_mask,
+                ),
+                (_, false) => self.draw_triangle_tex_raw::<2, false, HAS_TEXWIN>(
+                    edges, grads, tex, &clut16, blend_mode, set_mask,
+                ),
+                (_, true) => self.draw_triangle_tex_raw::<2, true, HAS_TEXWIN>(
+                    edges, grads, tex, &clut16, blend_mode, set_mask,
+                ),
+            }
+        } else if !semi_trans {
+            match (tex.depth.min(2), gouraud, dither) {
+                (0, false, false) => self
+                    .draw_triangle_tex_mod_opaque_4bpp_flat::<false, HAS_TEXWIN>(
+                        edges, grads, flat_rgb, tex, &clut16, set_mask,
+                    ),
+                (0, false, true) => self
+                    .draw_triangle_tex_mod_opaque_4bpp_flat::<true, HAS_TEXWIN>(
+                        edges, grads, flat_rgb, tex, &clut16, set_mask,
+                    ),
+                (0, true, false) => self
+                    .draw_triangle_tex_mod_opaque_4bpp_gouraud::<false, HAS_TEXWIN>(
+                        edges, grads, tex, &clut16, set_mask,
+                    ),
+                (0, true, true) => self
+                    .draw_triangle_tex_mod_opaque_4bpp_gouraud::<true, HAS_TEXWIN>(
+                        edges, grads, tex, &clut16, set_mask,
+                    ),
+                (1, false, false) => self
+                    .draw_triangle_tex_mod_opaque::<1, false, false, HAS_TEXWIN>(
+                        edges, grads, flat_rgb, tex, &clut16, set_mask,
+                    ),
+                (1, false, true) => self
+                    .draw_triangle_tex_mod_opaque::<1, false, true, HAS_TEXWIN>(
+                        edges, grads, flat_rgb, tex, &clut16, set_mask,
+                    ),
+                (1, true, false) => self
+                    .draw_triangle_tex_mod_opaque::<1, true, false, HAS_TEXWIN>(
+                        edges, grads, flat_rgb, tex, &clut16, set_mask,
+                    ),
+                (1, true, true) => self.draw_triangle_tex_mod_opaque::<1, true, true, HAS_TEXWIN>(
+                    edges, grads, flat_rgb, tex, &clut16, set_mask,
+                ),
+                (_, false, false) => self
+                    .draw_triangle_tex_mod_opaque::<2, false, false, HAS_TEXWIN>(
+                        edges, grads, flat_rgb, tex, &clut16, set_mask,
+                    ),
+                (_, false, true) => self
+                    .draw_triangle_tex_mod_opaque::<2, false, true, HAS_TEXWIN>(
+                        edges, grads, flat_rgb, tex, &clut16, set_mask,
+                    ),
+                (_, true, false) => self
+                    .draw_triangle_tex_mod_opaque::<2, true, false, HAS_TEXWIN>(
+                        edges, grads, flat_rgb, tex, &clut16, set_mask,
+                    ),
+                (_, true, true) => self.draw_triangle_tex_mod_opaque::<2, true, true, HAS_TEXWIN>(
+                    edges, grads, flat_rgb, tex, &clut16, set_mask,
+                ),
+            }
+        } else {
+            match (tex.depth.min(2), gouraud) {
+                (0, false) => self.draw_triangle_tex_mod_semi::<0, false, HAS_TEXWIN>(
+                    edges, grads, flat_rgb, tex, &clut16, dither, blend_mode, set_mask,
+                ),
+                (0, true) => self.draw_triangle_tex_mod_semi::<0, true, HAS_TEXWIN>(
+                    edges, grads, flat_rgb, tex, &clut16, dither, blend_mode, set_mask,
+                ),
+                (1, false) => self.draw_triangle_tex_mod_semi::<1, false, HAS_TEXWIN>(
+                    edges, grads, flat_rgb, tex, &clut16, dither, blend_mode, set_mask,
+                ),
+                (1, true) => self.draw_triangle_tex_mod_semi::<1, true, HAS_TEXWIN>(
+                    edges, grads, flat_rgb, tex, &clut16, dither, blend_mode, set_mask,
+                ),
+                (_, false) => self.draw_triangle_tex_mod_semi::<2, false, HAS_TEXWIN>(
+                    edges, grads, flat_rgb, tex, &clut16, dither, blend_mode, set_mask,
+                ),
+                (_, true) => self.draw_triangle_tex_mod_semi::<2, true, HAS_TEXWIN>(
+                    edges, grads, flat_rgb, tex, &clut16, dither, blend_mode, set_mask,
+                ),
+            }
+        }
     }
 
     fn draw_triangle_flat_opaque(&mut self, mut e: TriEdges, px: u16, check_mask: bool) {
@@ -872,28 +1003,135 @@ impl Gpu {
                 let row = (y as usize) * VRAM_WIDTH;
                 let x_start = (e.min_x + d_start) as usize;
                 let x_end = (e.min_x + d_end) as usize;
-                let dither_row = DITHER_TABLE[(y as usize) & 3];
+                let dither_row = DITHER_TABLE_BIAS4[(y as usize) & 3];
                 let dst = &mut self.vram[row + x_start..=row + x_end];
+                let rgb_in_range =
+                    span_rgb_in_range(r_cur, g_cur, b_cur, d_end - d_start, g.r_dx, g.g_dx, g.b_dx);
 
-                for (i, slot) in dst.iter_mut().enumerate() {
-                    let mut r8 = (r_cur >> 12).clamp(0, 255);
-                    let mut g8 = (g_cur >> 12).clamp(0, 255);
-                    let mut b8 = (b_cur >> 12).clamp(0, 255);
+                if !SEMI_TRANS {
                     if DITHER {
-                        let d = dither_row[(x_start + i) & 3];
-                        r8 = (r8 + d).clamp(0, 255);
-                        g8 = (g8 + d).clamp(0, 255);
-                        b8 = (b8 + d).clamp(0, 255);
-                    }
-                    let (r5, g5, b5) = if SEMI_TRANS {
-                        blend_5bit(*slot, r8 >> 3, g8 >> 3, b8 >> 3, blend_mode)
+                        if rgb_in_range {
+                            let x_phase = x_start & 3;
+                            let d0 = dither_row[x_phase];
+                            let d1 = dither_row[(x_phase + 1) & 3];
+                            let d2 = dither_row[(x_phase + 2) & 3];
+                            let d3 = dither_row[(x_phase + 3) & 3];
+                            let (chunks, tail) = dst.as_chunks_mut::<4>();
+                            for chunk in chunks {
+                                chunk[0] = DITHER_CLAMP5_R[((r_cur >> 12) + d0) as usize & 0x1FF]
+                                    | DITHER_CLAMP5_G[((g_cur >> 12) + d0) as usize & 0x1FF]
+                                    | DITHER_CLAMP5_B[((b_cur >> 12) + d0) as usize & 0x1FF]
+                                    | set_mask;
+                                r_cur = r_cur.wrapping_add(g.r_dx);
+                                g_cur = g_cur.wrapping_add(g.g_dx);
+                                b_cur = b_cur.wrapping_add(g.b_dx);
+                                chunk[1] = DITHER_CLAMP5_R[((r_cur >> 12) + d1) as usize & 0x1FF]
+                                    | DITHER_CLAMP5_G[((g_cur >> 12) + d1) as usize & 0x1FF]
+                                    | DITHER_CLAMP5_B[((b_cur >> 12) + d1) as usize & 0x1FF]
+                                    | set_mask;
+                                r_cur = r_cur.wrapping_add(g.r_dx);
+                                g_cur = g_cur.wrapping_add(g.g_dx);
+                                b_cur = b_cur.wrapping_add(g.b_dx);
+                                chunk[2] = DITHER_CLAMP5_R[((r_cur >> 12) + d2) as usize & 0x1FF]
+                                    | DITHER_CLAMP5_G[((g_cur >> 12) + d2) as usize & 0x1FF]
+                                    | DITHER_CLAMP5_B[((b_cur >> 12) + d2) as usize & 0x1FF]
+                                    | set_mask;
+                                r_cur = r_cur.wrapping_add(g.r_dx);
+                                g_cur = g_cur.wrapping_add(g.g_dx);
+                                b_cur = b_cur.wrapping_add(g.b_dx);
+                                chunk[3] = DITHER_CLAMP5_R[((r_cur >> 12) + d3) as usize & 0x1FF]
+                                    | DITHER_CLAMP5_G[((g_cur >> 12) + d3) as usize & 0x1FF]
+                                    | DITHER_CLAMP5_B[((b_cur >> 12) + d3) as usize & 0x1FF]
+                                    | set_mask;
+                                r_cur = r_cur.wrapping_add(g.r_dx);
+                                g_cur = g_cur.wrapping_add(g.g_dx);
+                                b_cur = b_cur.wrapping_add(g.b_dx);
+                            }
+                            for (i, slot) in tail.iter_mut().enumerate() {
+                                let d4 = dither_row[(x_phase + i) & 3];
+                                *slot = DITHER_CLAMP5_R[((r_cur >> 12) + d4) as usize & 0x1FF]
+                                    | DITHER_CLAMP5_G[((g_cur >> 12) + d4) as usize & 0x1FF]
+                                    | DITHER_CLAMP5_B[((b_cur >> 12) + d4) as usize & 0x1FF]
+                                    | set_mask;
+                                r_cur = r_cur.wrapping_add(g.r_dx);
+                                g_cur = g_cur.wrapping_add(g.g_dx);
+                                b_cur = b_cur.wrapping_add(g.b_dx);
+                            }
+                        } else {
+                            for (i, slot) in dst.iter_mut().enumerate() {
+                                let d4 = dither_row[(x_start + i) & 3];
+                                let r8 = (r_cur >> 12).clamp(0, 255);
+                                let g8 = (g_cur >> 12).clamp(0, 255);
+                                let b8 = (b_cur >> 12).clamp(0, 255);
+                                *slot = DITHER_CLAMP5_R[(r8 + d4) as usize & 0x1FF]
+                                    | DITHER_CLAMP5_G[(g8 + d4) as usize & 0x1FF]
+                                    | DITHER_CLAMP5_B[(b8 + d4) as usize & 0x1FF]
+                                    | set_mask;
+                                r_cur = r_cur.wrapping_add(g.r_dx);
+                                g_cur = g_cur.wrapping_add(g.g_dx);
+                                b_cur = b_cur.wrapping_add(g.b_dx);
+                            }
+                        }
+                    } else if rgb_in_range {
+                        for slot in dst {
+                            *slot = ((r_cur >> 15) as u16)
+                                | (((g_cur >> 15) as u16) << 5)
+                                | (((b_cur >> 15) as u16) << 10)
+                                | set_mask;
+                            r_cur = r_cur.wrapping_add(g.r_dx);
+                            g_cur = g_cur.wrapping_add(g.g_dx);
+                            b_cur = b_cur.wrapping_add(g.b_dx);
+                        }
                     } else {
-                        (r8 >> 3, g8 >> 3, b8 >> 3)
-                    };
-                    *slot = pack_rgb555(r5, g5, b5, set_mask);
-                    r_cur = r_cur.wrapping_add(g.r_dx);
-                    g_cur = g_cur.wrapping_add(g.g_dx);
-                    b_cur = b_cur.wrapping_add(g.b_dx);
+                        for slot in dst {
+                            let r5 = (r_cur >> 12).clamp(0, 255) >> 3;
+                            let g5 = (g_cur >> 12).clamp(0, 255) >> 3;
+                            let b5 = (b_cur >> 12).clamp(0, 255) >> 3;
+                            *slot = pack_rgb555(r5, g5, b5, set_mask);
+                            r_cur = r_cur.wrapping_add(g.r_dx);
+                            g_cur = g_cur.wrapping_add(g.g_dx);
+                            b_cur = b_cur.wrapping_add(g.b_dx);
+                        }
+                    }
+                } else if rgb_in_range {
+                    for (i, slot) in dst.iter_mut().enumerate() {
+                        let (r5, g5, b5) = if DITHER {
+                            let d4 = dither_row[(x_start + i) & 3];
+                            (
+                                i32::from(DITHER_CLAMP5_R[((r_cur >> 12) + d4) as usize & 0x1FF]),
+                                i32::from(DITHER_CLAMP5_R[((g_cur >> 12) + d4) as usize & 0x1FF]),
+                                i32::from(DITHER_CLAMP5_R[((b_cur >> 12) + d4) as usize & 0x1FF]),
+                            )
+                        } else {
+                            (r_cur >> 15, g_cur >> 15, b_cur >> 15)
+                        };
+                        let (fr, fg, fb) = blend_5bit(*slot, r5, g5, b5, blend_mode);
+                        *slot = pack_rgb555(fr, fg, fb, set_mask);
+                        r_cur = r_cur.wrapping_add(g.r_dx);
+                        g_cur = g_cur.wrapping_add(g.g_dx);
+                        b_cur = b_cur.wrapping_add(g.b_dx);
+                    }
+                } else {
+                    for (i, slot) in dst.iter_mut().enumerate() {
+                        let r8 = (r_cur >> 12).clamp(0, 255);
+                        let g8 = (g_cur >> 12).clamp(0, 255);
+                        let b8 = (b_cur >> 12).clamp(0, 255);
+                        let (r5, g5, b5) = if DITHER {
+                            let d4 = dither_row[(x_start + i) & 3];
+                            (
+                                i32::from(DITHER_CLAMP5_R[(r8 + d4) as usize & 0x1FF]),
+                                i32::from(DITHER_CLAMP5_R[(g8 + d4) as usize & 0x1FF]),
+                                i32::from(DITHER_CLAMP5_R[(b8 + d4) as usize & 0x1FF]),
+                            )
+                        } else {
+                            (r8 >> 3, g8 >> 3, b8 >> 3)
+                        };
+                        let (fr, fg, fb) = blend_5bit(*slot, r5, g5, b5, blend_mode);
+                        *slot = pack_rgb555(fr, fg, fb, set_mask);
+                        r_cur = r_cur.wrapping_add(g.r_dx);
+                        g_cur = g_cur.wrapping_add(g.g_dx);
+                        b_cur = b_cur.wrapping_add(g.b_dx);
+                    }
                 }
             }
             e.w0_row += e.b12;
@@ -924,27 +1162,37 @@ impl Gpu {
                 let row = (y as usize) * VRAM_WIDTH;
                 let x_start = (e.min_x + d_start) as usize;
                 let x_end = (e.min_x + d_end) as usize;
-                let dither_row = DITHER_TABLE[(y as usize) & 3];
+                let dither_row = DITHER_TABLE_BIAS4[(y as usize) & 3];
                 let dst = &mut self.vram[row + x_start..=row + x_end];
 
                 for (i, slot) in dst.iter_mut().enumerate() {
                     let bg = *slot;
                     if (bg & 0x8000) == 0 {
-                        let mut r8 = (r_cur >> 12).clamp(0, 255);
-                        let mut g8 = (g_cur >> 12).clamp(0, 255);
-                        let mut b8 = (b_cur >> 12).clamp(0, 255);
-                        if dither {
-                            let d = dither_row[(x_start + i) & 3];
-                            r8 = (r8 + d).clamp(0, 255);
-                            g8 = (g8 + d).clamp(0, 255);
-                            b8 = (b8 + d).clamp(0, 255);
-                        }
-                        let (r5, g5, b5) = if semi_trans {
-                            blend_5bit(bg, r8 >> 3, g8 >> 3, b8 >> 3, blend_mode)
+                        let r8 = (r_cur >> 12).clamp(0, 255);
+                        let g8 = (g_cur >> 12).clamp(0, 255);
+                        let b8 = (b_cur >> 12).clamp(0, 255);
+                        if !semi_trans && dither {
+                            let d4 = dither_row[(x_start + i) & 3];
+                            *slot = DITHER_CLAMP5_R[(r8 + d4) as usize & 0x1FF]
+                                | DITHER_CLAMP5_G[(g8 + d4) as usize & 0x1FF]
+                                | DITHER_CLAMP5_B[(b8 + d4) as usize & 0x1FF]
+                                | set_mask;
                         } else {
-                            (r8 >> 3, g8 >> 3, b8 >> 3)
-                        };
-                        *slot = pack_rgb555(r5, g5, b5, set_mask);
+                            let (mut r5, mut g5, mut b5) = if dither {
+                                let d4 = dither_row[(x_start + i) & 3];
+                                (
+                                    i32::from(DITHER_CLAMP5_R[(r8 + d4) as usize & 0x1FF]),
+                                    i32::from(DITHER_CLAMP5_R[(g8 + d4) as usize & 0x1FF]),
+                                    i32::from(DITHER_CLAMP5_R[(b8 + d4) as usize & 0x1FF]),
+                                )
+                            } else {
+                                (r8 >> 3, g8 >> 3, b8 >> 3)
+                            };
+                            if semi_trans {
+                                (r5, g5, b5) = blend_5bit(bg, r5, g5, b5, blend_mode);
+                            }
+                            *slot = pack_rgb555(r5, g5, b5, set_mask);
+                        }
                     }
                     r_cur = r_cur.wrapping_add(g.r_dx);
                     g_cur = g_cur.wrapping_add(g.g_dx);
@@ -961,7 +1209,7 @@ impl Gpu {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_triangle_tex_raw<const DEPTH: u8, const SEMI_TRANS: bool>(
+    fn draw_triangle_tex_raw<const DEPTH: u8, const SEMI_TRANS: bool, const HAS_TEXWIN: bool>(
         &mut self,
         mut e: TriEdges,
         mut g: TriGrads,
@@ -982,8 +1230,13 @@ impl Gpu {
                 let x_end = (e.min_x + d_end) as usize;
 
                 for x in x_start..=x_end {
-                    let texel =
-                        sample_texel_notexwin::<DEPTH>(vram, tex, clut16, u_cur >> 12, v_cur >> 12);
+                    let texel = sample_texel_fast::<DEPTH, HAS_TEXWIN, true>(
+                        vram,
+                        tex,
+                        clut16,
+                        u_cur >> 12,
+                        v_cur >> 12,
+                    );
                     if texel != 0 {
                         let dst_idx = row | (x & (VRAM_WIDTH - 1));
                         if SEMI_TRANS && (texel & 0x8000) != 0 {
@@ -1008,8 +1261,9 @@ impl Gpu {
         }
     }
 
+    /// 4bpp flat-shaded opaque modulated triangle using precomputed CLUT modulation/dither LUTs.
     #[allow(clippy::too_many_arguments)]
-    fn draw_triangle_tex_mod_opaque<const DEPTH: u8, const GOURAUD: bool, const DITHER: bool>(
+    fn draw_triangle_tex_mod_opaque_4bpp_flat<const DITHER: bool, const HAS_TEXWIN: bool>(
         &mut self,
         mut e: TriEdges,
         mut g: TriGrads,
@@ -1018,182 +1272,196 @@ impl Gpu {
         clut16: &[u16; 16],
         set_mask: u16,
     ) {
+        let (sr, sg, sb) = flat_rgb;
         let vram = &mut *self.vram;
-        for y in e.min_y..=e.max_y {
-            if let Some((d_start, d_end)) =
-                triangle_scanline_span(e.max_dx, e.w0_row, e.w1_row, e.w2_row, e.a12, e.a20, e.a01)
-            {
-                let mut u_cur = g.u_row.wrapping_add(d_start.wrapping_mul(g.u_dx));
-                let mut v_cur = g.v_row.wrapping_add(d_start.wrapping_mul(g.v_dx));
-                let mut r_cur =
-                    if GOURAUD { g.r_row.wrapping_add(d_start.wrapping_mul(g.r_dx)) } else { 0 };
-                let mut g_cur =
-                    if GOURAUD { g.g_row.wrapping_add(d_start.wrapping_mul(g.g_dx)) } else { 0 };
-                let mut b_cur =
-                    if GOURAUD { g.b_row.wrapping_add(d_start.wrapping_mul(g.b_dx)) } else { 0 };
-                let row = ((y as usize) & (VRAM_HEIGHT - 1)) << 10;
-                let x_start = (e.min_x + d_start) as usize;
-                let x_end = (e.min_x + d_end) as usize;
-                let dither_row = DITHER_TABLE[(y as usize) & 3];
 
-                for x in x_start..=x_end {
-                    let texel =
-                        sample_texel_notexwin::<DEPTH>(vram, tex, clut16, u_cur >> 12, v_cur >> 12);
-                    if texel != 0 {
-                        let (sr, sg, sb) = if GOURAUD {
-                            (
-                                (r_cur >> 12).clamp(0, 255),
-                                (g_cur >> 12).clamp(0, 255),
-                                (b_cur >> 12).clamp(0, 255),
-                            )
-                        } else {
-                            flat_rgb
-                        };
-                        let (r5, g5, b5) = if DITHER {
-                            let mr = ((i32::from(texel & 0x1F) * sr) >> 4).min(255);
-                            let mg = ((i32::from((texel >> 5) & 0x1F) * sg) >> 4).min(255);
-                            let mb = ((i32::from((texel >> 10) & 0x1F) * sb) >> 4).min(255);
-                            let d = dither_row[x & 3];
-                            (
-                                (mr + d).clamp(0, 255) >> 3,
-                                (mg + d).clamp(0, 255) >> 3,
-                                (mb + d).clamp(0, 255) >> 3,
-                            )
-                        } else {
-                            (
-                                ((i32::from(texel & 0x1F) * sr) >> 7).min(31),
-                                ((i32::from((texel >> 5) & 0x1F) * sg) >> 7).min(31),
-                                ((i32::from((texel >> 10) & 0x1F) * sb) >> 7).min(31),
-                            )
-                        };
-                        let mask = (texel & 0x8000) | set_mask;
-                        vram[row | (x & (VRAM_WIDTH - 1))] = pack_rgb555(r5, g5, b5, mask);
-                    }
-                    u_cur = u_cur.wrapping_add(g.u_dx);
-                    v_cur = v_cur.wrapping_add(g.v_dx);
-                    if GOURAUD {
-                        r_cur = r_cur.wrapping_add(g.r_dx);
-                        g_cur = g_cur.wrapping_add(g.g_dx);
-                        b_cur = b_cur.wrapping_add(g.b_dx);
-                    }
+        if !DITHER {
+            let mut lut = [0u32; 16];
+            let mut any_opaque = false;
+            for i in 0..16 {
+                let texel = clut16[i];
+                if texel != 0 {
+                    any_opaque = true;
+                    let px = MOD_CLAMP5_R[((i32::from(texel & 0x1F) * sr) >> 7) as usize & 0x3F]
+                        | MOD_CLAMP5_G
+                            [((i32::from((texel >> 5) & 0x1F) * sg) >> 7) as usize & 0x3F]
+                        | MOD_CLAMP5_B
+                            [((i32::from((texel >> 10) & 0x1F) * sb) >> 7) as usize & 0x3F]
+                        | (texel & 0x8000)
+                        | set_mask;
+                    lut[i] = 0x1_0000 | u32::from(px);
                 }
             }
-            e.w0_row += e.b12;
-            e.w1_row += e.b20;
-            e.w2_row += e.b01;
-            g.u_row = g.u_row.wrapping_add(g.u_dy);
-            g.v_row = g.v_row.wrapping_add(g.v_dy);
-            if GOURAUD {
-                g.r_row = g.r_row.wrapping_add(g.r_dy);
-                g.g_row = g.g_row.wrapping_add(g.g_dy);
-                g.b_row = g.b_row.wrapping_add(g.b_dy);
+            if !any_opaque {
+                return;
             }
-        }
-    }
+            for y in e.min_y..=e.max_y {
+                if let Some((d_start, d_end)) = triangle_scanline_span(
+                    e.max_dx, e.w0_row, e.w1_row, e.w2_row, e.a12, e.a20, e.a01,
+                ) {
+                    let mut u_cur = g.u_row.wrapping_add(d_start.wrapping_mul(g.u_dx));
+                    let mut v_cur = g.v_row.wrapping_add(d_start.wrapping_mul(g.v_dx));
+                    let row = ((y as usize) & (VRAM_HEIGHT - 1)) << 10;
+                    let x_start = (e.min_x + d_start) as usize;
+                    let x_end = (e.min_x + d_end) as usize;
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_triangle_tex_mod_semi<const DEPTH: u8, const GOURAUD: bool>(
-        &mut self,
-        mut e: TriEdges,
-        mut g: TriGrads,
-        flat_rgb: (i32, i32, i32),
-        tex: &TexParams,
-        clut16: &[u16; 16],
-        dither: bool,
-        blend_mode: u8,
-        set_mask: u16,
-    ) {
-        let vram = &mut *self.vram;
-        for y in e.min_y..=e.max_y {
-            if let Some((d_start, d_end)) =
-                triangle_scanline_span(e.max_dx, e.w0_row, e.w1_row, e.w2_row, e.a12, e.a20, e.a01)
-            {
-                let mut u_cur = g.u_row.wrapping_add(d_start.wrapping_mul(g.u_dx));
-                let mut v_cur = g.v_row.wrapping_add(d_start.wrapping_mul(g.v_dx));
-                let mut r_cur =
-                    if GOURAUD { g.r_row.wrapping_add(d_start.wrapping_mul(g.r_dx)) } else { 0 };
-                let mut g_cur =
-                    if GOURAUD { g.g_row.wrapping_add(d_start.wrapping_mul(g.g_dx)) } else { 0 };
-                let mut b_cur =
-                    if GOURAUD { g.b_row.wrapping_add(d_start.wrapping_mul(g.b_dx)) } else { 0 };
-                let row = ((y as usize) & (VRAM_HEIGHT - 1)) << 10;
-                let x_start = (e.min_x + d_start) as usize;
-                let x_end = (e.min_x + d_end) as usize;
-                let dither_row = DITHER_TABLE[(y as usize) & 3];
-
-                for x in x_start..=x_end {
-                    let texel =
-                        sample_texel_notexwin::<DEPTH>(vram, tex, clut16, u_cur >> 12, v_cur >> 12);
-                    if texel != 0 {
-                        let (sr, sg, sb) = if GOURAUD {
-                            (
-                                (r_cur >> 12).clamp(0, 255),
-                                (g_cur >> 12).clamp(0, 255),
-                                (b_cur >> 12).clamp(0, 255),
-                            )
-                        } else {
-                            flat_rgb
-                        };
-                        let (mut r5, mut g5, mut b5) = if dither {
-                            let mr = ((i32::from(texel & 0x1F) * sr) >> 4).min(255);
-                            let mg = ((i32::from((texel >> 5) & 0x1F) * sg) >> 4).min(255);
-                            let mb = ((i32::from((texel >> 10) & 0x1F) * sb) >> 4).min(255);
-                            let d = dither_row[x & 3];
-                            (
-                                (mr + d).clamp(0, 255) >> 3,
-                                (mg + d).clamp(0, 255) >> 3,
-                                (mb + d).clamp(0, 255) >> 3,
-                            )
-                        } else {
-                            (
-                                ((i32::from(texel & 0x1F) * sr) >> 7).min(31),
-                                ((i32::from((texel >> 5) & 0x1F) * sg) >> 7).min(31),
-                                ((i32::from((texel >> 10) & 0x1F) * sb) >> 7).min(31),
-                            )
-                        };
-                        let tex_stp = texel & 0x8000;
-                        let dst_idx = row | (x & (VRAM_WIDTH - 1));
-                        if tex_stp != 0 {
-                            (r5, g5, b5) = blend_5bit(vram[dst_idx], r5, g5, b5, blend_mode);
+                    for x in x_start..=x_end {
+                        let nib =
+                            sample_nibble_4bpp::<HAS_TEXWIN>(vram, tex, u_cur >> 12, v_cur >> 12);
+                        let entry = lut[nib];
+                        if entry != 0 {
+                            vram[row | (x & (VRAM_WIDTH - 1))] = entry as u16;
                         }
-                        vram[dst_idx] = pack_rgb555(r5, g5, b5, tex_stp | set_mask);
-                    }
-                    u_cur = u_cur.wrapping_add(g.u_dx);
-                    v_cur = v_cur.wrapping_add(g.v_dx);
-                    if GOURAUD {
-                        r_cur = r_cur.wrapping_add(g.r_dx);
-                        g_cur = g_cur.wrapping_add(g.g_dx);
-                        b_cur = b_cur.wrapping_add(g.b_dx);
+                        u_cur = u_cur.wrapping_add(g.u_dx);
+                        v_cur = v_cur.wrapping_add(g.v_dx);
                     }
                 }
+                e.w0_row += e.b12;
+                e.w1_row += e.b20;
+                e.w2_row += e.b01;
+                g.u_row = g.u_row.wrapping_add(g.u_dy);
+                g.v_row = g.v_row.wrapping_add(g.v_dy);
             }
-            e.w0_row += e.b12;
-            e.w1_row += e.b20;
-            e.w2_row += e.b01;
-            g.u_row = g.u_row.wrapping_add(g.u_dy);
-            g.v_row = g.v_row.wrapping_add(g.v_dy);
-            if GOURAUD {
-                g.r_row = g.r_row.wrapping_add(g.r_dy);
-                g.g_row = g.g_row.wrapping_add(g.g_dy);
-                g.b_row = g.b_row.wrapping_add(g.b_dy);
+            return;
+        }
+
+        let bbox_pixels = (e.max_y - e.min_y + 1) * (e.max_dx + 1);
+        if bbox_pixels >= 96 {
+            // Large triangle: precompute all 8 Bayer dither variants x 16 CLUT entries once.
+            let mut dither_lut = [0u32; 128];
+            let mut any_opaque = false;
+            for i in 0..16 {
+                let texel = clut16[i];
+                if texel == 0 {
+                    continue;
+                }
+                any_opaque = true;
+                let mr = ((i32::from(texel & 0x1F) * sr) >> 4) as usize;
+                let mg = ((i32::from((texel >> 5) & 0x1F) * sg) >> 4) as usize;
+                let mb = ((i32::from((texel >> 10) & 0x1F) * sb) >> 4) as usize;
+                let tag_mask = 0x1_0000u32 | u32::from((texel & 0x8000) | set_mask);
+                for d4 in 0..8usize {
+                    let px = DITHER_CLAMP5_R[(mr + d4) & 0x1FF]
+                        | DITHER_CLAMP5_G[(mg + d4) & 0x1FF]
+                        | DITHER_CLAMP5_B[(mb + d4) & 0x1FF];
+                    dither_lut[(d4 << 4) | i] = tag_mask | u32::from(px);
+                }
+            }
+            if !any_opaque {
+                return;
+            }
+            for y in e.min_y..=e.max_y {
+                if let Some((d_start, d_end)) = triangle_scanline_span(
+                    e.max_dx, e.w0_row, e.w1_row, e.w2_row, e.a12, e.a20, e.a01,
+                ) {
+                    let mut u_cur = g.u_row.wrapping_add(d_start.wrapping_mul(g.u_dx));
+                    let mut v_cur = g.v_row.wrapping_add(d_start.wrapping_mul(g.v_dx));
+                    let row = ((y as usize) & (VRAM_HEIGHT - 1)) << 10;
+                    let x_start = (e.min_x + d_start) as usize;
+                    let x_end = (e.min_x + d_end) as usize;
+                    let dither_base = DITHER_LUT_ROW[(y as usize) & 3];
+
+                    for x in x_start..=x_end {
+                        let nib =
+                            sample_nibble_4bpp::<HAS_TEXWIN>(vram, tex, u_cur >> 12, v_cur >> 12);
+                        let entry = dither_lut[(dither_base[x & 3] | nib) & 0x7F];
+                        if entry != 0 {
+                            vram[row | (x & (VRAM_WIDTH - 1))] = entry as u16;
+                        }
+                        u_cur = u_cur.wrapping_add(g.u_dx);
+                        v_cur = v_cur.wrapping_add(g.v_dx);
+                    }
+                }
+                e.w0_row += e.b12;
+                e.w1_row += e.b20;
+                e.w2_row += e.b01;
+                g.u_row = g.u_row.wrapping_add(g.u_dy);
+                g.v_row = g.v_row.wrapping_add(g.v_dy);
+            }
+        } else {
+            // Small triangle: pre-modulate only the 16 CLUT entries once, then dither via LUT.
+            let mut mod_lut = [Clut4Entry::default(); 16];
+            let mut opaque_mask = 0u16;
+            for i in 0..16 {
+                let texel = clut16[i];
+                if texel != 0 {
+                    opaque_mask |= 1u16 << i;
+                    mod_lut[i] = Clut4Entry {
+                        r: ((i32::from(texel & 0x1F) * sr) >> 4) as u16,
+                        g: ((i32::from((texel >> 5) & 0x1F) * sg) >> 4) as u16,
+                        b: ((i32::from((texel >> 10) & 0x1F) * sb) >> 4) as u16,
+                        mask: (texel & 0x8000) | set_mask,
+                    };
+                }
+            }
+            if opaque_mask == 0 {
+                return;
+            }
+            for y in e.min_y..=e.max_y {
+                if let Some((d_start, d_end)) = triangle_scanline_span(
+                    e.max_dx, e.w0_row, e.w1_row, e.w2_row, e.a12, e.a20, e.a01,
+                ) {
+                    let mut u_cur = g.u_row.wrapping_add(d_start.wrapping_mul(g.u_dx));
+                    let mut v_cur = g.v_row.wrapping_add(d_start.wrapping_mul(g.v_dx));
+                    let row = ((y as usize) & (VRAM_HEIGHT - 1)) << 10;
+                    let x_start = (e.min_x + d_start) as usize;
+                    let x_end = (e.min_x + d_end) as usize;
+                    let dither_row = DITHER_TABLE_BIAS4[(y as usize) & 3];
+
+                    for x in x_start..=x_end {
+                        let nib =
+                            sample_nibble_4bpp::<HAS_TEXWIN>(vram, tex, u_cur >> 12, v_cur >> 12);
+                        if (opaque_mask & (1u16 << nib)) != 0 {
+                            let c = mod_lut[nib];
+                            let d4 = dither_row[x & 3] as usize;
+                            vram[row | (x & (VRAM_WIDTH - 1))] = DITHER_CLAMP5_R
+                                [(usize::from(c.r) + d4) & 0x1FF]
+                                | DITHER_CLAMP5_G[(usize::from(c.g) + d4) & 0x1FF]
+                                | DITHER_CLAMP5_B[(usize::from(c.b) + d4) & 0x1FF]
+                                | c.mask;
+                        }
+                        u_cur = u_cur.wrapping_add(g.u_dx);
+                        v_cur = v_cur.wrapping_add(g.v_dx);
+                    }
+                }
+                e.w0_row += e.b12;
+                e.w1_row += e.b20;
+                e.w2_row += e.b01;
+                g.u_row = g.u_row.wrapping_add(g.u_dy);
+                g.v_row = g.v_row.wrapping_add(g.v_dy);
             }
         }
     }
 
+    /// 4bpp Gouraud-shaded opaque modulated triangle with pre-unpacked CLUT and unclamped span fast path.
     #[allow(clippy::too_many_arguments)]
-    fn draw_triangle_tex_general(
+    fn draw_triangle_tex_mod_opaque_4bpp_gouraud<const DITHER: bool, const HAS_TEXWIN: bool>(
         &mut self,
         mut e: TriEdges,
         mut g: TriGrads,
-        gouraud: bool,
-        raw_tex: bool,
-        semi_trans: bool,
-        dither: bool,
-        blend_mode: u8,
-        set_mask: u16,
         tex: &TexParams,
+        clut16: &[u16; 16],
+        set_mask: u16,
     ) {
-        let check_mask = self.check_mask_bit;
+        let mut unpacked = [Clut4Entry::default(); 16];
+        let mut opaque_mask = 0u16;
+        for i in 0..16 {
+            let texel = clut16[i];
+            if texel != 0 {
+                opaque_mask |= 1u16 << i;
+                unpacked[i] = Clut4Entry {
+                    r: texel & 0x1F,
+                    g: (texel >> 5) & 0x1F,
+                    b: (texel >> 10) & 0x1F,
+                    mask: (texel & 0x8000) | set_mask,
+                };
+            }
+        }
+        if opaque_mask == 0 {
+            return;
+        }
+
+        let vram = &mut *self.vram;
         for y in e.min_y..=e.max_y {
             if let Some((d_start, d_end)) =
                 triangle_scanline_span(e.max_dx, e.w0_row, e.w1_row, e.w2_row, e.a12, e.a20, e.a01)
@@ -1206,44 +1474,566 @@ impl Gpu {
                 let row = ((y as usize) & (VRAM_HEIGHT - 1)) << 10;
                 let x_start = (e.min_x + d_start) as usize;
                 let x_end = (e.min_x + d_end) as usize;
-                let dither_row = DITHER_TABLE[(y as usize) & 3];
+                let dither_row = DITHER_TABLE_BIAS4[(y as usize) & 3];
+                let rgb_in_range =
+                    span_rgb_in_range(r_cur, g_cur, b_cur, d_end - d_start, g.r_dx, g.g_dx, g.b_dx);
+
+                if rgb_in_range {
+                    for x in x_start..=x_end {
+                        let nib =
+                            sample_nibble_4bpp::<HAS_TEXWIN>(vram, tex, u_cur >> 12, v_cur >> 12);
+                        if (opaque_mask & (1u16 << nib)) != 0 {
+                            let c = unpacked[nib];
+                            let sr = r_cur >> 12;
+                            let sg = g_cur >> 12;
+                            let sb = b_cur >> 12;
+                            let px = if DITHER {
+                                let d4 = dither_row[x & 3];
+                                DITHER_CLAMP5_R
+                                    [(((i32::from(c.r) * sr) >> 4) + d4) as usize & 0x1FF]
+                                    | DITHER_CLAMP5_G
+                                        [(((i32::from(c.g) * sg) >> 4) + d4) as usize & 0x1FF]
+                                    | DITHER_CLAMP5_B
+                                        [(((i32::from(c.b) * sb) >> 4) + d4) as usize & 0x1FF]
+                                    | c.mask
+                            } else {
+                                MOD_CLAMP5_R[((i32::from(c.r) * sr) >> 7) as usize & 0x3F]
+                                    | MOD_CLAMP5_G[((i32::from(c.g) * sg) >> 7) as usize & 0x3F]
+                                    | MOD_CLAMP5_B[((i32::from(c.b) * sb) >> 7) as usize & 0x3F]
+                                    | c.mask
+                            };
+                            vram[row | (x & (VRAM_WIDTH - 1))] = px;
+                        }
+                        u_cur = u_cur.wrapping_add(g.u_dx);
+                        v_cur = v_cur.wrapping_add(g.v_dx);
+                        r_cur = r_cur.wrapping_add(g.r_dx);
+                        g_cur = g_cur.wrapping_add(g.g_dx);
+                        b_cur = b_cur.wrapping_add(g.b_dx);
+                    }
+                } else {
+                    for x in x_start..=x_end {
+                        let nib =
+                            sample_nibble_4bpp::<HAS_TEXWIN>(vram, tex, u_cur >> 12, v_cur >> 12);
+                        if (opaque_mask & (1u16 << nib)) != 0 {
+                            let c = unpacked[nib];
+                            let sr = (r_cur >> 12).clamp(0, 255);
+                            let sg = (g_cur >> 12).clamp(0, 255);
+                            let sb = (b_cur >> 12).clamp(0, 255);
+                            let px = if DITHER {
+                                let d4 = dither_row[x & 3];
+                                DITHER_CLAMP5_R
+                                    [(((i32::from(c.r) * sr) >> 4) + d4) as usize & 0x1FF]
+                                    | DITHER_CLAMP5_G
+                                        [(((i32::from(c.g) * sg) >> 4) + d4) as usize & 0x1FF]
+                                    | DITHER_CLAMP5_B
+                                        [(((i32::from(c.b) * sb) >> 4) + d4) as usize & 0x1FF]
+                                    | c.mask
+                            } else {
+                                MOD_CLAMP5_R[((i32::from(c.r) * sr) >> 7) as usize & 0x3F]
+                                    | MOD_CLAMP5_G[((i32::from(c.g) * sg) >> 7) as usize & 0x3F]
+                                    | MOD_CLAMP5_B[((i32::from(c.b) * sb) >> 7) as usize & 0x3F]
+                                    | c.mask
+                            };
+                            vram[row | (x & (VRAM_WIDTH - 1))] = px;
+                        }
+                        u_cur = u_cur.wrapping_add(g.u_dx);
+                        v_cur = v_cur.wrapping_add(g.v_dx);
+                        r_cur = r_cur.wrapping_add(g.r_dx);
+                        g_cur = g_cur.wrapping_add(g.g_dx);
+                        b_cur = b_cur.wrapping_add(g.b_dx);
+                    }
+                }
+            }
+            e.w0_row += e.b12;
+            e.w1_row += e.b20;
+            e.w2_row += e.b01;
+            g.u_row = g.u_row.wrapping_add(g.u_dy);
+            g.v_row = g.v_row.wrapping_add(g.v_dy);
+            g.r_row = g.r_row.wrapping_add(g.r_dy);
+            g.g_row = g.g_row.wrapping_add(g.g_dy);
+            g.b_row = g.b_row.wrapping_add(g.b_dy);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_triangle_tex_mod_opaque<
+        const DEPTH: u8,
+        const GOURAUD: bool,
+        const DITHER: bool,
+        const HAS_TEXWIN: bool,
+    >(
+        &mut self,
+        mut e: TriEdges,
+        mut g: TriGrads,
+        flat_rgb: (i32, i32, i32),
+        tex: &TexParams,
+        clut16: &[u16; 16],
+        set_mask: u16,
+    ) {
+        let vram = &mut *self.vram;
+        for y in e.min_y..=e.max_y {
+            if let Some((d_start, d_end)) =
+                triangle_scanline_span(e.max_dx, e.w0_row, e.w1_row, e.w2_row, e.a12, e.a20, e.a01)
+            {
+                let mut u_cur = g.u_row.wrapping_add(d_start.wrapping_mul(g.u_dx));
+                let mut v_cur = g.v_row.wrapping_add(d_start.wrapping_mul(g.v_dx));
+                let mut r_cur =
+                    if GOURAUD { g.r_row.wrapping_add(d_start.wrapping_mul(g.r_dx)) } else { 0 };
+                let mut g_cur =
+                    if GOURAUD { g.g_row.wrapping_add(d_start.wrapping_mul(g.g_dx)) } else { 0 };
+                let mut b_cur =
+                    if GOURAUD { g.b_row.wrapping_add(d_start.wrapping_mul(g.b_dx)) } else { 0 };
+                let row = ((y as usize) & (VRAM_HEIGHT - 1)) << 10;
+                let x_start = (e.min_x + d_start) as usize;
+                let x_end = (e.min_x + d_end) as usize;
+                let dither_row = DITHER_TABLE_BIAS4[(y as usize) & 3];
+                let rgb_in_range = !GOURAUD
+                    || span_rgb_in_range(
+                        r_cur,
+                        g_cur,
+                        b_cur,
+                        d_end - d_start,
+                        g.r_dx,
+                        g.g_dx,
+                        g.b_dx,
+                    );
+
+                if rgb_in_range {
+                    for x in x_start..=x_end {
+                        let texel = sample_texel_fast::<DEPTH, HAS_TEXWIN, true>(
+                            vram,
+                            tex,
+                            clut16,
+                            u_cur >> 12,
+                            v_cur >> 12,
+                        );
+                        if texel != 0 {
+                            let (sr, sg, sb) = if GOURAUD {
+                                (r_cur >> 12, g_cur >> 12, b_cur >> 12)
+                            } else {
+                                flat_rgb
+                            };
+                            let mask = (texel & 0x8000) | set_mask;
+                            let px = if DITHER {
+                                let d4 = dither_row[x & 3];
+                                DITHER_CLAMP5_R
+                                    [(((i32::from(texel & 0x1F) * sr) >> 4) + d4) as usize & 0x1FF]
+                                    | DITHER_CLAMP5_G[(((i32::from((texel >> 5) & 0x1F) * sg) >> 4)
+                                        + d4)
+                                        as usize
+                                        & 0x1FF]
+                                    | DITHER_CLAMP5_B[(((i32::from((texel >> 10) & 0x1F) * sb)
+                                        >> 4)
+                                        + d4)
+                                        as usize
+                                        & 0x1FF]
+                                    | mask
+                            } else {
+                                MOD_CLAMP5_R[((i32::from(texel & 0x1F) * sr) >> 7) as usize & 0x3F]
+                                    | MOD_CLAMP5_G[((i32::from((texel >> 5) & 0x1F) * sg) >> 7)
+                                        as usize
+                                        & 0x3F]
+                                    | MOD_CLAMP5_B[((i32::from((texel >> 10) & 0x1F) * sb) >> 7)
+                                        as usize
+                                        & 0x3F]
+                                    | mask
+                            };
+                            vram[row | (x & (VRAM_WIDTH - 1))] = px;
+                        }
+                        u_cur = u_cur.wrapping_add(g.u_dx);
+                        v_cur = v_cur.wrapping_add(g.v_dx);
+                        if GOURAUD {
+                            r_cur = r_cur.wrapping_add(g.r_dx);
+                            g_cur = g_cur.wrapping_add(g.g_dx);
+                            b_cur = b_cur.wrapping_add(g.b_dx);
+                        }
+                    }
+                } else {
+                    for x in x_start..=x_end {
+                        let texel = sample_texel_fast::<DEPTH, HAS_TEXWIN, true>(
+                            vram,
+                            tex,
+                            clut16,
+                            u_cur >> 12,
+                            v_cur >> 12,
+                        );
+                        if texel != 0 {
+                            let sr = (r_cur >> 12).clamp(0, 255);
+                            let sg = (g_cur >> 12).clamp(0, 255);
+                            let sb = (b_cur >> 12).clamp(0, 255);
+                            let mask = (texel & 0x8000) | set_mask;
+                            let px = if DITHER {
+                                let d4 = dither_row[x & 3];
+                                DITHER_CLAMP5_R
+                                    [(((i32::from(texel & 0x1F) * sr) >> 4) + d4) as usize & 0x1FF]
+                                    | DITHER_CLAMP5_G[(((i32::from((texel >> 5) & 0x1F) * sg) >> 4)
+                                        + d4)
+                                        as usize
+                                        & 0x1FF]
+                                    | DITHER_CLAMP5_B[(((i32::from((texel >> 10) & 0x1F) * sb)
+                                        >> 4)
+                                        + d4)
+                                        as usize
+                                        & 0x1FF]
+                                    | mask
+                            } else {
+                                MOD_CLAMP5_R[((i32::from(texel & 0x1F) * sr) >> 7) as usize & 0x3F]
+                                    | MOD_CLAMP5_G[((i32::from((texel >> 5) & 0x1F) * sg) >> 7)
+                                        as usize
+                                        & 0x3F]
+                                    | MOD_CLAMP5_B[((i32::from((texel >> 10) & 0x1F) * sb) >> 7)
+                                        as usize
+                                        & 0x3F]
+                                    | mask
+                            };
+                            vram[row | (x & (VRAM_WIDTH - 1))] = px;
+                        }
+                        u_cur = u_cur.wrapping_add(g.u_dx);
+                        v_cur = v_cur.wrapping_add(g.v_dx);
+                        r_cur = r_cur.wrapping_add(g.r_dx);
+                        g_cur = g_cur.wrapping_add(g.g_dx);
+                        b_cur = b_cur.wrapping_add(g.b_dx);
+                    }
+                }
+            }
+            e.w0_row += e.b12;
+            e.w1_row += e.b20;
+            e.w2_row += e.b01;
+            g.u_row = g.u_row.wrapping_add(g.u_dy);
+            g.v_row = g.v_row.wrapping_add(g.v_dy);
+            if GOURAUD {
+                g.r_row = g.r_row.wrapping_add(g.r_dy);
+                g.g_row = g.g_row.wrapping_add(g.g_dy);
+                g.b_row = g.b_row.wrapping_add(g.b_dy);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_triangle_tex_mod_semi<const DEPTH: u8, const GOURAUD: bool, const HAS_TEXWIN: bool>(
+        &mut self,
+        mut e: TriEdges,
+        mut g: TriGrads,
+        flat_rgb: (i32, i32, i32),
+        tex: &TexParams,
+        clut16: &[u16; 16],
+        dither: bool,
+        blend_mode: u8,
+        set_mask: u16,
+    ) {
+        let vram = &mut *self.vram;
+        for y in e.min_y..=e.max_y {
+            if let Some((d_start, d_end)) =
+                triangle_scanline_span(e.max_dx, e.w0_row, e.w1_row, e.w2_row, e.a12, e.a20, e.a01)
+            {
+                let mut u_cur = g.u_row.wrapping_add(d_start.wrapping_mul(g.u_dx));
+                let mut v_cur = g.v_row.wrapping_add(d_start.wrapping_mul(g.v_dx));
+                let mut r_cur =
+                    if GOURAUD { g.r_row.wrapping_add(d_start.wrapping_mul(g.r_dx)) } else { 0 };
+                let mut g_cur =
+                    if GOURAUD { g.g_row.wrapping_add(d_start.wrapping_mul(g.g_dx)) } else { 0 };
+                let mut b_cur =
+                    if GOURAUD { g.b_row.wrapping_add(d_start.wrapping_mul(g.b_dx)) } else { 0 };
+                let row = ((y as usize) & (VRAM_HEIGHT - 1)) << 10;
+                let x_start = (e.min_x + d_start) as usize;
+                let x_end = (e.min_x + d_end) as usize;
+                let dither_row = DITHER_TABLE_BIAS4[(y as usize) & 3];
+                let rgb_in_range = !GOURAUD
+                    || span_rgb_in_range(
+                        r_cur,
+                        g_cur,
+                        b_cur,
+                        d_end - d_start,
+                        g.r_dx,
+                        g.g_dx,
+                        g.b_dx,
+                    );
 
                 for x in x_start..=x_end {
-                    let texel = self.sample_texel(tex, u_cur >> 12, v_cur >> 12);
+                    let texel = sample_texel_fast::<DEPTH, HAS_TEXWIN, true>(
+                        vram,
+                        tex,
+                        clut16,
+                        u_cur >> 12,
+                        v_cur >> 12,
+                    );
+                    if texel != 0 {
+                        let (sr, sg, sb) = if GOURAUD {
+                            if rgb_in_range {
+                                (r_cur >> 12, g_cur >> 12, b_cur >> 12)
+                            } else {
+                                (
+                                    (r_cur >> 12).clamp(0, 255),
+                                    (g_cur >> 12).clamp(0, 255),
+                                    (b_cur >> 12).clamp(0, 255),
+                                )
+                            }
+                        } else {
+                            flat_rgb
+                        };
+                        let tex_stp = texel & 0x8000;
+                        let dst_idx = row | (x & (VRAM_WIDTH - 1));
+                        if tex_stp != 0 {
+                            let (r5, g5, b5) = if dither {
+                                let d4 = dither_row[x & 3];
+                                (
+                                    i32::from(
+                                        DITHER_CLAMP5_R[(((i32::from(texel & 0x1F) * sr) >> 4) + d4)
+                                            as usize
+                                            & 0x1FF],
+                                    ),
+                                    i32::from(
+                                        DITHER_CLAMP5_R[(((i32::from((texel >> 5) & 0x1F) * sg)
+                                            >> 4)
+                                            + d4)
+                                            as usize
+                                            & 0x1FF],
+                                    ),
+                                    i32::from(
+                                        DITHER_CLAMP5_R[(((i32::from((texel >> 10) & 0x1F) * sb)
+                                            >> 4)
+                                            + d4)
+                                            as usize
+                                            & 0x1FF],
+                                    ),
+                                )
+                            } else {
+                                (
+                                    i32::from(
+                                        MOD_CLAMP5_R
+                                            [((i32::from(texel & 0x1F) * sr) >> 7) as usize & 0x3F],
+                                    ),
+                                    i32::from(
+                                        MOD_CLAMP5_R[((i32::from((texel >> 5) & 0x1F) * sg) >> 7)
+                                            as usize
+                                            & 0x3F],
+                                    ),
+                                    i32::from(
+                                        MOD_CLAMP5_R[((i32::from((texel >> 10) & 0x1F) * sb) >> 7)
+                                            as usize
+                                            & 0x3F],
+                                    ),
+                                )
+                            };
+                            let (fr, fg, fb) = blend_5bit(vram[dst_idx], r5, g5, b5, blend_mode);
+                            vram[dst_idx] = pack_rgb555(fr, fg, fb, 0x8000);
+                        } else if dither {
+                            let d4 = dither_row[x & 3];
+                            vram[dst_idx] = DITHER_CLAMP5_R
+                                [(((i32::from(texel & 0x1F) * sr) >> 4) + d4) as usize & 0x1FF]
+                                | DITHER_CLAMP5_G[(((i32::from((texel >> 5) & 0x1F) * sg) >> 4)
+                                    + d4)
+                                    as usize
+                                    & 0x1FF]
+                                | DITHER_CLAMP5_B[(((i32::from((texel >> 10) & 0x1F) * sb) >> 4)
+                                    + d4)
+                                    as usize
+                                    & 0x1FF]
+                                | set_mask;
+                        } else {
+                            vram[dst_idx] = MOD_CLAMP5_R
+                                [((i32::from(texel & 0x1F) * sr) >> 7) as usize & 0x3F]
+                                | MOD_CLAMP5_G
+                                    [((i32::from((texel >> 5) & 0x1F) * sg) >> 7) as usize & 0x3F]
+                                | MOD_CLAMP5_B
+                                    [((i32::from((texel >> 10) & 0x1F) * sb) >> 7) as usize & 0x3F]
+                                | set_mask;
+                        }
+                    }
+                    u_cur = u_cur.wrapping_add(g.u_dx);
+                    v_cur = v_cur.wrapping_add(g.v_dx);
+                    if GOURAUD {
+                        r_cur = r_cur.wrapping_add(g.r_dx);
+                        g_cur = g_cur.wrapping_add(g.g_dx);
+                        b_cur = b_cur.wrapping_add(g.b_dx);
+                    }
+                }
+            }
+            e.w0_row += e.b12;
+            e.w1_row += e.b20;
+            e.w2_row += e.b01;
+            g.u_row = g.u_row.wrapping_add(g.u_dy);
+            g.v_row = g.v_row.wrapping_add(g.v_dy);
+            if GOURAUD {
+                g.r_row = g.r_row.wrapping_add(g.r_dy);
+                g.g_row = g.g_row.wrapping_add(g.g_dy);
+                g.b_row = g.b_row.wrapping_add(g.b_dy);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_triangle_tex_general<const DEPTH: u8, const CACHE_CLUT: bool>(
+        &mut self,
+        mut e: TriEdges,
+        mut g: TriGrads,
+        flat_rgb: (i32, i32, i32),
+        gouraud: bool,
+        raw_tex: bool,
+        semi_trans: bool,
+        dither: bool,
+        blend_mode: u8,
+        set_mask: u16,
+        tex: &TexParams,
+        clut16: &[u16; 16],
+    ) {
+        let check_mask = self.check_mask_bit;
+        let vram = &mut *self.vram;
+        for y in e.min_y..=e.max_y {
+            if let Some((d_start, d_end)) =
+                triangle_scanline_span(e.max_dx, e.w0_row, e.w1_row, e.w2_row, e.a12, e.a20, e.a01)
+            {
+                let mut u_cur = g.u_row.wrapping_add(d_start.wrapping_mul(g.u_dx));
+                let mut v_cur = g.v_row.wrapping_add(d_start.wrapping_mul(g.v_dx));
+                let mut r_cur = g.r_row.wrapping_add(d_start.wrapping_mul(g.r_dx));
+                let mut g_cur = g.g_row.wrapping_add(d_start.wrapping_mul(g.g_dx));
+                let mut b_cur = g.b_row.wrapping_add(d_start.wrapping_mul(g.b_dx));
+                let row = ((y as usize) & (VRAM_HEIGHT - 1)) << 10;
+                let x_start = (e.min_x + d_start) as usize;
+                let x_end = (e.min_x + d_end) as usize;
+                let dither_row = DITHER_TABLE_BIAS4[(y as usize) & 3];
+                let rgb_in_range = !gouraud
+                    || raw_tex
+                    || span_rgb_in_range(
+                        r_cur,
+                        g_cur,
+                        b_cur,
+                        d_end - d_start,
+                        g.r_dx,
+                        g.g_dx,
+                        g.b_dx,
+                    );
+
+                for x in x_start..=x_end {
+                    let dst_idx = row | (x & (VRAM_WIDTH - 1));
+                    let bg_pre = if check_mask {
+                        let b = vram[dst_idx];
+                        if (b & 0x8000) != 0 {
+                            u_cur = u_cur.wrapping_add(g.u_dx);
+                            v_cur = v_cur.wrapping_add(g.v_dx);
+                            if gouraud && !raw_tex {
+                                r_cur = r_cur.wrapping_add(g.r_dx);
+                                g_cur = g_cur.wrapping_add(g.g_dx);
+                                b_cur = b_cur.wrapping_add(g.b_dx);
+                            }
+                            continue;
+                        }
+                        b
+                    } else {
+                        0
+                    };
+                    let texel = sample_texel_fast::<DEPTH, true, CACHE_CLUT>(
+                        vram,
+                        tex,
+                        clut16,
+                        u_cur >> 12,
+                        v_cur >> 12,
+                    );
                     if texel != 0 {
                         let tex_stp = texel & 0x8000;
                         let do_blend = semi_trans && tex_stp != 0;
-                        let dst_idx = row | (x & (VRAM_WIDTH - 1));
-                        let bg = if check_mask || do_blend { self.vram[dst_idx] } else { 0 };
-                        if !check_mask || (bg & 0x8000) == 0 {
-                            if raw_tex {
-                                if do_blend {
-                                    let tr = i32::from(texel & 0x1F);
-                                    let tg = i32::from((texel >> 5) & 0x1F);
-                                    let tb = i32::from((texel >> 10) & 0x1F);
-                                    let (fr, fg, fb) = blend_5bit(bg, tr, tg, tb, blend_mode);
-                                    self.vram[dst_idx] = pack_rgb555(fr, fg, fb, 0x8000);
+                        if raw_tex {
+                            if do_blend {
+                                let bg = if check_mask { bg_pre } else { vram[dst_idx] };
+                                let tr = i32::from(texel & 0x1F);
+                                let tg = i32::from((texel >> 5) & 0x1F);
+                                let tb = i32::from((texel >> 10) & 0x1F);
+                                let (fr, fg, fb) = blend_5bit(bg, tr, tg, tb, blend_mode);
+                                vram[dst_idx] = pack_rgb555(fr, fg, fb, 0x8000);
+                            } else {
+                                vram[dst_idx] = texel | set_mask;
+                            }
+                        } else {
+                            let (sr, sg, sb) = if gouraud {
+                                if rgb_in_range {
+                                    (r_cur >> 12, g_cur >> 12, b_cur >> 12)
                                 } else {
-                                    self.vram[dst_idx] = texel | set_mask;
+                                    (
+                                        (r_cur >> 12).clamp(0, 255),
+                                        (g_cur >> 12).clamp(0, 255),
+                                        (b_cur >> 12).clamp(0, 255),
+                                    )
                                 }
                             } else {
-                                let sr = (r_cur >> 12).clamp(0, 255);
-                                let sg = (g_cur >> 12).clamp(0, 255);
-                                let sb = (b_cur >> 12).clamp(0, 255);
-                                let mut mr = ((i32::from(texel & 0x1F) * sr) >> 4).min(255);
-                                let mut mg = ((i32::from((texel >> 5) & 0x1F) * sg) >> 4).min(255);
-                                let mut mb = ((i32::from((texel >> 10) & 0x1F) * sb) >> 4).min(255);
-                                if dither {
-                                    let d = dither_row[x & 3];
-                                    mr = (mr + d).clamp(0, 255);
-                                    mg = (mg + d).clamp(0, 255);
-                                    mb = (mb + d).clamp(0, 255);
-                                }
-                                let (mut r5, mut g5, mut b5) = (mr >> 3, mg >> 3, mb >> 3);
-                                if do_blend {
-                                    (r5, g5, b5) = blend_5bit(bg, r5, g5, b5, blend_mode);
-                                }
-                                self.vram[dst_idx] = pack_rgb555(r5, g5, b5, tex_stp | set_mask);
+                                flat_rgb
+                            };
+                            if do_blend {
+                                let bg = if check_mask { bg_pre } else { vram[dst_idx] };
+                                let (r5, g5, b5) = if dither {
+                                    let d4 = dither_row[x & 3];
+                                    (
+                                        i32::from(
+                                            DITHER_CLAMP5_R[(((i32::from(texel & 0x1F) * sr) >> 4)
+                                                + d4)
+                                                as usize
+                                                & 0x1FF],
+                                        ),
+                                        i32::from(
+                                            DITHER_CLAMP5_R[(((i32::from((texel >> 5) & 0x1F)
+                                                * sg)
+                                                >> 4)
+                                                + d4)
+                                                as usize
+                                                & 0x1FF],
+                                        ),
+                                        i32::from(
+                                            DITHER_CLAMP5_R[(((i32::from((texel >> 10) & 0x1F)
+                                                * sb)
+                                                >> 4)
+                                                + d4)
+                                                as usize
+                                                & 0x1FF],
+                                        ),
+                                    )
+                                } else {
+                                    (
+                                        i32::from(
+                                            MOD_CLAMP5_R[((i32::from(texel & 0x1F) * sr) >> 7)
+                                                as usize
+                                                & 0x3F],
+                                        ),
+                                        i32::from(
+                                            MOD_CLAMP5_R[((i32::from((texel >> 5) & 0x1F) * sg)
+                                                >> 7)
+                                                as usize
+                                                & 0x3F],
+                                        ),
+                                        i32::from(
+                                            MOD_CLAMP5_R[((i32::from((texel >> 10) & 0x1F) * sb)
+                                                >> 7)
+                                                as usize
+                                                & 0x3F],
+                                        ),
+                                    )
+                                };
+                                let (fr, fg, fb) = blend_5bit(bg, r5, g5, b5, blend_mode);
+                                vram[dst_idx] = pack_rgb555(fr, fg, fb, 0x8000);
+                            } else if dither {
+                                let d4 = dither_row[x & 3];
+                                vram[dst_idx] = DITHER_CLAMP5_R
+                                    [(((i32::from(texel & 0x1F) * sr) >> 4) + d4) as usize & 0x1FF]
+                                    | DITHER_CLAMP5_G[(((i32::from((texel >> 5) & 0x1F) * sg) >> 4)
+                                        + d4)
+                                        as usize
+                                        & 0x1FF]
+                                    | DITHER_CLAMP5_B[(((i32::from((texel >> 10) & 0x1F) * sb)
+                                        >> 4)
+                                        + d4)
+                                        as usize
+                                        & 0x1FF]
+                                    | tex_stp
+                                    | set_mask;
+                            } else {
+                                vram[dst_idx] = MOD_CLAMP5_R
+                                    [((i32::from(texel & 0x1F) * sr) >> 7) as usize & 0x3F]
+                                    | MOD_CLAMP5_G[((i32::from((texel >> 5) & 0x1F) * sg) >> 7)
+                                        as usize
+                                        & 0x3F]
+                                    | MOD_CLAMP5_B[((i32::from((texel >> 10) & 0x1F) * sb) >> 7)
+                                        as usize
+                                        & 0x3F]
+                                    | tex_stp
+                                    | set_mask;
                             }
                         }
                     }
@@ -1443,11 +2233,14 @@ impl Gpu {
                 0 if tex.page_x + 64 <= VRAM_WIDTH => {
                     let clut16 = load_clut16(&self.vram, tex);
                     let mut lut = [0u32; 16];
+                    let mut any_opaque = false;
+                    let mut any_semi = false;
                     for i in 0..16 {
                         let texel = clut16[i];
                         if texel == 0 {
                             continue;
                         }
+                        any_opaque = true;
                         let tex_stp = texel & 0x8000;
                         let px = if raw_tex {
                             texel | set_mask
@@ -1455,8 +2248,16 @@ impl Gpu {
                             let (r5, g5, b5) = modulate_texel_nodither(texel, r, g, b);
                             pack_rgb555(r5, g5, b5, tex_stp | set_mask)
                         };
-                        let tag = if semi_trans && tex_stp != 0 { 0x2_0000 } else { 0x1_0000 };
+                        let tag = if semi_trans && tex_stp != 0 {
+                            any_semi = true;
+                            0x2_0000
+                        } else {
+                            0x1_0000
+                        };
                         lut[i] = tag | u32::from(px);
+                    }
+                    if !any_opaque {
+                        return;
                     }
                     let skip_zero_word = lut[0] == 0;
 
@@ -1474,7 +2275,7 @@ impl Gpu {
                             64,
                         ) {
                             let tex_page: &[u16; 64] = tex_page.try_into().unwrap();
-                            if !semi_trans && no_texwin_x && du == 1 {
+                            if !any_semi && no_texwin_x && du == 1 {
                                 draw_rect_4bpp_opaque_seq(
                                     tex_page,
                                     dst_span,
@@ -1482,7 +2283,7 @@ impl Gpu {
                                     tu_start,
                                     skip_zero_word,
                                 );
-                            } else if !semi_trans {
+                            } else if !any_semi {
                                 let mut tu = tu_start;
                                 for dst_px in dst_span {
                                     let eff_u = (tu & tex.win_mask_x) | tex.win_off_x;
@@ -1494,28 +2295,47 @@ impl Gpu {
                                     tu = tu.wrapping_add(du_u8);
                                 }
                             } else {
-                                let mut tu = tu_start;
-                                for dst_px in dst_span {
-                                    let eff_u = if no_texwin_x {
-                                        tu
-                                    } else {
-                                        (tu & tex.win_mask_x) | tex.win_off_x
-                                    };
-                                    let word = tex_page[usize::from(eff_u >> 2)];
-                                    let entry = lut[usize::from((word >> ((eff_u & 3) * 4)) & 0xF)];
-                                    if entry != 0 {
-                                        if (entry & 0x2_0000) != 0 {
-                                            let fr = (entry & 0x1F) as i32;
-                                            let fg = ((entry >> 5) & 0x1F) as i32;
-                                            let fb = ((entry >> 10) & 0x1F) as i32;
-                                            let (br, bg_c, bb) =
-                                                blend_5bit(*dst_px, fr, fg, fb, blend_mode);
-                                            *dst_px = pack_rgb555(br, bg_c, bb, 0x8000);
-                                        } else {
-                                            *dst_px = entry as u16;
-                                        }
-                                    }
-                                    tu = tu.wrapping_add(du_u8);
+                                match blend_mode & 3 {
+                                    0 => draw_rect_4bpp_semi_span::<0>(
+                                        tex_page,
+                                        dst_span,
+                                        &lut,
+                                        tu_start,
+                                        du_u8,
+                                        no_texwin_x,
+                                        tex.win_mask_x,
+                                        tex.win_off_x,
+                                    ),
+                                    1 => draw_rect_4bpp_semi_span::<1>(
+                                        tex_page,
+                                        dst_span,
+                                        &lut,
+                                        tu_start,
+                                        du_u8,
+                                        no_texwin_x,
+                                        tex.win_mask_x,
+                                        tex.win_off_x,
+                                    ),
+                                    2 => draw_rect_4bpp_semi_span::<2>(
+                                        tex_page,
+                                        dst_span,
+                                        &lut,
+                                        tu_start,
+                                        du_u8,
+                                        no_texwin_x,
+                                        tex.win_mask_x,
+                                        tex.win_off_x,
+                                    ),
+                                    _ => draw_rect_4bpp_semi_span::<3>(
+                                        tex_page,
+                                        dst_span,
+                                        &lut,
+                                        tu_start,
+                                        du_u8,
+                                        no_texwin_x,
+                                        tex.win_mask_x,
+                                        tex.win_off_x,
+                                    ),
                                 }
                             }
                         } else {
@@ -1527,9 +2347,156 @@ impl Gpu {
                     }
                     return;
                 }
-                // 8-bit CLUT fast path (copy CLUT once when rectangle has at least 32 pixels).
+                // 8-bit CLUT fast path (copy CLUT once when rectangle has at least 32 pixels;
+                // precompute 256-entry modulated/blend LUT once when >= 128 pixels).
                 1 if tex.page_x + 128 <= VRAM_WIDTH && span_len * (max_yu - min_yu + 1) >= 32 => {
+                    let area_px = span_len * (max_yu - min_yu + 1);
                     let clut256 = load_clut256(&self.vram, tex);
+                    if (!raw_tex || semi_trans) && area_px >= 128 {
+                        let mut lut = [0u32; 256];
+                        let mut any_opaque = false;
+                        let mut any_semi = false;
+                        for i in 0..256 {
+                            let texel = clut256[i];
+                            if texel == 0 {
+                                continue;
+                            }
+                            any_opaque = true;
+                            let tex_stp = texel & 0x8000;
+                            let px = if raw_tex {
+                                texel | set_mask
+                            } else {
+                                let (r5, g5, b5) = modulate_texel_nodither(texel, r, g, b);
+                                pack_rgb555(r5, g5, b5, tex_stp | set_mask)
+                            };
+                            let tag = if semi_trans && tex_stp != 0 {
+                                any_semi = true;
+                                0x2_0000
+                            } else {
+                                0x1_0000
+                            };
+                            lut[i] = tag | u32::from(px);
+                        }
+                        if !any_opaque {
+                            return;
+                        }
+                        let skip_zero_word = lut[0] == 0;
+
+                        for y in min_y..=max_y {
+                            let tv =
+                                (((v0 + (y - y0) * dv) as u8) & tex.win_mask_y) | tex.win_off_y;
+                            let tex_y = (tex.page_y + usize::from(tv)) & (VRAM_HEIGHT - 1);
+                            let dst_start = (y as usize) * VRAM_WIDTH + min_xu;
+                            let tex_start = tex_y * VRAM_WIDTH + tex.page_x;
+
+                            if let Some((tex_page, dst_span)) = split_vram_disjoint_slices(
+                                &mut self.vram,
+                                dst_start,
+                                span_len,
+                                tex_start,
+                                128,
+                            ) {
+                                let tex_page: &[u16; 128] = tex_page.try_into().unwrap();
+                                if !any_semi && no_texwin_x && du == 1 {
+                                    draw_rect_8bpp_lut_opaque_seq(
+                                        tex_page,
+                                        dst_span,
+                                        &lut,
+                                        tu_start,
+                                        skip_zero_word,
+                                    );
+                                } else if !any_semi {
+                                    draw_rect_8bpp_lut_opaque_general(
+                                        tex_page,
+                                        dst_span,
+                                        &lut,
+                                        tu_start,
+                                        du_u8,
+                                        tex.win_mask_x,
+                                        tex.win_off_x,
+                                    );
+                                } else if no_texwin_x && du == 1 {
+                                    match blend_mode & 3 {
+                                        0 => draw_rect_8bpp_lut_semi_seq::<0>(
+                                            tex_page,
+                                            dst_span,
+                                            &lut,
+                                            tu_start,
+                                            skip_zero_word,
+                                        ),
+                                        1 => draw_rect_8bpp_lut_semi_seq::<1>(
+                                            tex_page,
+                                            dst_span,
+                                            &lut,
+                                            tu_start,
+                                            skip_zero_word,
+                                        ),
+                                        2 => draw_rect_8bpp_lut_semi_seq::<2>(
+                                            tex_page,
+                                            dst_span,
+                                            &lut,
+                                            tu_start,
+                                            skip_zero_word,
+                                        ),
+                                        _ => draw_rect_8bpp_lut_semi_seq::<3>(
+                                            tex_page,
+                                            dst_span,
+                                            &lut,
+                                            tu_start,
+                                            skip_zero_word,
+                                        ),
+                                    }
+                                } else {
+                                    match blend_mode & 3 {
+                                        0 => draw_rect_8bpp_lut_semi_general::<0>(
+                                            tex_page,
+                                            dst_span,
+                                            &lut,
+                                            tu_start,
+                                            du_u8,
+                                            tex.win_mask_x,
+                                            tex.win_off_x,
+                                        ),
+                                        1 => draw_rect_8bpp_lut_semi_general::<1>(
+                                            tex_page,
+                                            dst_span,
+                                            &lut,
+                                            tu_start,
+                                            du_u8,
+                                            tex.win_mask_x,
+                                            tex.win_off_x,
+                                        ),
+                                        2 => draw_rect_8bpp_lut_semi_general::<2>(
+                                            tex_page,
+                                            dst_span,
+                                            &lut,
+                                            tu_start,
+                                            du_u8,
+                                            tex.win_mask_x,
+                                            tex.win_off_x,
+                                        ),
+                                        _ => draw_rect_8bpp_lut_semi_general::<3>(
+                                            tex_page,
+                                            dst_span,
+                                            &lut,
+                                            tu_start,
+                                            du_u8,
+                                            tex.win_mask_x,
+                                            tex.win_off_x,
+                                        ),
+                                    }
+                                }
+                            } else {
+                                self.draw_rect_tex_row_general(
+                                    y as usize, min_xu, max_xu, tex_y, tu_start, du_u8, r, g, b,
+                                    raw_tex, semi_trans, blend_mode, set_mask, check_mask, tex,
+                                );
+                            }
+                        }
+                        return;
+                    }
+
+                    let skip_zero_word = clut256[0] == 0;
                     for y in min_y..=max_y {
                         let tv = (((v0 + (y - y0) * dv) as u8) & tex.win_mask_y) | tex.win_off_y;
                         let tex_y = (tex.page_y + usize::from(tv)) & (VRAM_HEIGHT - 1);
@@ -1546,7 +2513,12 @@ impl Gpu {
                             let tex_page: &[u16; 128] = tex_page.try_into().unwrap();
                             if raw_tex && !semi_trans && no_texwin_x && du == 1 {
                                 draw_rect_8bpp_raw_opaque_seq(
-                                    tex_page, dst_span, &clut256, tu_start, set_mask,
+                                    tex_page,
+                                    dst_span,
+                                    &clut256,
+                                    tu_start,
+                                    set_mask,
+                                    skip_zero_word,
                                 );
                             } else {
                                 match (raw_tex, semi_trans) {
@@ -1959,6 +2931,44 @@ fn draw_rect_4bpp_opaque_seq(
     }
 }
 
+/// Write one LUT-encoded rectangle pixel that may be transparent (`0`), opaque (`0x1_0000`),
+/// or semi-transparent (`0x2_0000`) using compile-time blend `MODE`.
+#[inline(always)]
+fn write_rect_lut_semi_px<const MODE: u8>(dst_px: &mut u16, entry: u32) {
+    if entry != 0 {
+        if (entry & 0x2_0000) != 0 {
+            let fr = (entry & 0x1F) as i32;
+            let fg = ((entry >> 5) & 0x1F) as i32;
+            let fb = ((entry >> 10) & 0x1F) as i32;
+            let (br, bg_c, bb) = blend_5bit(*dst_px, fr, fg, fb, MODE);
+            *dst_px = pack_rgb555(br, bg_c, bb, 0x8000);
+        } else {
+            *dst_px = entry as u16;
+        }
+    }
+}
+
+/// 4bpp semi-transparent rectangle scanline loop using a precomputed 16-entry LUT and const `MODE`.
+#[allow(clippy::too_many_arguments)]
+fn draw_rect_4bpp_semi_span<const MODE: u8>(
+    tex_page: &[u16; 64],
+    dst: &mut [u16],
+    lut: &[u32; 16],
+    mut tu: u8,
+    du_u8: u8,
+    no_texwin_x: bool,
+    win_mask_x: u8,
+    win_off_x: u8,
+) {
+    for dst_px in dst {
+        let eff_u = if no_texwin_x { tu } else { (tu & win_mask_x) | win_off_x };
+        let word = tex_page[usize::from(eff_u >> 2)];
+        let entry = lut[usize::from((word >> ((eff_u & 3) * 4)) & 0xF)];
+        write_rect_lut_semi_px::<MODE>(dst_px, entry);
+        tu = tu.wrapping_add(du_u8);
+    }
+}
+
 /// Fast sequential 8bpp raw opaque rectangle scanline unpacker (2 pixels per halfword).
 #[inline(always)]
 fn draw_rect_8bpp_raw_opaque_seq(
@@ -1967,6 +2977,7 @@ fn draw_rect_8bpp_raw_opaque_seq(
     clut256: &[u16; 256],
     mut tu: u8,
     set_mask: u16,
+    skip_zero_word: bool,
 ) {
     if !dst.is_empty() && (tu & 1) != 0 {
         let word = tex_page[usize::from(tu >> 1)];
@@ -1981,13 +2992,15 @@ fn draw_rect_8bpp_raw_opaque_seq(
     let (chunks, tail) = dst.as_chunks_mut::<2>();
     for chunk in chunks {
         let word = tex_page[usize::from(tu >> 1)];
-        let p0 = clut256[usize::from(word & 0xFF)];
-        if p0 != 0 {
-            chunk[0] = p0 | set_mask;
-        }
-        let p1 = clut256[usize::from(word >> 8)];
-        if p1 != 0 {
-            chunk[1] = p1 | set_mask;
+        if !(skip_zero_word && word == 0) {
+            let p0 = clut256[usize::from(word & 0xFF)];
+            if p0 != 0 {
+                chunk[0] = p0 | set_mask;
+            }
+            let p1 = clut256[usize::from(word >> 8)];
+            if p1 != 0 {
+                chunk[1] = p1 | set_mask;
+            }
         }
         tu = tu.wrapping_add(2);
     }
@@ -1998,6 +3011,122 @@ fn draw_rect_8bpp_raw_opaque_seq(
         if texel != 0 {
             *slot = texel | set_mask;
         }
+    }
+}
+
+/// Fast sequential 8bpp opaque rectangle scanline unpacker using a precomputed 256-entry LUT.
+#[inline(always)]
+fn draw_rect_8bpp_lut_opaque_seq(
+    tex_page: &[u16; 128],
+    mut dst: &mut [u16],
+    lut: &[u32; 256],
+    mut tu: u8,
+    skip_zero_word: bool,
+) {
+    if !dst.is_empty() && (tu & 1) != 0 {
+        let word = tex_page[usize::from(tu >> 1)];
+        let entry = lut[usize::from(word >> 8)];
+        if entry != 0 {
+            dst[0] = entry as u16;
+        }
+        dst = &mut dst[1..];
+        tu = tu.wrapping_add(1);
+    }
+
+    let (chunks, tail) = dst.as_chunks_mut::<2>();
+    for chunk in chunks {
+        let word = tex_page[usize::from(tu >> 1)];
+        if !(skip_zero_word && word == 0) {
+            let p0 = lut[usize::from(word & 0xFF)];
+            if p0 != 0 {
+                chunk[0] = p0 as u16;
+            }
+            let p1 = lut[usize::from(word >> 8)];
+            if p1 != 0 {
+                chunk[1] = p1 as u16;
+            }
+        }
+        tu = tu.wrapping_add(2);
+    }
+
+    if let Some(slot) = tail.first_mut() {
+        let word = tex_page[usize::from(tu >> 1)];
+        let entry = lut[usize::from(word & 0xFF)];
+        if entry != 0 {
+            *slot = entry as u16;
+        }
+    }
+}
+
+/// General 8bpp opaque rectangle scanline loop using a precomputed 256-entry LUT (handles texwin / X-flip).
+fn draw_rect_8bpp_lut_opaque_general(
+    tex_page: &[u16; 128],
+    dst: &mut [u16],
+    lut: &[u32; 256],
+    mut tu: u8,
+    du_u8: u8,
+    win_mask_x: u8,
+    win_off_x: u8,
+) {
+    for dst_px in dst {
+        let eff_u = (tu & win_mask_x) | win_off_x;
+        let word = tex_page[usize::from(eff_u >> 1)];
+        let entry = lut[usize::from((word >> ((eff_u & 1) << 3)) & 0xFF)];
+        if entry != 0 {
+            *dst_px = entry as u16;
+        }
+        tu = tu.wrapping_add(du_u8);
+    }
+}
+
+/// Fast sequential 8bpp semi-transparent rectangle scanline unpacker using a precomputed 256-entry LUT.
+#[inline(always)]
+fn draw_rect_8bpp_lut_semi_seq<const MODE: u8>(
+    tex_page: &[u16; 128],
+    mut dst: &mut [u16],
+    lut: &[u32; 256],
+    mut tu: u8,
+    skip_zero_word: bool,
+) {
+    if !dst.is_empty() && (tu & 1) != 0 {
+        let word = tex_page[usize::from(tu >> 1)];
+        write_rect_lut_semi_px::<MODE>(&mut dst[0], lut[usize::from(word >> 8)]);
+        dst = &mut dst[1..];
+        tu = tu.wrapping_add(1);
+    }
+
+    let (chunks, tail) = dst.as_chunks_mut::<2>();
+    for chunk in chunks {
+        let word = tex_page[usize::from(tu >> 1)];
+        if !(skip_zero_word && word == 0) {
+            write_rect_lut_semi_px::<MODE>(&mut chunk[0], lut[usize::from(word & 0xFF)]);
+            write_rect_lut_semi_px::<MODE>(&mut chunk[1], lut[usize::from(word >> 8)]);
+        }
+        tu = tu.wrapping_add(2);
+    }
+
+    if let Some(slot) = tail.first_mut() {
+        let word = tex_page[usize::from(tu >> 1)];
+        write_rect_lut_semi_px::<MODE>(slot, lut[usize::from(word & 0xFF)]);
+    }
+}
+
+/// General 8bpp semi-transparent rectangle scanline loop using a precomputed 256-entry LUT.
+fn draw_rect_8bpp_lut_semi_general<const MODE: u8>(
+    tex_page: &[u16; 128],
+    dst: &mut [u16],
+    lut: &[u32; 256],
+    mut tu: u8,
+    du_u8: u8,
+    win_mask_x: u8,
+    win_off_x: u8,
+) {
+    for dst_px in dst {
+        let eff_u = (tu & win_mask_x) | win_off_x;
+        let word = tex_page[usize::from(eff_u >> 1)];
+        let entry = lut[usize::from((word >> ((eff_u & 1) << 3)) & 0xFF)];
+        write_rect_lut_semi_px::<MODE>(dst_px, entry);
+        tu = tu.wrapping_add(du_u8);
     }
 }
 
@@ -2778,6 +3907,319 @@ mod tests {
             assert_eq!(
                 gpu_opt.vram, gpu_ref.vram,
                 "draw_rect mismatch on case {case} (x0={x0}, y0={y0}, w={w}, h={h}, tex={textured}, raw={raw_tex}, semi={semi_trans}, depth={depth}, xflip={x_flip}, yflip={y_flip}, check_mask={check_mask}, tw={use_texwin})"
+            );
+        }
+    }
+
+    #[test]
+    fn mod_dither_luts_match_reference_exhaustively() {
+        // Exhaustively prove DITHER_CLAMP5_{R,G,B} for ALL (t in 0..32, s in 0..256, d in -4..=3).
+        for t in 0i32..32 {
+            for s in 0i32..256 {
+                let raw_mod = (t * s) >> 4;
+                let clamped_mod = raw_mod.min(255);
+                for d in -4i32..=3 {
+                    let expected = ((clamped_mod + d).clamp(0, 255) >> 3) as u16;
+                    let idx = (raw_mod + d + 4) as usize;
+                    assert!(idx < 512, "index out of bounds: {idx}");
+                    assert_eq!(
+                        DITHER_CLAMP5_R[idx], expected,
+                        "MOD_DITHER_R mismatch for t={t}, s={s}, d={d}"
+                    );
+                    assert_eq!(DITHER_CLAMP5_G[idx], expected << 5);
+                    assert_eq!(DITHER_CLAMP5_B[idx], expected << 10);
+                }
+
+                // Exhaustively prove MOD_CLAMP5_{R,G,B} for undithered modulation.
+                let expected_nodither = ((t * s) >> 7).min(31) as u16;
+                let idx_nd = ((t * s) >> 7) as usize;
+                assert!(idx_nd < 64, "nodither index out of bounds: {idx_nd}");
+                assert_eq!(MOD_CLAMP5_R[idx_nd], expected_nodither);
+                assert_eq!(MOD_CLAMP5_G[idx_nd], expected_nodither << 5);
+                assert_eq!(MOD_CLAMP5_B[idx_nd], expected_nodither << 10);
+            }
+        }
+
+        // Exhaustively prove untextured Gouraud dithering for ALL (c in 0..256, d in -4..=3).
+        for c in 0i32..256 {
+            for d in -4i32..=3 {
+                let expected = ((c + d).clamp(0, 255) >> 3) as u16;
+                let idx = (c + d + 4) as usize;
+                assert!(idx < 512);
+                assert_eq!(DITHER_CLAMP5_R[idx], expected);
+                assert_eq!(DITHER_CLAMP5_G[idx], expected << 5);
+                assert_eq!(DITHER_CLAMP5_B[idx], expected << 10);
+            }
+        }
+
+        // Verify dither offset tables stay consistent with DITHER_TABLE.
+        for y in 0..4 {
+            for x in 0..4 {
+                assert_eq!(DITHER_TABLE_BIAS4[y][x], DITHER_TABLE[y][x] + 4);
+                assert_eq!(DITHER_LUT_ROW[y][x], ((DITHER_TABLE[y][x] + 4) as usize) << 4);
+            }
+        }
+    }
+
+    #[test]
+    fn round2_hot_paths_bit_exact_against_reference() {
+        let mut rng = Rng::new(0x2026_0222_55AA_77CC);
+        let mut gpu_opt = Gpu::new();
+        seed_random_vram(&mut gpu_opt, &mut rng);
+        let mut gpu_ref = gpu_opt.clone();
+
+        // 1. Hammer 4bpp flat dithered/undithered triangles across small (<96), threshold (~96),
+        //    and large (>=96) bounding boxes, including (0,0,0) black modulation and all-zero CLUT.
+        for case in 0..240 {
+            let dither = (case % 3) != 0;
+            let set_mask = rng.next_bool();
+            let use_texwin = (case % 4) == 0;
+            let tw_mx = if use_texwin { (rng.next_u32() & 0x1F) as u8 } else { 0 };
+            let tw_my = if use_texwin { (rng.next_u32() & 0x1F) as u8 } else { 0 };
+            let tw_ox = if use_texwin { (rng.next_u32() & 0x1F) as u8 } else { 0 };
+            let tw_oy = if use_texwin { (rng.next_u32() & 0x1F) as u8 } else { 0 };
+
+            for gpu in [&mut gpu_opt, &mut gpu_ref] {
+                gpu.draw_area_x1 = 0;
+                gpu.draw_area_y1 = 0;
+                gpu.draw_area_x2 = 1023;
+                gpu.draw_area_y2 = 511;
+                gpu.dither = dither;
+                gpu.set_mask_bit = set_mask;
+                gpu.check_mask_bit = false;
+                gpu.texwin_mask_x = tw_mx;
+                gpu.texwin_mask_y = tw_my;
+                gpu.texwin_off_x = tw_ox;
+                gpu.texwin_off_y = tw_oy;
+            }
+
+            let tpage = (rng.next_u32() as u16 & 0x1F) | ((rng.next_u32() as u16 & 3) << 5);
+            let clut = rng.next_u32() as u16;
+            if case == 0 {
+                // Zero out the 16-entry CLUT to test early-exit all-transparent path.
+                let cx = usize::from(clut & 0x3F) * 16;
+                let cy = usize::from((clut >> 6) & 0x1FF);
+                for i in 0..16 {
+                    let idx = cy * VRAM_WIDTH + ((cx + i) & (VRAM_WIDTH - 1));
+                    gpu_opt.vram[idx] = 0;
+                    gpu_ref.vram[idx] = 0;
+                }
+            }
+
+            let (dx_max, dy_max) = match case % 3 {
+                0 => (6, 6),     // tiny (< 96 bbox pixels)
+                1 => (12, 10),   // near threshold (~96 bbox pixels)
+                _ => (120, 100), // large (>= 96 bbox pixels)
+            };
+            let bx = rng.range_i32(20, 880);
+            let by = rng.range_i32(20, 390);
+            let (r, g, b) = if case % 16 == 1 {
+                (0, 0, 0) // black modulation on opaque texels must still write 0x0000/mask!
+            } else if case % 16 == 2 {
+                (255, 255, 255) // peak modulation (tests m >= 256 saturation)
+            } else {
+                (rng.range_i32(0, 255), rng.range_i32(0, 255), rng.range_i32(0, 255))
+            };
+            let v0 = Vertex {
+                x: bx,
+                y: by,
+                r,
+                g,
+                b,
+                u: rng.range_i32(0, 255),
+                v: rng.range_i32(0, 255),
+            };
+            let v1 = Vertex {
+                x: bx + rng.range_i32(1, dx_max),
+                y: by + rng.range_i32(0, dy_max),
+                r,
+                g,
+                b,
+                u: rng.range_i32(0, 255),
+                v: rng.range_i32(0, 255),
+            };
+            let v2 = Vertex {
+                x: bx + rng.range_i32(0, dx_max),
+                y: by + rng.range_i32(1, dy_max),
+                r,
+                g,
+                b,
+                u: rng.range_i32(0, 255),
+                v: rng.range_i32(0, 255),
+            };
+
+            let tex = gpu_opt.make_tex_params(tpage, clut);
+            gpu_opt.draw_triangle(v0, v1, v2, false, true, false, false, &tex);
+            ref_draw_triangle(&mut gpu_ref, v0, v1, v2, false, true, false, false, &tex);
+            assert_eq!(gpu_opt.vram, gpu_ref.vram, "4bpp flat case {case} mismatch");
+        }
+
+        // 2. Hammer 4bpp/8bpp/15bpp Gouraud modulated + untextured Gouraud with near-0 and near-255
+        //    gradient edges, texwin, check_mask, and sliver triangles.
+        for case in 0..300 {
+            let dither = rng.next_bool();
+            let set_mask = rng.next_bool();
+            let check_mask = (case % 5) == 0;
+            let semi_trans = (case % 4) == 0;
+            let textured = (case % 3) != 0;
+            let use_texwin = (case % 3) == 1;
+            let tw_mx = if use_texwin { (rng.next_u32() & 0x1F) as u8 } else { 0 };
+            let tw_my = if use_texwin { (rng.next_u32() & 0x1F) as u8 } else { 0 };
+            let tw_ox = if use_texwin { (rng.next_u32() & 0x1F) as u8 } else { 0 };
+            let tw_oy = if use_texwin { (rng.next_u32() & 0x1F) as u8 } else { 0 };
+            let semi_mode = (rng.next_u32() & 3) as u8;
+
+            for gpu in [&mut gpu_opt, &mut gpu_ref] {
+                gpu.dither = dither;
+                gpu.set_mask_bit = set_mask;
+                gpu.check_mask_bit = check_mask;
+                gpu.semi_trans_mode = semi_mode;
+                gpu.texwin_mask_x = tw_mx;
+                gpu.texwin_mask_y = tw_my;
+                gpu.texwin_off_x = tw_ox;
+                gpu.texwin_off_y = tw_oy;
+            }
+
+            let depth = (case % 3) as u16;
+            let tpage =
+                (rng.next_u32() as u16 & 0x1F) | ((rng.next_u32() as u16 & 3) << 5) | (depth << 7);
+            let clut = rng.next_u32() as u16;
+            let bx = rng.range_i32(10, 860);
+            let by = rng.range_i32(10, 380);
+
+            // Force extreme 0/255 gradients on half the cases to exercise span_rgb_in_range edges.
+            let extreme = (case & 1) == 0;
+            let pick_c = |rng: &mut Rng| {
+                if extreme {
+                    match rng.next_u32() % 5 {
+                        0 => 0,
+                        1 => 1,
+                        2 => 254,
+                        3 => 255,
+                        _ => rng.range_i32(0, 255),
+                    }
+                } else {
+                    rng.range_i32(0, 255)
+                }
+            };
+            let v0 = Vertex {
+                x: bx,
+                y: by,
+                r: pick_c(&mut rng),
+                g: pick_c(&mut rng),
+                b: pick_c(&mut rng),
+                u: rng.range_i32(0, 255),
+                v: rng.range_i32(0, 255),
+            };
+            let v1 = Vertex {
+                x: bx + rng.range_i32(-120, 120),
+                y: by + rng.range_i32(-90, 90),
+                r: pick_c(&mut rng),
+                g: pick_c(&mut rng),
+                b: pick_c(&mut rng),
+                u: rng.range_i32(0, 255),
+                v: rng.range_i32(0, 255),
+            };
+            let v2 = Vertex {
+                x: bx + rng.range_i32(-120, 120),
+                y: by + rng.range_i32(-90, 90),
+                r: pick_c(&mut rng),
+                g: pick_c(&mut rng),
+                b: pick_c(&mut rng),
+                u: rng.range_i32(0, 255),
+                v: rng.range_i32(0, 255),
+            };
+
+            let tex = gpu_opt.make_tex_params(tpage, clut);
+            gpu_opt.draw_triangle(v0, v1, v2, true, textured, false, semi_trans, &tex);
+            ref_draw_triangle(&mut gpu_ref, v0, v1, v2, true, textured, false, semi_trans, &tex);
+            assert_eq!(
+                gpu_opt.vram, gpu_ref.vram,
+                "gouraud case {case} mismatch (tex={textured}, depth={depth}, dither={dither}, semi={semi_trans}, check_mask={check_mask}, tw={use_texwin})"
+            );
+        }
+
+        // 3. Hammer 8bpp draw_rect (small, threshold 128px, and large 640x432-style sprites),
+        //    both raw and modulated, semi_trans with and without STP bits set in the CLUT.
+        for case in 0..200 {
+            let set_mask = rng.next_bool();
+            let check_mask = (case % 10) == 0;
+            let semi_mode = (rng.next_u32() & 3) as u8;
+            let x_flip = (case % 7) == 1;
+            let y_flip = (case % 7) == 2;
+            let use_texwin = (case % 5) == 0;
+            let tw_mx = if use_texwin { (rng.next_u32() & 0x1F) as u8 } else { 0 };
+            let tw_my = if use_texwin { (rng.next_u32() & 0x1F) as u8 } else { 0 };
+            let tw_ox = if use_texwin { (rng.next_u32() & 0x1F) as u8 } else { 0 };
+            let tw_oy = if use_texwin { (rng.next_u32() & 0x1F) as u8 } else { 0 };
+
+            for gpu in [&mut gpu_opt, &mut gpu_ref] {
+                gpu.set_mask_bit = set_mask;
+                gpu.check_mask_bit = check_mask;
+                gpu.semi_trans_mode = semi_mode;
+                gpu.tex_rect_x_flip = x_flip;
+                gpu.tex_rect_y_flip = y_flip;
+                gpu.texwin_mask_x = tw_mx;
+                gpu.texwin_mask_y = tw_my;
+                gpu.texwin_off_x = tw_ox;
+                gpu.texwin_off_y = tw_oy;
+            }
+
+            let raw_tex = (case % 4) == 0;
+            let semi_trans = (case % 2) == 0;
+            let (w, h) = match case % 6 {
+                0 => (4, 6),     // 24px (< 32)
+                1 => (8, 8),     // 64px (32..128)
+                2 => (16, 8),    // 128px (exact LUT threshold)
+                3 => (17, 9),    // odd width + odd height >= 128
+                4 => (256, 64),  // large 8bpp tile
+                _ => (320, 120), // Chrono Cross style large sprite
+            };
+            let x0 = rng.range_i32(0, 1023 - w);
+            let y0 = rng.range_i32(0, 511 - h);
+            let u0 = rng.range_i32(0, 255);
+            let v0 = rng.range_i32(0, 255);
+            let r = if case % 13 == 0 { 0 } else { rng.range_i32(0, 255) };
+            let g = if case % 13 == 0 { 0 } else { rng.range_i32(0, 255) };
+            let b = if case % 13 == 0 { 0 } else { rng.range_i32(0, 255) };
+            let page_x_idx = (rng.next_u32() as u16) % 14;
+            let page_y_bit = (rng.next_u32() as u16) & 1;
+            let tpage = page_x_idx | (page_y_bit << 4) | (u16::from(semi_mode) << 5) | (1 << 7);
+            let clut = rng.next_u32() as u16;
+
+            // On some cases with semi_trans=true, clear bit 15 across the 256-entry CLUT
+            // to exercise the `any_semi == false` fast path!
+            if semi_trans && (case % 8) == 0 {
+                let cx = usize::from(clut & 0x3F) * 16;
+                let cy = usize::from((clut >> 6) & 0x1FF);
+                for i in 0..256 {
+                    let idx = cy * VRAM_WIDTH + ((cx + i) & (VRAM_WIDTH - 1));
+                    gpu_opt.vram[idx] &= 0x7FFF;
+                    gpu_ref.vram[idx] &= 0x7FFF;
+                }
+            }
+
+            let tex = gpu_opt.make_tex_params(tpage, clut);
+            gpu_opt.draw_rect(x0, y0, w, h, r, g, b, u0, v0, true, raw_tex, semi_trans, &tex);
+            ref_draw_rect(
+                &mut gpu_ref,
+                x0,
+                y0,
+                w,
+                h,
+                r,
+                g,
+                b,
+                u0,
+                v0,
+                true,
+                raw_tex,
+                semi_trans,
+                &tex,
+            );
+            assert_eq!(
+                gpu_opt.vram, gpu_ref.vram,
+                "8bpp draw_rect case {case} mismatch (w={w}, h={h}, raw={raw_tex}, semi={semi_trans}, xflip={x_flip}, yflip={y_flip}, tw={use_texwin})"
             );
         }
     }
