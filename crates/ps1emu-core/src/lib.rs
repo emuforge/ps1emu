@@ -10,10 +10,12 @@
 pub mod bus;
 pub mod dma;
 pub mod exe;
+pub mod sio;
 pub mod timers;
 
 pub use bus::BusState;
 pub use exe::PsxExeHeader;
+pub use sio::{Controller, ControllerKind, MEMCARD_BYTES, MemoryCard, Sio0, buttons};
 
 use ps1_r3000::{Bus, Cpu};
 

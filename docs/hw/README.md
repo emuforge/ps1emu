@@ -14,5 +14,6 @@ Facts from psx-spx come from its `stable` version at commit `6d7d1bc106a7e0b616b
 - [Graphics Processing Unit (GPU)](gpu.md): `ps1-gpu`, 1 MiB VRAM, GP0/GP1, and exact 1x software rasterizer
 - [Sound Processing Unit (SPU)](spu.md): `ps1-spu`, 24 ADPCM voices, ADSR, noise, 22.05 kHz reverb, and DMA4
 - [CD-ROM Drive (CXD1815Q)](cdrom.md): `ps1-cdrom`, host registers, commands, Mode 2 sectors, XA-ADPCM, CD-DA, and `forge-disc`
+- [Controllers and Memory Cards (SIO0)](sio.md): `ps1emu-core` SIO0 serial protocol, Digital/DualShock controllers, and 128 KiB memory cards
 - [Macroblock Decoder (MDEC)](mdec.md): `ps1-mdec`, RLE decode, 2D IDCT, and YCbCr to RGB conversion
 - [The BIOS](bios.md): `ps1-bios`, the console's BIOS, written for ps1emu

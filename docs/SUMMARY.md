@@ -20,5 +20,6 @@
   - [Graphics Processing Unit (GPU)](hw/gpu.md)
   - [Sound Processing Unit (SPU)](hw/spu.md)
   - [CD-ROM Drive (CXD1815Q)](hw/cdrom.md)
+  - [Controllers and Memory Cards (SIO0)](hw/sio.md)
   - [Macroblock Decoder (MDEC)](hw/mdec.md)
   - [The BIOS](hw/bios.md)

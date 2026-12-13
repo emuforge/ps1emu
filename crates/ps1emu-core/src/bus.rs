@@ -15,6 +15,7 @@ use ps1_spu::Spu;
 
 use crate::dma::Dma;
 use crate::exe::{KernelStub, handle_sideload_trap};
+use crate::sio::Sio0;
 use crate::timers::Timers;
 use crate::{DmaChannel, Irq, MAIN_RAM_BYTES, PowerOn, Region, SCRATCHPAD_BYTES};
 
@@ -52,6 +53,8 @@ pub struct BusState {
     pub mdec: Mdec,
     /// 7-channel DMA controller.
     pub dma: Dma,
+    /// SIO0 serial controller and memory card interface.
+    pub sio0: Sio0,
     /// 3 root counter timers.
     pub timers: Timers,
     /// Sideload kernel stub (TTY output + basic BIOS services).
@@ -105,6 +108,7 @@ impl BusState {
             cdrom: Cdrom::new(),
             mdec: Mdec::new(),
             dma: Dma::new(),
+            sio0: Sio0::new(),
             timers: Timers::new(),
             kernel: KernelStub::new(),
             i_stat: 0,
@@ -149,6 +153,7 @@ impl BusState {
         self.cdrom.reset();
         self.mdec.reset();
         self.dma.reset();
+        self.sio0.reset();
         self.timers.reset();
         self.kernel.reset();
         self.i_stat = 0;
@@ -190,13 +195,14 @@ impl BusState {
         }
     }
 
-    /// Recompute the single `next_event_cycle` horizon across scanlines, timers, DMA4, and CD-ROM.
+    /// Recompute the single `next_event_cycle` horizon across scanlines, timers, DMA4, SIO0, and CD-ROM.
     #[inline]
     pub fn recompute_next_event(&mut self) {
         self.next_event_cycle = self
             .next_scanline_cycle
             .min(self.timers.next_event())
             .min(self.cdrom.next_event())
+            .min(self.sio0.next_event())
             .min(self.spu_dma_done_cycle);
     }
 
@@ -257,6 +263,10 @@ impl BusState {
         self.cdrom.drain_audio(|l, r| spu.push_cd_audio(l, r));
         if self.cdrom.take_irq() {
             self.raise_irq(Irq::Cdrom);
+        }
+        self.sio0.step_to(now);
+        if self.sio0.take_irq() {
+            self.raise_irq(Irq::ControllerAndMemCard);
         }
         if now >= self.spu_dma_done_cycle {
             self.spu_dma_done_cycle = u64::MAX;
@@ -474,8 +484,25 @@ impl BusState {
                 let idx = ((phys_addr - 0x1F80_1000) >> 2) as usize;
                 self.mem_ctrl.get(idx).copied().unwrap_or(0)
             }
-            // SIO0 / SIO1 basic status (TX ready)
-            0x1F80_1044 | 0x1F80_1054 => 0x0000_0005,
+            // SIO0 (Controllers & Memory Cards)
+            0x1F80_1040 => {
+                self.sio0.step_to(self.current_cycle);
+                self.sio0.read_data32()
+            }
+            0x1F80_1044 => {
+                self.sio0.step_to(self.current_cycle);
+                self.sio0.read_stat()
+            }
+            0x1F80_1048 => {
+                self.sio0.step_to(self.current_cycle);
+                u32::from(self.sio0.read16(0x8)) | (u32::from(self.sio0.read16(0xA)) << 16)
+            }
+            0x1F80_104C => {
+                self.sio0.step_to(self.current_cycle);
+                u32::from(self.sio0.read16(0xE)) << 16
+            }
+            // SIO1 serial link basic status (TX ready)
+            0x1F80_1054 => 0x0000_0005,
             0x1F80_1060 => self.ram_size,
             0x1F80_1070 => u32::from(self.i_stat),
             0x1F80_1074 => u32::from(self.i_mask),
@@ -519,6 +546,27 @@ impl BusState {
                 if let Some(slot) = self.mem_ctrl.get_mut(idx) {
                     *slot = value;
                 }
+            }
+            0x1F80_1040 => {
+                self.sio0.step_to(self.current_cycle);
+                self.sio0.write_data8(value as u8);
+                if self.sio0.take_irq() {
+                    self.raise_irq(Irq::ControllerAndMemCard);
+                }
+                self.recompute_next_event();
+            }
+            0x1F80_1048 => {
+                self.sio0.step_to(self.current_cycle);
+                self.sio0.write16(0x8, value as u16);
+                self.sio0.write16(0xA, (value >> 16) as u16);
+                if self.sio0.take_irq() {
+                    self.raise_irq(Irq::ControllerAndMemCard);
+                }
+                self.recompute_next_event();
+            }
+            0x1F80_104C => {
+                self.sio0.step_to(self.current_cycle);
+                self.sio0.write16(0xE, (value >> 16) as u16);
             }
             0x1F80_1060 => self.ram_size = value,
             0x1F80_1070 => self.i_stat &= value as u16,
@@ -594,6 +642,10 @@ impl Bus for BusState {
         if (0x1FC0_0000..0x1FC8_0000).contains(&phys_addr) {
             return self.bios.rom()[(phys_addr & 0x0007_FFFF) as usize];
         }
+        if phys_addr == 0x1F80_1040 {
+            self.sio0.step_to(self.current_cycle);
+            return self.sio0.read_data8();
+        }
         if (0x1F80_1800..=0x1F80_1803).contains(&phys_addr) {
             self.cdrom.step_to(self.current_cycle);
             let val = self.cdrom.read8((phys_addr & 3) as u8);
@@ -620,6 +672,10 @@ impl Bus for BusState {
             let idx = (phys_addr & 0x0007_FFFE) as usize;
             let rom = self.bios.rom();
             return u16::from_le_bytes([rom[idx], rom[idx + 1]]);
+        }
+        if (0x1F80_1040..=0x1F80_104E).contains(&phys_addr) {
+            self.sio0.step_to(self.current_cycle);
+            return self.sio0.read16(phys_addr - 0x1F80_1040);
         }
         if phys_addr == 0x1F80_1802 {
             self.cdrom.step_to(self.current_cycle);
@@ -660,6 +716,15 @@ impl Bus for BusState {
             self.scratchpad[(phys_addr & 0x3FF) as usize] = value;
             return;
         }
+        if phys_addr == 0x1F80_1040 {
+            self.sio0.step_to(self.current_cycle);
+            self.sio0.write_data8(value);
+            if self.sio0.take_irq() {
+                self.raise_irq(Irq::ControllerAndMemCard);
+            }
+            self.recompute_next_event();
+            return;
+        }
         if (0x1F80_1800..=0x1F80_1803).contains(&phys_addr) {
             self.cdrom.step_to(self.current_cycle);
             self.cdrom.write8((phys_addr & 3) as u8, value);
@@ -691,6 +756,15 @@ impl Bus for BusState {
         if (0x1F80_0000..0x1F80_0400).contains(&phys_addr) {
             let idx = (phys_addr & 0x3FE) as usize;
             self.scratchpad[idx..idx + 2].copy_from_slice(&value.to_le_bytes());
+            return;
+        }
+        if (0x1F80_1040..=0x1F80_104E).contains(&phys_addr) {
+            self.sio0.step_to(self.current_cycle);
+            self.sio0.write16(phys_addr - 0x1F80_1040, value);
+            if self.sio0.take_irq() {
+                self.raise_irq(Irq::ControllerAndMemCard);
+            }
+            self.recompute_next_event();
             return;
         }
         if (0x1F80_1C00..=0x1F80_1FFF).contains(&phys_addr) {
