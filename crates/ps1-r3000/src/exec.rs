@@ -5,6 +5,7 @@
 //! multiply/divide stall timing, and exceptions.
 
 use crate::cop0::{CAUSE_BD, CAUSE_BT, SR_CM};
+use crate::decode::{DecodedInstr, op};
 use crate::{Bus, Cpu, EXCEPTION_VECTOR_RAM, EXCEPTION_VECTOR_ROM, Exception};
 
 /// Branchless virtual-to-physical address mask table indexed by `vaddr >> 29`.
@@ -23,6 +24,14 @@ const REGION_MASK: [u32; 8] = [
     0xFFFF_FFFF,
     0xFFFF_FFFF,
 ];
+
+/// Packed loop flag bits carried in a single `u32` scalar register.
+const FLAG_IN_DELAY: u32 = 1 << 0;
+const FLAG_BRANCH_TAKEN: u32 = 1 << 1;
+const FLAG_IRQ_READY: u32 = 1 << 2;
+const FLAG_IRQ_DIRTY: u32 = 1 << 3;
+const FLAG_SLOW: u32 = 1 << 4;
+const FLAG_DELAY_MASK: u32 = FLAG_IN_DELAY | FLAG_BRANCH_TAKEN;
 
 /// Translate a virtual address to physical address without branches.
 #[inline(always)]
@@ -61,16 +70,135 @@ const fn mult_cycles(rs: u32) -> u32 {
     }
 }
 
+/// Pack `(reg, val)` into a single 64-bit register (`reg == 0` means no pending load).
+#[inline(always)]
+const fn pack_load_delay(reg: u8, val: u32) -> u64 {
+    ((reg as u64) << 32) | (val as u64)
+}
+
+/// Extract `(reg, val)` from packed 64-bit load delay.
+#[inline(always)]
+const fn unpack_load_delay(packed: u64) -> (u8, u32) {
+    let reg = (packed >> 32) as u8;
+    if reg != 0 { (reg, packed as u32) } else { (0, 0) }
+}
+
+/// Deferred register writeback or load-delay update returned by `exec_decoded`.
+enum StepWrite {
+    None,
+    /// Write `val` to GPR `dst` (caller guarantees `dst` is `1..=31`).
+    Reg(u8, u32),
+    /// Schedule a load-delay write to GPR `dst` (`0` means no destination write).
+    Load(u8, u32),
+}
+
 impl Cpu {
+    #[inline(always)]
+    fn compute_slow_bit(&self, irq_ready: bool, irq_dirty: bool) -> u32 {
+        let fast = !irq_ready
+            && !irq_dirty
+            && !self.cop0.in_user_mode()
+            && !self.cop0.cache_isolated()
+            && self.icache.enabled();
+        if fast { 0 } else { FLAG_SLOW }
+    }
+
+    #[inline(always)]
+    fn rebuild_flags(&self, delay_bits: u32, irq_ready: bool, irq_dirty: bool) -> u32 {
+        let mut f = delay_bits & FLAG_DELAY_MASK;
+        if irq_ready {
+            f |= FLAG_IRQ_READY;
+        }
+        if irq_dirty {
+            f |= FLAG_IRQ_DIRTY;
+        }
+        f | self.compute_slow_bit(irq_ready, irq_dirty)
+    }
+
     /// Run instructions in a tight loop until `self.cycles >= target_cycle` or
     /// `self.cycles >= bus.next_event()`.
     #[inline]
     pub fn run_until<B: Bus>(&mut self, bus: &mut B, target_cycle: u64) {
         let mut limit = target_cycle.min(bus.next_event());
-        while self.cycles < limit {
-            self.step(bus);
-            limit = target_cycle.min(bus.next_event());
+        if self.cycles >= limit {
+            return;
         }
+
+        // Sample IRQ line once on entry; refreshed only when MMIO/COP0/BIOS changes it.
+        self.cop0.set_irq_pending(bus.irq_pending());
+        let irq_ready = self.cop0.interrupt_ready();
+        let init_delay = u32::from(self.in_delay_slot) | (u32::from(self.branch_taken) << 1);
+        let mut flags = self.rebuild_flags(init_delay, irq_ready, false);
+
+        let mut pc = self.pc;
+        let mut next_pc = self.next_pc;
+        let mut cycles = self.cycles;
+        let mut load_delay = pack_load_delay(self.load_delay.0, self.load_delay.1);
+
+        while cycles < limit {
+            let cur_pc = pc;
+            let instr = if (flags & FLAG_SLOW) == 0 && (cur_pc & 3) == 0 && cur_pc < 0xA000_0000 {
+                // Fast path: kernel mode, I-cache enabled, cache not isolated, no pending IRQ.
+                // For KUSEG/KSEG0 (`cur_pc < 0xA000_0000`), `virt_to_phys` is `cur_pc & 0x7FFF_FFFF`.
+                let phys_pc = cur_pc & 0x7FFF_FFFF;
+                let line_idx = ((phys_pc >> 4) & 0xFF) as usize;
+                let word_idx = ((phys_pc >> 2) & 3) as usize;
+                let tag = phys_pc & 0xFFFF_F000;
+                let line = &self.icache.lines[line_idx];
+                if line.tag == tag && (line.valid & (1 << word_idx)) != 0 {
+                    cycles = cycles.wrapping_add(1);
+                    line.decoded[word_idx]
+                } else {
+                    let (d, cost) = self.icache.refill_decoded(phys_pc, bus);
+                    cycles = cycles.wrapping_add(u64::from(cost));
+                    if phys_pc >= 0x1F80_1000 && !(0x1FC0_0000..0x1FC8_0000).contains(&phys_pc) {
+                        limit = target_cycle.min(bus.next_event());
+                        flags |= FLAG_IRQ_DIRTY | FLAG_SLOW;
+                    }
+                    d
+                }
+            } else {
+                self.pc = pc;
+                self.next_pc = next_pc;
+                self.cycles = cycles;
+                self.in_delay_slot = (flags & FLAG_IN_DELAY) != 0;
+                self.branch_taken = (flags & FLAG_BRANCH_TAKEN) != 0;
+                self.load_delay = unpack_load_delay(load_delay);
+                let mut out_limit = limit;
+                let mut out_flags = flags;
+                let fetched = self.fetch_slow(bus, target_cycle, &mut out_limit, &mut out_flags);
+                pc = self.pc;
+                next_pc = self.next_pc;
+                cycles = self.cycles;
+                load_delay = pack_load_delay(self.load_delay.0, self.load_delay.1);
+                limit = out_limit;
+                flags = out_flags;
+                match fetched {
+                    Some(d) => d,
+                    None => continue,
+                }
+            };
+
+            self.exec_decoded::<B, false>(
+                bus,
+                target_cycle,
+                instr,
+                cur_pc,
+                &mut pc,
+                &mut next_pc,
+                &mut cycles,
+                &mut limit,
+                &mut load_delay,
+                &mut flags,
+            );
+        }
+
+        self.pc = pc;
+        self.next_pc = next_pc;
+        self.cycles = cycles;
+        self.in_delay_slot = (flags & FLAG_IN_DELAY) != 0;
+        self.branch_taken = (flags & FLAG_BRANCH_TAKEN) != 0;
+        self.load_delay = unpack_load_delay(load_delay);
     }
 
     /// Execute a single instruction (or take a pending hardware/software interrupt).
@@ -79,31 +207,7 @@ impl Cpu {
         // Sample external IRQ line into Cause.IP2 before instruction execution.
         self.cop0.set_irq_pending(bus.irq_pending());
         if self.cop0.interrupt_ready() {
-            // Check PS1 hardware quirk: if an interrupt arrives at a COP2 command
-            // (and not in a branch delay slot), the GTE command executes while EPC
-            // still points to it so the BIOS handler skips it.
-            let pc = self.pc;
-            if (pc & 3) == 0 && !self.in_delay_slot && self.cop0.cop2_usable() {
-                let phys = virt_to_phys(pc);
-                let (opcode, _) = if is_cacheable(pc) {
-                    self.icache.fetch(phys, |a| bus.fetch32(a))
-                } else {
-                    (bus.fetch32(phys), 4)
-                };
-                if (opcode & 0xFE00_0000) == 0x4A00_0000 {
-                    let gte_cycles = bus.cop2_command(opcode);
-                    self.cycles = self.cycles.wrapping_add(u64::from(gte_cycles));
-                }
-            }
-            self.commit_load_delay();
-            self.raise_exception(
-                Exception::Interrupt,
-                self.pc,
-                self.in_delay_slot,
-                self.branch_taken,
-                0,
-            );
-            self.cycles = self.cycles.wrapping_add(1);
+            self.take_interrupt(bus);
             return;
         }
 
@@ -121,1017 +225,1263 @@ impl Cpu {
         }
 
         let phys_pc = virt_to_phys(cur_pc);
-        let (opcode, fetch_cycles) = if is_cacheable(cur_pc) {
-            self.icache.fetch(phys_pc, |a| bus.fetch32(a))
+        let (instr, fetch_cycles) = if is_cacheable(cur_pc) {
+            self.icache.fetch_decoded(phys_pc, bus)
         } else {
-            (bus.fetch32(phys_pc), 4)
+            (DecodedInstr::decode(bus.fetch32(phys_pc)), 4)
         };
-        self.cycles = self.cycles.wrapping_add(u64::from(fetch_cycles));
 
-        self.execute_opcode::<B, false>(bus, cur_pc, opcode, in_delay, was_taken);
+        let mut pc = self.pc;
+        let mut next_pc = self.next_pc;
+        let mut cycles = self.cycles.wrapping_add(u64::from(fetch_cycles));
+        let mut limit = u64::MAX;
+        let mut load_delay = pack_load_delay(self.load_delay.0, self.load_delay.1);
+        let init_delay = u32::from(in_delay) | (u32::from(was_taken) << 1);
+        let mut flags = self.rebuild_flags(init_delay, false, false);
+
+        self.exec_decoded::<B, false>(
+            bus,
+            u64::MAX,
+            instr,
+            cur_pc,
+            &mut pc,
+            &mut next_pc,
+            &mut cycles,
+            &mut limit,
+            &mut load_delay,
+            &mut flags,
+        );
+
+        self.pc = pc;
+        self.next_pc = next_pc;
+        self.cycles = cycles;
+        self.in_delay_slot = (flags & FLAG_IN_DELAY) != 0;
+        self.branch_taken = (flags & FLAG_BRANCH_TAKEN) != 0;
+        self.load_delay = unpack_load_delay(load_delay);
     }
 
     /// Execute one instruction in flat single-step test mode (no I-cache, no address
     /// translation/exceptions, no IRQ sampling, fixed 4-cycle step) for `SingleStepTests/r3000`.
     pub fn step_flat_test<B: Bus>(&mut self, bus: &mut B) {
         let cur_pc = self.pc;
-        let in_delay = self.in_delay_slot;
-        let was_taken = self.branch_taken;
         let opcode = bus.fetch32(cur_pc);
-        self.cycles = self.cycles.wrapping_add(4);
-        self.execute_opcode::<B, true>(bus, cur_pc, opcode, in_delay, was_taken);
+        let instr = DecodedInstr::decode(opcode);
+
+        let mut pc = self.pc;
+        let mut next_pc = self.next_pc;
+        let mut cycles = self.cycles.wrapping_add(4);
+        let mut limit = u64::MAX;
+        let mut load_delay = pack_load_delay(self.load_delay.0, self.load_delay.1);
+        let mut flags =
+            u32::from(self.in_delay_slot) | (u32::from(self.branch_taken) << 1) | FLAG_SLOW;
+
+        self.exec_decoded::<B, true>(
+            bus,
+            u64::MAX,
+            instr,
+            cur_pc,
+            &mut pc,
+            &mut next_pc,
+            &mut cycles,
+            &mut limit,
+            &mut load_delay,
+            &mut flags,
+        );
+
+        self.pc = pc;
+        self.next_pc = next_pc;
+        self.cycles = cycles;
+        self.in_delay_slot = (flags & FLAG_IN_DELAY) != 0;
+        self.branch_taken = (flags & FLAG_BRANCH_TAKEN) != 0;
+        self.load_delay = unpack_load_delay(load_delay);
     }
 
-    /// Core instruction decoder and executor.
+    /// Cold instruction fetch path handling pending IRQs, alignment/user-mode traps,
+    /// uncached BIOS/KSEG1 fetches, and disabled I-cache.
+    #[cold]
+    #[inline(never)]
+    fn fetch_slow<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        target_cycle: u64,
+        limit: &mut u64,
+        flags: &mut u32,
+    ) -> Option<DecodedInstr> {
+        let delay_bits = *flags & FLAG_DELAY_MASK;
+        let mut irq_ready = (*flags & FLAG_IRQ_READY) != 0;
+        if (*flags & FLAG_IRQ_DIRTY) != 0 {
+            self.cop0.set_irq_pending(bus.irq_pending());
+            irq_ready = self.cop0.interrupt_ready();
+            *flags = self.rebuild_flags(delay_bits, irq_ready, false);
+        }
+
+        if irq_ready {
+            self.take_interrupt(bus);
+            let new_irq_ready = self.cop0.interrupt_ready();
+            *flags = self.rebuild_flags(0, new_irq_ready, false);
+            return None;
+        }
+
+        let cur_pc = self.pc;
+        let in_delay = self.in_delay_slot;
+        let was_taken = self.branch_taken;
+
+        if (cur_pc & 3) != 0 || (self.cop0.in_user_mode() && cur_pc >= 0x8000_0000) {
+            self.cop0.bad_vaddr = cur_pc;
+            self.commit_load_delay();
+            self.raise_exception(Exception::AddressErrorLoad, cur_pc, in_delay, was_taken, 0);
+            self.cycles = self.cycles.wrapping_add(1);
+            let new_irq_ready = self.cop0.interrupt_ready();
+            *flags = self.rebuild_flags(0, new_irq_ready, false);
+            return None;
+        }
+
+        let phys_pc = virt_to_phys(cur_pc);
+        let (instr, fetch_cycles) = if is_cacheable(cur_pc) {
+            self.icache.fetch_decoded(phys_pc, bus)
+        } else {
+            (DecodedInstr::decode(bus.fetch32(phys_pc)), 4)
+        };
+        self.cycles = self.cycles.wrapping_add(u64::from(fetch_cycles));
+        if phys_pc >= 0x1F80_1000 && !(0x1FC0_0000..0x1FC8_0000).contains(&phys_pc) {
+            *limit = target_cycle.min(bus.next_event());
+            *flags |= FLAG_IRQ_DIRTY | FLAG_SLOW;
+        }
+        Some(instr)
+    }
+
+    /// Take a pending hardware or software interrupt, preserving the PS1 GTE-at-IRQ quirk.
+    #[cold]
+    #[inline(never)]
+    fn take_interrupt<B: Bus>(&mut self, bus: &mut B) {
+        // Check PS1 hardware quirk: if an interrupt arrives at a COP2 command
+        // (and not in a branch delay slot), the GTE command executes while EPC
+        // still points to it so the BIOS handler skips it.
+        let pc = self.pc;
+        if (pc & 3) == 0 && !self.in_delay_slot && self.cop0.cop2_usable() {
+            let phys = virt_to_phys(pc);
+            let (opcode, _) = if is_cacheable(pc) {
+                self.icache.fetch(phys, |a| bus.fetch32(a))
+            } else {
+                (bus.fetch32(phys), 4)
+            };
+            if (opcode & 0xFE00_0000) == 0x4A00_0000 {
+                let gte_cycles = bus.cop2_command(opcode);
+                self.cycles = self.cycles.wrapping_add(u64::from(gte_cycles));
+            }
+        }
+        self.commit_load_delay();
+        self.raise_exception(
+            Exception::Interrupt,
+            self.pc,
+            self.in_delay_slot,
+            self.branch_taken,
+            0,
+        );
+        self.cycles = self.cycles.wrapping_add(1);
+    }
+
+    /// Core pre-decoded instruction executor.
     ///
     /// `FLAT_TEST` is a compile-time constant so test-mode branches are completely
     /// eliminated in normal emulation builds.
     #[inline(always)]
-    fn execute_opcode<B: Bus, const FLAT_TEST: bool>(
+    #[allow(clippy::too_many_arguments)]
+    fn exec_decoded<B: Bus, const FLAT_TEST: bool>(
         &mut self,
         bus: &mut B,
+        target_cycle: u64,
+        instr: DecodedInstr,
         cur_pc: u32,
-        opcode: u32,
-        in_delay: bool,
-        was_taken: bool,
+        pc: &mut u32,
+        next_pc: &mut u32,
+        cycles: &mut u64,
+        limit: &mut u64,
+        load_delay: &mut u64,
+        flags: &mut u32,
     ) {
-        // Advance PC pipeline before decoding so branches overwrite `self.next_pc`.
-        let next_seq = self.next_pc;
-        self.pc = next_seq;
-        self.next_pc = next_seq.wrapping_add(4);
-        self.in_delay_slot = false;
-        self.branch_taken = false;
+        // Advance PC pipeline before executing so branches overwrite `next_pc`.
+        let next_seq = *next_pc;
+        *pc = next_seq;
+        *next_pc = next_seq.wrapping_add(4);
+        let prev_delay = *flags & FLAG_DELAY_MASK;
+        *flags &= !FLAG_DELAY_MASK;
 
         // Snapshot pending load from the previous instruction; it commits at the end of
         // this instruction (after source registers are read), unless cancelled by a write
         // or another load to the same destination register.
-        let pending_load = self.load_delay;
-        self.load_delay = (0, 0);
+        let pending_load = *load_delay;
+        *load_delay = 0;
 
-        let primary = opcode >> 26;
-        let rs = ((opcode >> 21) & 0x1F) as usize;
-        let rt = ((opcode >> 16) & 0x1F) as usize;
-        let rd = ((opcode >> 11) & 0x1F) as usize;
-        let shamt = (opcode >> 6) & 0x1F;
-        let imm16 = opcode & 0xFFFF;
-        let imm_sext = (imm16 as i16 as i32) as u32;
-
-        // Helper macro to commit pending load and optionally write a destination GPR.
-        macro_rules! finish_write {
-            ($reg:expr, $val:expr) => {{
-                let dst = $reg;
-                let value = $val;
-                if pending_load.0 != 0 {
-                    self.regs[pending_load.0 as usize] = pending_load.1;
-                }
-                self.regs[dst] = value;
-                self.regs[0] = 0;
-            }};
-        }
-
-        macro_rules! finish_no_write {
+        macro_rules! commit_pending_now {
             () => {{
-                if pending_load.0 != 0 {
-                    self.regs[pending_load.0 as usize] = pending_load.1;
+                let preg = (pending_load >> 32) as usize;
+                if preg != 0 {
+                    self.regs[preg & 31] = pending_load as u32;
                 }
             }};
         }
 
-        macro_rules! finish_load {
-            ($reg:expr, $val:expr) => {{
-                let dst = $reg as u8;
-                let value = $val;
-                if pending_load.0 != 0 && pending_load.0 != dst {
-                    self.regs[pending_load.0 as usize] = pending_load.1;
-                }
-                if dst != 0 {
-                    self.load_delay = (dst, value);
-                }
+        macro_rules! trap_exception {
+            ($exc:expr, $cop:expr) => {{
+                commit_pending_now!();
+                self.pc = *pc;
+                self.next_pc = *next_pc;
+                self.cycles = *cycles;
+                self.in_delay_slot = false;
+                self.branch_taken = false;
+                self.load_delay = (0, 0);
+                let mut out_flags = *flags;
+                self.raise_exception_slow($exc, cur_pc, prev_delay, $cop, &mut out_flags);
+                *pc = self.pc;
+                *next_pc = self.next_pc;
+                *flags = out_flags;
+                return;
             }};
         }
 
-        match primary {
-            // SPECIAL (0x00)
-            0x00 => {
-                let funct = opcode & 0x3F;
-                match funct {
-                    // SLL
-                    0x00 => {
-                        let val = self.regs[rt] << shamt;
-                        finish_write!(rd, val);
-                    }
-                    // SRL
-                    0x02 => {
-                        let val = self.regs[rt] >> shamt;
-                        finish_write!(rd, val);
-                    }
-                    // SRA
-                    0x03 => {
-                        let val = ((self.regs[rt] as i32) >> shamt) as u32;
-                        finish_write!(rd, val);
-                    }
-                    // SLLV
-                    0x04 => {
-                        let val = self.regs[rt] << (self.regs[rs] & 0x1F);
-                        finish_write!(rd, val);
-                    }
-                    // SRLV
-                    0x06 => {
-                        let val = self.regs[rt] >> (self.regs[rs] & 0x1F);
-                        finish_write!(rd, val);
-                    }
-                    // SRAV
-                    0x07 => {
-                        let val = ((self.regs[rt] as i32) >> (self.regs[rs] & 0x1F)) as u32;
-                        finish_write!(rd, val);
-                    }
-                    // JR
-                    0x08 => {
-                        let target = self.regs[rs];
-                        self.next_pc = target;
-                        self.in_delay_slot = true;
-                        self.branch_taken = true;
-                        finish_no_write!();
-                    }
-                    // JALR
-                    0x09 => {
-                        let target = self.regs[rs];
-                        let link = self.pc.wrapping_add(4);
-                        self.next_pc = target;
-                        self.in_delay_slot = true;
-                        self.branch_taken = true;
-                        finish_write!(rd, link);
-                    }
-                    // SYSCALL
-                    0x0C => {
-                        finish_no_write!();
-                        self.raise_exception(Exception::Syscall, cur_pc, in_delay, was_taken, 0);
-                    }
-                    // BREAK
-                    0x0D => {
-                        finish_no_write!();
-                        // Reserved BIOS trap hook: if the break occurred inside BIOS ROM
-                        // and the bus handles it as a native BIOS service, skip exception.
-                        if !FLAT_TEST
-                            && (0xBFC0_0000..0xBFC8_0000).contains(&cur_pc)
-                            && bus.on_bios_trap(self, (opcode >> 6) & 0xF_FFFF)
-                        {
-                            return;
-                        }
-                        self.raise_exception(Exception::Breakpoint, cur_pc, in_delay, was_taken, 0);
-                    }
-                    // MFHI
-                    0x10 => {
-                        if !FLAT_TEST && self.cycles < self.mult_div_ready_cycle {
-                            self.cycles = self.mult_div_ready_cycle;
-                        }
-                        let val = self.hi;
-                        finish_write!(rd, val);
-                    }
-                    // MTHI
-                    0x11 => {
-                        self.hi = self.regs[rs];
-                        finish_no_write!();
-                    }
-                    // MFLO
-                    0x12 => {
-                        if !FLAT_TEST && self.cycles < self.mult_div_ready_cycle {
-                            self.cycles = self.mult_div_ready_cycle;
-                        }
-                        let val = self.lo;
-                        finish_write!(rd, val);
-                    }
-                    // MTLO
-                    0x13 => {
-                        self.lo = self.regs[rs];
-                        finish_no_write!();
-                    }
-                    // MULT
-                    0x18 => {
-                        let a = self.regs[rs] as i32 as i64;
-                        let b = self.regs[rt] as i32 as i64;
-                        let prod = (a.wrapping_mul(b)) as u64;
-                        self.lo = prod as u32;
-                        self.hi = (prod >> 32) as u32;
-                        if !FLAT_TEST {
-                            self.mult_div_ready_cycle =
-                                self.cycles.wrapping_add(u64::from(mult_cycles(self.regs[rs])));
-                        }
-                        finish_no_write!();
-                    }
-                    // MULTU
-                    0x19 => {
-                        let a = u64::from(self.regs[rs]);
-                        let b = u64::from(self.regs[rt]);
-                        let prod = a.wrapping_mul(b);
-                        self.lo = prod as u32;
-                        self.hi = (prod >> 32) as u32;
-                        if !FLAT_TEST {
-                            self.mult_div_ready_cycle =
-                                self.cycles.wrapping_add(u64::from(multu_cycles(self.regs[rs])));
-                        }
-                        finish_no_write!();
-                    }
-                    // DIV
-                    0x1A => {
-                        let n = self.regs[rs] as i32;
-                        let d = self.regs[rt] as i32;
-                        if d == 0 {
-                            self.hi = n as u32;
-                            self.lo = if n >= 0 { 0xFFFF_FFFF } else { 1 };
-                        } else if n == i32::MIN && d == -1 {
-                            self.hi = 0;
-                            self.lo = 0x8000_0000;
-                        } else {
-                            self.lo = (n / d) as u32;
-                            self.hi = (n % d) as u32;
-                        }
-                        if !FLAT_TEST {
-                            self.mult_div_ready_cycle = self.cycles.wrapping_add(36);
-                        }
-                        finish_no_write!();
-                    }
-                    // DIVU
-                    0x1B => {
-                        let n = self.regs[rs];
-                        let d = self.regs[rt];
-                        if let Some(q) = n.checked_div(d) {
-                            self.lo = q;
-                            self.hi = n % d;
-                        } else {
-                            self.hi = n;
-                            self.lo = 0xFFFF_FFFF;
-                        }
-                        if !FLAT_TEST {
-                            self.mult_div_ready_cycle = self.cycles.wrapping_add(36);
-                        }
-                        finish_no_write!();
-                    }
-                    // ADD (traps on signed overflow)
-                    0x20 => {
-                        let a = self.regs[rs] as i32;
-                        let b = self.regs[rt] as i32;
-                        match a.checked_add(b) {
-                            Some(sum) => finish_write!(rd, sum as u32),
-                            None => {
-                                finish_no_write!();
-                                self.raise_exception(
-                                    Exception::Overflow,
-                                    cur_pc,
-                                    in_delay,
-                                    was_taken,
-                                    0,
-                                );
-                            }
-                        }
-                    }
-                    // ADDU
-                    0x21 => {
-                        let val = self.regs[rs].wrapping_add(self.regs[rt]);
-                        finish_write!(rd, val);
-                    }
-                    // SUB (traps on signed overflow)
-                    0x22 => {
-                        let a = self.regs[rs] as i32;
-                        let b = self.regs[rt] as i32;
-                        match a.checked_sub(b) {
-                            Some(diff) => finish_write!(rd, diff as u32),
-                            None => {
-                                finish_no_write!();
-                                self.raise_exception(
-                                    Exception::Overflow,
-                                    cur_pc,
-                                    in_delay,
-                                    was_taken,
-                                    0,
-                                );
-                            }
-                        }
-                    }
-                    // SUBU
-                    0x23 => {
-                        let val = self.regs[rs].wrapping_sub(self.regs[rt]);
-                        finish_write!(rd, val);
-                    }
-                    // AND
-                    0x24 => {
-                        let val = self.regs[rs] & self.regs[rt];
-                        finish_write!(rd, val);
-                    }
-                    // OR
-                    0x25 => {
-                        let val = self.regs[rs] | self.regs[rt];
-                        finish_write!(rd, val);
-                    }
-                    // XOR
-                    0x26 => {
-                        let val = self.regs[rs] ^ self.regs[rt];
-                        finish_write!(rd, val);
-                    }
-                    // NOR
-                    0x27 => {
-                        let val = !(self.regs[rs] | self.regs[rt]);
-                        finish_write!(rd, val);
-                    }
-                    // SLT
-                    0x2A => {
-                        let val = u32::from((self.regs[rs] as i32) < (self.regs[rt] as i32));
-                        finish_write!(rd, val);
-                    }
-                    // SLTU
-                    0x2B => {
-                        let val = u32::from(self.regs[rs] < self.regs[rt]);
-                        finish_write!(rd, val);
-                    }
-                    _ => {
-                        finish_no_write!();
-                        self.raise_exception(
-                            Exception::ReservedInstruction,
-                            cur_pc,
-                            in_delay,
-                            was_taken,
-                            0,
-                        );
-                    }
+        let outcome = match instr.op() {
+            op::NOP => StepWrite::None,
+
+            // Shifts
+            op::SLL => StepWrite::Reg(instr.rd_u8(), self.regs[instr.rt()] << instr.shamt()),
+            op::SRL => StepWrite::Reg(instr.rd_u8(), self.regs[instr.rt()] >> instr.shamt()),
+            op::SRA => StepWrite::Reg(
+                instr.rd_u8(),
+                ((self.regs[instr.rt()] as i32) >> instr.shamt()) as u32,
+            ),
+            op::SLLV => {
+                StepWrite::Reg(instr.rd_u8(), self.regs[instr.rt()] << (self.regs[instr.rs()] & 31))
+            }
+            op::SRLV => {
+                StepWrite::Reg(instr.rd_u8(), self.regs[instr.rt()] >> (self.regs[instr.rs()] & 31))
+            }
+            op::SRAV => StepWrite::Reg(
+                instr.rd_u8(),
+                ((self.regs[instr.rt()] as i32) >> (self.regs[instr.rs()] & 31)) as u32,
+            ),
+
+            // Jumps & branches
+            op::JR => {
+                *next_pc = self.regs[instr.rs()];
+                *flags |= FLAG_DELAY_MASK;
+                StepWrite::None
+            }
+            op::JALR => {
+                let target = self.regs[instr.rs()];
+                let link = (*pc).wrapping_add(4);
+                *next_pc = target;
+                *flags |= FLAG_DELAY_MASK;
+                let rd = instr.rd_u8();
+                if rd != 0 { StepWrite::Reg(rd, link) } else { StepWrite::None }
+            }
+            op::BLTZ => {
+                let taken = (self.regs[instr.rs()] as i32) < 0;
+                *flags |= FLAG_IN_DELAY | (u32::from(taken) << 1);
+                if taken {
+                    *next_pc = (*pc).wrapping_add(instr.imm());
                 }
+                StepWrite::None
+            }
+            op::BGEZ => {
+                let taken = (self.regs[instr.rs()] as i32) >= 0;
+                *flags |= FLAG_IN_DELAY | (u32::from(taken) << 1);
+                if taken {
+                    *next_pc = (*pc).wrapping_add(instr.imm());
+                }
+                StepWrite::None
+            }
+            op::BLTZAL => {
+                let taken = (self.regs[instr.rs()] as i32) < 0;
+                let link = (*pc).wrapping_add(4);
+                *flags |= FLAG_IN_DELAY | (u32::from(taken) << 1);
+                if taken {
+                    *next_pc = (*pc).wrapping_add(instr.imm());
+                }
+                StepWrite::Reg(31, link)
+            }
+            op::BGEZAL => {
+                let taken = (self.regs[instr.rs()] as i32) >= 0;
+                let link = (*pc).wrapping_add(4);
+                *flags |= FLAG_IN_DELAY | (u32::from(taken) << 1);
+                if taken {
+                    *next_pc = (*pc).wrapping_add(instr.imm());
+                }
+                StepWrite::Reg(31, link)
+            }
+            op::J => {
+                *next_pc = (*pc & 0xF000_0000) | instr.imm();
+                *flags |= FLAG_DELAY_MASK;
+                StepWrite::None
+            }
+            op::JAL => {
+                let link = (*pc).wrapping_add(4);
+                *next_pc = (*pc & 0xF000_0000) | instr.imm();
+                *flags |= FLAG_DELAY_MASK;
+                StepWrite::Reg(31, link)
+            }
+            op::BEQ => {
+                let taken = self.regs[instr.rs()] == self.regs[instr.rt()];
+                *flags |= FLAG_IN_DELAY | (u32::from(taken) << 1);
+                if taken {
+                    *next_pc = (*pc).wrapping_add(instr.imm());
+                }
+                StepWrite::None
+            }
+            op::BNE => {
+                let taken = self.regs[instr.rs()] != self.regs[instr.rt()];
+                *flags |= FLAG_IN_DELAY | (u32::from(taken) << 1);
+                if taken {
+                    *next_pc = (*pc).wrapping_add(instr.imm());
+                }
+                StepWrite::None
+            }
+            op::BLEZ => {
+                let taken = (self.regs[instr.rs()] as i32) <= 0;
+                *flags |= FLAG_IN_DELAY | (u32::from(taken) << 1);
+                if taken {
+                    *next_pc = (*pc).wrapping_add(instr.imm());
+                }
+                StepWrite::None
+            }
+            op::BGTZ => {
+                let taken = (self.regs[instr.rs()] as i32) > 0;
+                *flags |= FLAG_IN_DELAY | (u32::from(taken) << 1);
+                if taken {
+                    *next_pc = (*pc).wrapping_add(instr.imm());
+                }
+                StepWrite::None
             }
 
-            // BcondZ (REGIMM: BLTZ, BGEZ, BLTZAL, BGEZAL)
-            0x01 => {
-                let is_bgez = (rt & 1) != 0;
-                let is_link = (rt & 0x1E) == 0x10;
-                let s = self.regs[rs] as i32;
-                let taken = if is_bgez { s >= 0 } else { s < 0 };
-                let link = self.pc.wrapping_add(4);
-
-                self.in_delay_slot = true;
-                self.branch_taken = taken;
-                if taken {
-                    self.next_pc = self.pc.wrapping_add(imm_sext << 2);
+            // HI/LO & multiply/divide
+            op::MFHI => {
+                if !FLAT_TEST && *cycles < self.mult_div_ready_cycle {
+                    *cycles = self.mult_div_ready_cycle;
                 }
-                if is_link {
-                    finish_write!(31, link);
+                let rd = instr.rd_u8();
+                if rd != 0 { StepWrite::Reg(rd, self.hi) } else { StepWrite::None }
+            }
+            op::MTHI => {
+                self.hi = self.regs[instr.rs()];
+                StepWrite::None
+            }
+            op::MFLO => {
+                if !FLAT_TEST && *cycles < self.mult_div_ready_cycle {
+                    *cycles = self.mult_div_ready_cycle;
+                }
+                let rd = instr.rd_u8();
+                if rd != 0 { StepWrite::Reg(rd, self.lo) } else { StepWrite::None }
+            }
+            op::MTLO => {
+                self.lo = self.regs[instr.rs()];
+                StepWrite::None
+            }
+            op::MULT => {
+                let rs_val = self.regs[instr.rs()];
+                let a = rs_val as i32 as i64;
+                let b = self.regs[instr.rt()] as i32 as i64;
+                let prod = a.wrapping_mul(b) as u64;
+                self.lo = prod as u32;
+                self.hi = (prod >> 32) as u32;
+                if !FLAT_TEST {
+                    self.mult_div_ready_cycle =
+                        (*cycles).wrapping_add(u64::from(mult_cycles(rs_val)));
+                }
+                StepWrite::None
+            }
+            op::MULTU => {
+                let rs_val = self.regs[instr.rs()];
+                let a = u64::from(rs_val);
+                let b = u64::from(self.regs[instr.rt()]);
+                let prod = a.wrapping_mul(b);
+                self.lo = prod as u32;
+                self.hi = (prod >> 32) as u32;
+                if !FLAT_TEST {
+                    self.mult_div_ready_cycle =
+                        (*cycles).wrapping_add(u64::from(multu_cycles(rs_val)));
+                }
+                StepWrite::None
+            }
+            op::DIV => {
+                let n = self.regs[instr.rs()] as i32;
+                let d = self.regs[instr.rt()] as i32;
+                if d == 0 {
+                    self.hi = n as u32;
+                    self.lo = if n >= 0 { 0xFFFF_FFFF } else { 1 };
+                } else if n == i32::MIN && d == -1 {
+                    self.hi = 0;
+                    self.lo = 0x8000_0000;
                 } else {
-                    finish_no_write!();
+                    self.lo = (n / d) as u32;
+                    self.hi = (n % d) as u32;
                 }
-            }
-
-            // J
-            0x02 => {
-                let target = (self.pc & 0xF000_0000) | ((opcode & 0x03FF_FFFF) << 2);
-                self.next_pc = target;
-                self.in_delay_slot = true;
-                self.branch_taken = true;
-                finish_no_write!();
-            }
-
-            // JAL
-            0x03 => {
-                let target = (self.pc & 0xF000_0000) | ((opcode & 0x03FF_FFFF) << 2);
-                let link = self.pc.wrapping_add(4);
-                self.next_pc = target;
-                self.in_delay_slot = true;
-                self.branch_taken = true;
-                finish_write!(31, link);
-            }
-
-            // BEQ
-            0x04 => {
-                let taken = self.regs[rs] == self.regs[rt];
-                self.in_delay_slot = true;
-                self.branch_taken = taken;
-                if taken {
-                    self.next_pc = self.pc.wrapping_add(imm_sext << 2);
+                if !FLAT_TEST {
+                    self.mult_div_ready_cycle = (*cycles).wrapping_add(36);
                 }
-                finish_no_write!();
+                StepWrite::None
             }
-
-            // BNE
-            0x05 => {
-                let taken = self.regs[rs] != self.regs[rt];
-                self.in_delay_slot = true;
-                self.branch_taken = taken;
-                if taken {
-                    self.next_pc = self.pc.wrapping_add(imm_sext << 2);
-                }
-                finish_no_write!();
-            }
-
-            // BLEZ
-            0x06 => {
-                let taken = (self.regs[rs] as i32) <= 0;
-                self.in_delay_slot = true;
-                self.branch_taken = taken;
-                if taken {
-                    self.next_pc = self.pc.wrapping_add(imm_sext << 2);
-                }
-                finish_no_write!();
-            }
-
-            // BGTZ
-            0x07 => {
-                let taken = (self.regs[rs] as i32) > 0;
-                self.in_delay_slot = true;
-                self.branch_taken = taken;
-                if taken {
-                    self.next_pc = self.pc.wrapping_add(imm_sext << 2);
-                }
-                finish_no_write!();
-            }
-
-            // ADDI (traps on signed overflow)
-            0x08 => {
-                let a = self.regs[rs] as i32;
-                let b = imm_sext as i32;
-                match a.checked_add(b) {
-                    Some(sum) => finish_write!(rt, sum as u32),
-                    None => {
-                        finish_no_write!();
-                        self.raise_exception(Exception::Overflow, cur_pc, in_delay, was_taken, 0);
-                    }
-                }
-            }
-
-            // ADDIU
-            0x09 => {
-                let val = self.regs[rs].wrapping_add(imm_sext);
-                finish_write!(rt, val);
-            }
-
-            // SLTI
-            0x0A => {
-                let val = u32::from((self.regs[rs] as i32) < (imm_sext as i32));
-                finish_write!(rt, val);
-            }
-
-            // SLTIU
-            0x0B => {
-                let val = u32::from(self.regs[rs] < imm_sext);
-                finish_write!(rt, val);
-            }
-
-            // ANDI
-            0x0C => {
-                let val = self.regs[rs] & imm16;
-                finish_write!(rt, val);
-            }
-
-            // ORI
-            0x0D => {
-                let val = self.regs[rs] | imm16;
-                finish_write!(rt, val);
-            }
-
-            // XORI
-            0x0E => {
-                let val = self.regs[rs] ^ imm16;
-                finish_write!(rt, val);
-            }
-
-            // LUI
-            0x0F => {
-                let val = imm16 << 16;
-                finish_write!(rt, val);
-            }
-
-            // COP0 (0x10)
-            0x10 => {
-                if !self.cop0.cop0_usable() && !(rs == 0x00 && rd >= 16) {
-                    finish_no_write!();
-                    self.raise_exception(
-                        Exception::CoprocessorUnusable,
-                        cur_pc,
-                        in_delay,
-                        was_taken,
-                        0,
-                    );
-                    return;
-                }
-                match rs {
-                    // MFC0 (1-instruction load delay)
-                    0x00 => match self.cop0.read(rd as u8) {
-                        Some(val) => finish_load!(rt, val),
-                        None => {
-                            finish_no_write!();
-                            self.raise_exception(
-                                Exception::ReservedInstruction,
-                                cur_pc,
-                                in_delay,
-                                was_taken,
-                                0,
-                            );
-                        }
-                    },
-                    // MTC0
-                    0x04 => {
-                        let val = self.regs[rt];
-                        self.cop0.write(rd as u8, val);
-                        finish_no_write!();
-                    }
-                    // COP0 command (`bit 25 == 1`)
-                    0x10..=0x1F => {
-                        let funct = opcode & 0x3F;
-                        if funct == 0x10 {
-                            // RFE
-                            self.cop0.rfe();
-                            finish_no_write!();
-                        } else {
-                            finish_no_write!();
-                            self.raise_exception(
-                                Exception::ReservedInstruction,
-                                cur_pc,
-                                in_delay,
-                                was_taken,
-                                0,
-                            );
-                        }
-                    }
-                    _ => {
-                        finish_no_write!();
-                        self.raise_exception(
-                            Exception::ReservedInstruction,
-                            cur_pc,
-                            in_delay,
-                            was_taken,
-                            0,
-                        );
-                    }
-                }
-            }
-
-            // COP1 (0x11) and COP3 (0x13) - absent on PS1
-            0x11 | 0x13 => {
-                let cop_num = (primary & 3) as u8;
-                finish_no_write!();
-                self.raise_exception(
-                    Exception::CoprocessorUnusable,
-                    cur_pc,
-                    in_delay,
-                    was_taken,
-                    cop_num,
-                );
-            }
-
-            // COP2 (0x12 - GTE)
-            0x12 => {
-                if !self.cop0.cop2_usable() {
-                    finish_no_write!();
-                    self.raise_exception(
-                        Exception::CoprocessorUnusable,
-                        cur_pc,
-                        in_delay,
-                        was_taken,
-                        2,
-                    );
-                    return;
-                }
-                if (opcode & (1 << 25)) != 0 {
-                    let gte_cycles = bus.cop2_command(opcode);
-                    if !FLAT_TEST && gte_cycles > 1 {
-                        self.cycles = self.cycles.wrapping_add(u64::from(gte_cycles - 1));
-                    }
-                    finish_no_write!();
+            op::DIVU => {
+                let n = self.regs[instr.rs()];
+                let d = self.regs[instr.rt()];
+                if let Some(q) = n.checked_div(d) {
+                    self.lo = q;
+                    self.hi = n % d;
                 } else {
-                    match rs {
-                        // MFC2 (load delay)
-                        0x00 => {
-                            let val = bus.cop2_read_data(rd as u8);
-                            finish_load!(rt, val);
-                        }
-                        // CFC2 (load delay)
-                        0x02 => {
-                            let val = bus.cop2_read_ctrl(rd as u8);
-                            finish_load!(rt, val);
-                        }
-                        // MTC2
-                        0x04 => {
-                            let val = self.regs[rt];
-                            bus.cop2_write_data(rd as u8, val);
-                            finish_no_write!();
-                        }
-                        // CTC2
-                        0x06 => {
-                            let val = self.regs[rt];
-                            bus.cop2_write_ctrl(rd as u8, val);
-                            finish_no_write!();
-                        }
-                        _ => {
-                            finish_no_write!();
-                            self.raise_exception(
-                                Exception::ReservedInstruction,
-                                cur_pc,
-                                in_delay,
-                                was_taken,
-                                0,
-                            );
-                        }
+                    self.hi = n;
+                    self.lo = 0xFFFF_FFFF;
+                }
+                if !FLAT_TEST {
+                    self.mult_div_ready_cycle = (*cycles).wrapping_add(36);
+                }
+                StepWrite::None
+            }
+
+            // R-type ALU
+            op::ADD => {
+                match (self.regs[instr.rs()] as i32).checked_add(self.regs[instr.rt()] as i32) {
+                    Some(sum) => {
+                        let rd = instr.rd_u8();
+                        if rd != 0 { StepWrite::Reg(rd, sum as u32) } else { StepWrite::None }
                     }
+                    None => trap_exception!(Exception::Overflow, 0),
                 }
             }
-
-            // LB
-            0x20 => {
-                let addr = self.regs[rs].wrapping_add(imm_sext);
-                if !FLAT_TEST && self.cop0.in_user_mode() && addr >= 0x8000_0000 {
-                    self.cop0.bad_vaddr = addr;
-                    finish_no_write!();
-                    self.raise_exception(
-                        Exception::AddressErrorLoad,
-                        cur_pc,
-                        in_delay,
-                        was_taken,
-                        0,
-                    );
-                    return;
+            op::ADDU => StepWrite::Reg(
+                instr.rd_u8(),
+                self.regs[instr.rs()].wrapping_add(self.regs[instr.rt()]),
+            ),
+            op::SUB => {
+                match (self.regs[instr.rs()] as i32).checked_sub(self.regs[instr.rt()] as i32) {
+                    Some(diff) => {
+                        let rd = instr.rd_u8();
+                        if rd != 0 { StepWrite::Reg(rd, diff as u32) } else { StepWrite::None }
+                    }
+                    None => trap_exception!(Exception::Overflow, 0),
                 }
-                let val = self.data_read8::<B, FLAT_TEST>(bus, addr) as i8 as i32 as u32;
-                finish_load!(rt, val);
             }
+            op::SUBU => StepWrite::Reg(
+                instr.rd_u8(),
+                self.regs[instr.rs()].wrapping_sub(self.regs[instr.rt()]),
+            ),
+            op::AND => StepWrite::Reg(instr.rd_u8(), self.regs[instr.rs()] & self.regs[instr.rt()]),
+            op::OR => StepWrite::Reg(instr.rd_u8(), self.regs[instr.rs()] | self.regs[instr.rt()]),
+            op::XOR => StepWrite::Reg(instr.rd_u8(), self.regs[instr.rs()] ^ self.regs[instr.rt()]),
+            op::NOR => {
+                StepWrite::Reg(instr.rd_u8(), !(self.regs[instr.rs()] | self.regs[instr.rt()]))
+            }
+            op::SLT => StepWrite::Reg(
+                instr.rd_u8(),
+                u32::from((self.regs[instr.rs()] as i32) < (self.regs[instr.rt()] as i32)),
+            ),
+            op::SLTU => StepWrite::Reg(
+                instr.rd_u8(),
+                u32::from(self.regs[instr.rs()] < self.regs[instr.rt()]),
+            ),
 
-            // LH
-            0x21 => {
-                let addr = self.regs[rs].wrapping_add(imm_sext);
-                if (addr & 1) != 0
-                    || (!FLAT_TEST && self.cop0.in_user_mode() && addr >= 0x8000_0000)
+            // I-type ALU
+            op::ADDI => match (self.regs[instr.rs()] as i32).checked_add(instr.imm() as i32) {
+                Some(sum) => {
+                    let rt = instr.rt_u8();
+                    if rt != 0 { StepWrite::Reg(rt, sum as u32) } else { StepWrite::None }
+                }
+                None => trap_exception!(Exception::Overflow, 0),
+            },
+            op::ADDIU => {
+                StepWrite::Reg(instr.rt_u8(), self.regs[instr.rs()].wrapping_add(instr.imm()))
+            }
+            op::SLTI => StepWrite::Reg(
+                instr.rt_u8(),
+                u32::from((self.regs[instr.rs()] as i32) < (instr.imm() as i32)),
+            ),
+            op::SLTIU => {
+                StepWrite::Reg(instr.rt_u8(), u32::from(self.regs[instr.rs()] < instr.imm()))
+            }
+            op::ANDI => StepWrite::Reg(instr.rt_u8(), self.regs[instr.rs()] & instr.imm()),
+            op::ORI => StepWrite::Reg(instr.rt_u8(), self.regs[instr.rs()] | instr.imm()),
+            op::XORI => StepWrite::Reg(instr.rt_u8(), self.regs[instr.rs()] ^ instr.imm()),
+            op::LUI => StepWrite::Reg(instr.rt_u8(), instr.imm()),
+
+            // Loads
+            op::LB => {
+                let addr = self.regs[instr.rs()].wrapping_add(instr.imm());
+                if !FLAT_TEST
+                    && (*flags & FLAG_SLOW) != 0
+                    && self.cop0.in_user_mode()
+                    && addr >= 0x8000_0000
                 {
                     self.cop0.bad_vaddr = addr;
-                    finish_no_write!();
-                    self.raise_exception(
-                        Exception::AddressErrorLoad,
-                        cur_pc,
-                        in_delay,
-                        was_taken,
-                        ((opcode >> 26) & 3) as u8,
-                    );
-                    return;
+                    trap_exception!(Exception::AddressErrorLoad, 0);
                 }
-                let val = self.data_read16::<B, FLAT_TEST>(bus, addr) as i16 as i32 as u32;
-                finish_load!(rt, val);
+                let val =
+                    self.read8_exec::<B, FLAT_TEST>(bus, target_cycle, addr, cycles, limit, flags)
+                        as i8 as i32 as u32;
+                StepWrite::Load(instr.rt_u8(), val)
             }
-
-            // LWL (merges into pending load of same register `rt`)
-            0x22 => {
-                let addr = self.regs[rs].wrapping_add(imm_sext);
-                if !FLAT_TEST && self.cop0.in_user_mode() && addr >= 0x8000_0000 {
+            op::LH => {
+                let addr = self.regs[instr.rs()].wrapping_add(instr.imm());
+                if (addr & 1) != 0
+                    || (!FLAT_TEST
+                        && (*flags & FLAG_SLOW) != 0
+                        && self.cop0.in_user_mode()
+                        && addr >= 0x8000_0000)
+                {
                     self.cop0.bad_vaddr = addr;
-                    finish_no_write!();
-                    self.raise_exception(
-                        Exception::AddressErrorLoad,
-                        cur_pc,
-                        in_delay,
-                        was_taken,
-                        0,
-                    );
-                    return;
+                    trap_exception!(Exception::AddressErrorLoad, 1);
                 }
-                let cur_val = if pending_load.0 as usize == rt && rt != 0 {
-                    pending_load.1
+                let val =
+                    self.read16_exec::<B, FLAT_TEST>(bus, target_cycle, addr, cycles, limit, flags)
+                        as i16 as i32 as u32;
+                StepWrite::Load(instr.rt_u8(), val)
+            }
+            op::LWL => {
+                let addr = self.regs[instr.rs()].wrapping_add(instr.imm());
+                if !FLAT_TEST
+                    && (*flags & FLAG_SLOW) != 0
+                    && self.cop0.in_user_mode()
+                    && addr >= 0x8000_0000
+                {
+                    self.cop0.bad_vaddr = addr;
+                    trap_exception!(Exception::AddressErrorLoad, 0);
+                }
+                let rt_u8 = instr.rt_u8();
+                let cur_val = if (pending_load >> 32) as u8 == rt_u8 && rt_u8 != 0 {
+                    pending_load as u32
                 } else {
-                    self.regs[rt]
+                    self.regs[rt_u8 as usize]
                 };
                 let aligned = addr & !3;
-                let mem = self.data_read32::<B, FLAT_TEST>(bus, aligned);
+                let mem = self.read32_exec::<B, FLAT_TEST>(
+                    bus,
+                    target_cycle,
+                    aligned,
+                    cycles,
+                    limit,
+                    flags,
+                );
                 let merged = match addr & 3 {
                     0 => (cur_val & 0x00FF_FFFF) | (mem << 24),
                     1 => (cur_val & 0x0000_FFFF) | (mem << 16),
                     2 => (cur_val & 0x0000_00FF) | (mem << 8),
                     _ => mem,
                 };
-                finish_load!(rt, merged);
+                StepWrite::Load(rt_u8, merged)
             }
-
-            // LW
-            0x23 => {
-                let addr = self.regs[rs].wrapping_add(imm_sext);
+            op::LW => {
+                let addr = self.regs[instr.rs()].wrapping_add(instr.imm());
                 if (addr & 3) != 0
-                    || (!FLAT_TEST && self.cop0.in_user_mode() && addr >= 0x8000_0000)
+                    || (!FLAT_TEST
+                        && (*flags & FLAG_SLOW) != 0
+                        && self.cop0.in_user_mode()
+                        && addr >= 0x8000_0000)
                 {
                     self.cop0.bad_vaddr = addr;
-                    finish_no_write!();
-                    self.raise_exception(
-                        Exception::AddressErrorLoad,
-                        cur_pc,
-                        in_delay,
-                        was_taken,
-                        ((opcode >> 26) & 3) as u8,
-                    );
-                    return;
+                    trap_exception!(Exception::AddressErrorLoad, 3);
                 }
-                let val = self.data_read32::<B, FLAT_TEST>(bus, addr);
-                finish_load!(rt, val);
+                let val =
+                    self.read32_exec::<B, FLAT_TEST>(bus, target_cycle, addr, cycles, limit, flags);
+                StepWrite::Load(instr.rt_u8(), val)
             }
-
-            // LBU
-            0x24 => {
-                let addr = self.regs[rs].wrapping_add(imm_sext);
-                if !FLAT_TEST && self.cop0.in_user_mode() && addr >= 0x8000_0000 {
+            op::LBU => {
+                let addr = self.regs[instr.rs()].wrapping_add(instr.imm());
+                if !FLAT_TEST
+                    && (*flags & FLAG_SLOW) != 0
+                    && self.cop0.in_user_mode()
+                    && addr >= 0x8000_0000
+                {
                     self.cop0.bad_vaddr = addr;
-                    finish_no_write!();
-                    self.raise_exception(
-                        Exception::AddressErrorLoad,
-                        cur_pc,
-                        in_delay,
-                        was_taken,
-                        0,
-                    );
-                    return;
+                    trap_exception!(Exception::AddressErrorLoad, 0);
                 }
-                let val = u32::from(self.data_read8::<B, FLAT_TEST>(bus, addr));
-                finish_load!(rt, val);
+                let val = u32::from(self.read8_exec::<B, FLAT_TEST>(
+                    bus,
+                    target_cycle,
+                    addr,
+                    cycles,
+                    limit,
+                    flags,
+                ));
+                StepWrite::Load(instr.rt_u8(), val)
             }
-
-            // LHU
-            0x25 => {
-                let addr = self.regs[rs].wrapping_add(imm_sext);
+            op::LHU => {
+                let addr = self.regs[instr.rs()].wrapping_add(instr.imm());
                 if (addr & 1) != 0
-                    || (!FLAT_TEST && self.cop0.in_user_mode() && addr >= 0x8000_0000)
+                    || (!FLAT_TEST
+                        && (*flags & FLAG_SLOW) != 0
+                        && self.cop0.in_user_mode()
+                        && addr >= 0x8000_0000)
                 {
                     self.cop0.bad_vaddr = addr;
-                    finish_no_write!();
-                    self.raise_exception(
-                        Exception::AddressErrorLoad,
-                        cur_pc,
-                        in_delay,
-                        was_taken,
-                        ((opcode >> 26) & 3) as u8,
-                    );
-                    return;
+                    trap_exception!(Exception::AddressErrorLoad, 1);
                 }
-                let val = u32::from(self.data_read16::<B, FLAT_TEST>(bus, addr));
-                finish_load!(rt, val);
+                let val = u32::from(self.read16_exec::<B, FLAT_TEST>(
+                    bus,
+                    target_cycle,
+                    addr,
+                    cycles,
+                    limit,
+                    flags,
+                ));
+                StepWrite::Load(instr.rt_u8(), val)
             }
-
-            // LWR (merges into pending load of same register `rt`)
-            0x26 => {
-                let addr = self.regs[rs].wrapping_add(imm_sext);
-                if !FLAT_TEST && self.cop0.in_user_mode() && addr >= 0x8000_0000 {
+            op::LWR => {
+                let addr = self.regs[instr.rs()].wrapping_add(instr.imm());
+                if !FLAT_TEST
+                    && (*flags & FLAG_SLOW) != 0
+                    && self.cop0.in_user_mode()
+                    && addr >= 0x8000_0000
+                {
                     self.cop0.bad_vaddr = addr;
-                    finish_no_write!();
-                    self.raise_exception(
-                        Exception::AddressErrorLoad,
-                        cur_pc,
-                        in_delay,
-                        was_taken,
-                        0,
-                    );
-                    return;
+                    trap_exception!(Exception::AddressErrorLoad, 0);
                 }
-                let cur_val = if pending_load.0 as usize == rt && rt != 0 {
-                    pending_load.1
+                let rt_u8 = instr.rt_u8();
+                let cur_val = if (pending_load >> 32) as u8 == rt_u8 && rt_u8 != 0 {
+                    pending_load as u32
                 } else {
-                    self.regs[rt]
+                    self.regs[rt_u8 as usize]
                 };
                 let aligned = addr & !3;
-                let mem = self.data_read32::<B, FLAT_TEST>(bus, aligned);
+                let mem = self.read32_exec::<B, FLAT_TEST>(
+                    bus,
+                    target_cycle,
+                    aligned,
+                    cycles,
+                    limit,
+                    flags,
+                );
                 let merged = match addr & 3 {
                     0 => mem,
                     1 => (cur_val & 0xFF00_0000) | (mem >> 8),
                     2 => (cur_val & 0xFFFF_0000) | (mem >> 16),
                     _ => (cur_val & 0xFFFF_FF00) | (mem >> 24),
                 };
-                finish_load!(rt, merged);
+                StepWrite::Load(rt_u8, merged)
             }
 
-            // SB
-            0x28 => {
-                let addr = self.regs[rs].wrapping_add(imm_sext);
-                if !FLAT_TEST && self.cop0.in_user_mode() && addr >= 0x8000_0000 {
-                    self.cop0.bad_vaddr = addr;
-                    finish_no_write!();
-                    self.raise_exception(
-                        Exception::AddressErrorStore,
-                        cur_pc,
-                        in_delay,
-                        was_taken,
-                        0,
-                    );
-                    return;
-                }
-                let val = self.regs[rt] as u8;
-                self.data_write8::<B, FLAT_TEST>(bus, addr, val);
-                finish_no_write!();
-            }
-
-            // SH
-            0x29 => {
-                let addr = self.regs[rs].wrapping_add(imm_sext);
-                if (addr & 1) != 0
-                    || (!FLAT_TEST && self.cop0.in_user_mode() && addr >= 0x8000_0000)
+            // Stores
+            op::SB => {
+                let addr = self.regs[instr.rs()].wrapping_add(instr.imm());
+                if !FLAT_TEST
+                    && (*flags & FLAG_SLOW) != 0
+                    && self.cop0.in_user_mode()
+                    && addr >= 0x8000_0000
                 {
                     self.cop0.bad_vaddr = addr;
-                    finish_no_write!();
-                    self.raise_exception(
-                        Exception::AddressErrorStore,
-                        cur_pc,
-                        in_delay,
-                        was_taken,
-                        ((opcode >> 26) & 3) as u8,
-                    );
-                    return;
+                    trap_exception!(Exception::AddressErrorStore, 0);
                 }
-                let val = self.regs[rt] as u16;
-                self.data_write16::<B, FLAT_TEST>(bus, addr, val);
-                finish_no_write!();
+                let val = self.regs[instr.rt()] as u8;
+                self.write8_exec::<B, FLAT_TEST>(
+                    bus,
+                    target_cycle,
+                    addr,
+                    val,
+                    cycles,
+                    limit,
+                    flags,
+                );
+                StepWrite::None
             }
-
-            // SWL
-            0x2A => {
-                let addr = self.regs[rs].wrapping_add(imm_sext);
-                if !FLAT_TEST && self.cop0.in_user_mode() && addr >= 0x8000_0000 {
+            op::SH => {
+                let addr = self.regs[instr.rs()].wrapping_add(instr.imm());
+                if (addr & 1) != 0
+                    || (!FLAT_TEST
+                        && (*flags & FLAG_SLOW) != 0
+                        && self.cop0.in_user_mode()
+                        && addr >= 0x8000_0000)
+                {
                     self.cop0.bad_vaddr = addr;
-                    finish_no_write!();
-                    self.raise_exception(
-                        Exception::AddressErrorStore,
-                        cur_pc,
-                        in_delay,
-                        was_taken,
-                        0,
-                    );
-                    return;
+                    trap_exception!(Exception::AddressErrorStore, 1);
+                }
+                let val = self.regs[instr.rt()] as u16;
+                self.write16_exec::<B, FLAT_TEST>(
+                    bus,
+                    target_cycle,
+                    addr,
+                    val,
+                    cycles,
+                    limit,
+                    flags,
+                );
+                StepWrite::None
+            }
+            op::SWL => {
+                let addr = self.regs[instr.rs()].wrapping_add(instr.imm());
+                if !FLAT_TEST
+                    && (*flags & FLAG_SLOW) != 0
+                    && self.cop0.in_user_mode()
+                    && addr >= 0x8000_0000
+                {
+                    self.cop0.bad_vaddr = addr;
+                    trap_exception!(Exception::AddressErrorStore, 0);
                 }
                 let aligned = addr & !3;
-                let cur_mem = self.data_read32::<B, FLAT_TEST>(bus, aligned);
-                let reg_val = self.regs[rt];
+                let cur_mem = self.read32_exec::<B, FLAT_TEST>(
+                    bus,
+                    target_cycle,
+                    aligned,
+                    cycles,
+                    limit,
+                    flags,
+                );
+                let reg_val = self.regs[instr.rt()];
                 let merged = match addr & 3 {
                     0 => (cur_mem & 0xFFFF_FF00) | (reg_val >> 24),
                     1 => (cur_mem & 0xFFFF_0000) | (reg_val >> 16),
                     2 => (cur_mem & 0xFF00_0000) | (reg_val >> 8),
                     _ => reg_val,
                 };
-                self.data_write32::<B, FLAT_TEST>(bus, aligned, merged);
-                finish_no_write!();
+                self.write32_exec::<B, FLAT_TEST>(
+                    bus,
+                    target_cycle,
+                    aligned,
+                    merged,
+                    cycles,
+                    limit,
+                    flags,
+                );
+                StepWrite::None
             }
-
-            // SW
-            0x2B => {
-                let addr = self.regs[rs].wrapping_add(imm_sext);
+            op::SW => {
+                let addr = self.regs[instr.rs()].wrapping_add(instr.imm());
                 if (addr & 3) != 0
-                    || (!FLAT_TEST && self.cop0.in_user_mode() && addr >= 0x8000_0000)
+                    || (!FLAT_TEST
+                        && (*flags & FLAG_SLOW) != 0
+                        && self.cop0.in_user_mode()
+                        && addr >= 0x8000_0000)
                 {
                     self.cop0.bad_vaddr = addr;
-                    finish_no_write!();
-                    self.raise_exception(
-                        Exception::AddressErrorStore,
-                        cur_pc,
-                        in_delay,
-                        was_taken,
-                        ((opcode >> 26) & 3) as u8,
-                    );
-                    return;
+                    trap_exception!(Exception::AddressErrorStore, 3);
                 }
-                let val = self.regs[rt];
-                self.data_write32::<B, FLAT_TEST>(bus, addr, val);
-                finish_no_write!();
+                let val = self.regs[instr.rt()];
+                self.write32_exec::<B, FLAT_TEST>(
+                    bus,
+                    target_cycle,
+                    addr,
+                    val,
+                    cycles,
+                    limit,
+                    flags,
+                );
+                StepWrite::None
             }
-
-            // SWR
-            0x2E => {
-                let addr = self.regs[rs].wrapping_add(imm_sext);
-                if !FLAT_TEST && self.cop0.in_user_mode() && addr >= 0x8000_0000 {
+            op::SWR => {
+                let addr = self.regs[instr.rs()].wrapping_add(instr.imm());
+                if !FLAT_TEST
+                    && (*flags & FLAG_SLOW) != 0
+                    && self.cop0.in_user_mode()
+                    && addr >= 0x8000_0000
+                {
                     self.cop0.bad_vaddr = addr;
-                    finish_no_write!();
-                    self.raise_exception(
-                        Exception::AddressErrorStore,
-                        cur_pc,
-                        in_delay,
-                        was_taken,
-                        0,
-                    );
-                    return;
+                    trap_exception!(Exception::AddressErrorStore, 0);
                 }
                 let aligned = addr & !3;
-                let cur_mem = self.data_read32::<B, FLAT_TEST>(bus, aligned);
-                let reg_val = self.regs[rt];
+                let cur_mem = self.read32_exec::<B, FLAT_TEST>(
+                    bus,
+                    target_cycle,
+                    aligned,
+                    cycles,
+                    limit,
+                    flags,
+                );
+                let reg_val = self.regs[instr.rt()];
                 let merged = match addr & 3 {
                     0 => reg_val,
                     1 => (cur_mem & 0x0000_00FF) | (reg_val << 8),
                     2 => (cur_mem & 0x0000_FFFF) | (reg_val << 16),
                     _ => (cur_mem & 0x00FF_FFFF) | (reg_val << 24),
                 };
-                self.data_write32::<B, FLAT_TEST>(bus, aligned, merged);
-                finish_no_write!();
-            }
-
-            // LWC0, LWC1, LWC3 (not supported -> CpU)
-            0x30 | 0x31 | 0x33 => {
-                let cop_num = (primary & 3) as u8;
-                finish_no_write!();
-                self.raise_exception(
-                    Exception::CoprocessorUnusable,
-                    cur_pc,
-                    in_delay,
-                    was_taken,
-                    cop_num,
+                self.write32_exec::<B, FLAT_TEST>(
+                    bus,
+                    target_cycle,
+                    aligned,
+                    merged,
+                    cycles,
+                    limit,
+                    flags,
                 );
+                StepWrite::None
             }
 
-            // LWC2 (load word directly into GTE data register `rt`)
-            0x32 => {
-                if !self.cop0.cop2_usable() {
-                    finish_no_write!();
-                    self.raise_exception(
-                        Exception::CoprocessorUnusable,
-                        cur_pc,
-                        in_delay,
-                        was_taken,
-                        2,
-                    );
-                    return;
+            // System & COP0
+            op::SYSCALL => trap_exception!(Exception::Syscall, 0),
+            op::BREAK => {
+                commit_pending_now!();
+                if !FLAT_TEST && (0xBFC0_0000..0xBFC8_0000).contains(&cur_pc) {
+                    self.pc = *pc;
+                    self.next_pc = *next_pc;
+                    self.cycles = *cycles;
+                    self.in_delay_slot = false;
+                    self.branch_taken = false;
+                    self.load_delay = (0, 0);
+                    let mut out_limit = *limit;
+                    let mut out_flags = *flags;
+                    if self.try_bios_trap_slow(
+                        bus,
+                        target_cycle,
+                        instr.imm(),
+                        &mut out_limit,
+                        &mut out_flags,
+                    ) {
+                        *pc = self.pc;
+                        *next_pc = self.next_pc;
+                        *cycles = self.cycles;
+                        *load_delay = pack_load_delay(self.load_delay.0, self.load_delay.1);
+                        *limit = out_limit;
+                        *flags = out_flags;
+                        return;
+                    }
                 }
-                let addr = self.regs[rs].wrapping_add(imm_sext);
-                if !FLAT_TEST
-                    && ((addr & 3) != 0 || (self.cop0.in_user_mode() && addr >= 0x8000_0000))
-                {
-                    self.cop0.bad_vaddr = addr;
-                    finish_no_write!();
-                    self.raise_exception(
-                        Exception::AddressErrorLoad,
-                        cur_pc,
-                        in_delay,
-                        was_taken,
-                        0,
-                    );
-                    return;
-                }
-                let val = self.data_read32::<B, FLAT_TEST>(bus, addr);
-                bus.cop2_write_data(rt as u8, val);
-                finish_no_write!();
-            }
-
-            // SWC0, SWC1, SWC3 (not supported -> CpU)
-            0x38 | 0x39 | 0x3B => {
-                let cop_num = (primary & 3) as u8;
-                finish_no_write!();
-                self.raise_exception(
-                    Exception::CoprocessorUnusable,
+                self.pc = *pc;
+                self.next_pc = *next_pc;
+                self.cycles = *cycles;
+                self.in_delay_slot = false;
+                self.branch_taken = false;
+                self.load_delay = (0, 0);
+                let mut out_flags = *flags;
+                self.raise_exception_slow(
+                    Exception::Breakpoint,
                     cur_pc,
-                    in_delay,
-                    was_taken,
-                    cop_num,
-                );
-            }
-
-            // SWC2 (store GTE data register `rt` to memory)
-            0x3A => {
-                if !self.cop0.cop2_usable() {
-                    finish_no_write!();
-                    self.raise_exception(
-                        Exception::CoprocessorUnusable,
-                        cur_pc,
-                        in_delay,
-                        was_taken,
-                        2,
-                    );
-                    return;
-                }
-                let addr = self.regs[rs].wrapping_add(imm_sext);
-                if !FLAT_TEST
-                    && ((addr & 3) != 0 || (self.cop0.in_user_mode() && addr >= 0x8000_0000))
-                {
-                    self.cop0.bad_vaddr = addr;
-                    finish_no_write!();
-                    self.raise_exception(
-                        Exception::AddressErrorStore,
-                        cur_pc,
-                        in_delay,
-                        was_taken,
-                        0,
-                    );
-                    return;
-                }
-                let val = bus.cop2_read_data(rt as u8);
-                self.data_write32::<B, FLAT_TEST>(bus, addr, val);
-                finish_no_write!();
-            }
-
-            // All other primary opcodes trigger Reserved Instruction.
-            _ => {
-                finish_no_write!();
-                self.raise_exception(
-                    Exception::ReservedInstruction,
-                    cur_pc,
-                    in_delay,
-                    was_taken,
+                    prev_delay,
                     0,
+                    &mut out_flags,
                 );
+                *pc = self.pc;
+                *next_pc = self.next_pc;
+                *flags = out_flags;
+                return;
+            }
+            op::MFC0 => {
+                let rd = instr.rd_u8();
+                if !self.cop0.cop0_usable() && rd < 16 {
+                    trap_exception!(Exception::CoprocessorUnusable, 0);
+                }
+                match self.cop0.read(rd) {
+                    Some(val) => StepWrite::Load(instr.rt_u8(), val),
+                    None => trap_exception!(Exception::ReservedInstruction, 0),
+                }
+            }
+            op::MTC0 => {
+                if !self.cop0.cop0_usable() {
+                    trap_exception!(Exception::CoprocessorUnusable, 0);
+                }
+                let val = self.regs[instr.rt()];
+                self.cop0.write(instr.rd_u8(), val);
+                if !FLAT_TEST {
+                    let irq_ready = self.cop0.interrupt_ready();
+                    let irq_dirty = (*flags & FLAG_IRQ_DIRTY) != 0;
+                    *flags = self.rebuild_flags(*flags, irq_ready, irq_dirty);
+                }
+                StepWrite::None
+            }
+            op::RFE => {
+                if !self.cop0.cop0_usable() {
+                    trap_exception!(Exception::CoprocessorUnusable, 0);
+                }
+                self.cop0.rfe();
+                if !FLAT_TEST {
+                    let irq_ready = self.cop0.interrupt_ready();
+                    let irq_dirty = (*flags & FLAG_IRQ_DIRTY) != 0;
+                    *flags = self.rebuild_flags(*flags, irq_ready, irq_dirty);
+                }
+                StepWrite::None
+            }
+            op::COP0_RESERVED => {
+                if !self.cop0.cop0_usable() {
+                    trap_exception!(Exception::CoprocessorUnusable, 0);
+                }
+                trap_exception!(Exception::ReservedInstruction, 0);
+            }
+
+            // COP2 (GTE)
+            op::COP2_CMD => {
+                if !self.cop0.cop2_usable() {
+                    trap_exception!(Exception::CoprocessorUnusable, 2);
+                }
+                let gte_cycles = bus.cop2_command(instr.imm());
+                if !FLAT_TEST && gte_cycles > 1 {
+                    *cycles = (*cycles).wrapping_add(u64::from(gte_cycles - 1));
+                }
+                StepWrite::None
+            }
+            op::MFC2 => {
+                if !self.cop0.cop2_usable() {
+                    trap_exception!(Exception::CoprocessorUnusable, 2);
+                }
+                let val = bus.cop2_read_data(instr.rd_u8());
+                StepWrite::Load(instr.rt_u8(), val)
+            }
+            op::CFC2 => {
+                if !self.cop0.cop2_usable() {
+                    trap_exception!(Exception::CoprocessorUnusable, 2);
+                }
+                let val = bus.cop2_read_ctrl(instr.rd_u8());
+                StepWrite::Load(instr.rt_u8(), val)
+            }
+            op::MTC2 => {
+                if !self.cop0.cop2_usable() {
+                    trap_exception!(Exception::CoprocessorUnusable, 2);
+                }
+                let val = self.regs[instr.rt()];
+                bus.cop2_write_data(instr.rd_u8(), val);
+                StepWrite::None
+            }
+            op::CTC2 => {
+                if !self.cop0.cop2_usable() {
+                    trap_exception!(Exception::CoprocessorUnusable, 2);
+                }
+                let val = self.regs[instr.rt()];
+                bus.cop2_write_ctrl(instr.rd_u8(), val);
+                StepWrite::None
+            }
+            op::COP2_RESERVED => {
+                if !self.cop0.cop2_usable() {
+                    trap_exception!(Exception::CoprocessorUnusable, 2);
+                }
+                trap_exception!(Exception::ReservedInstruction, 0);
+            }
+            op::LWC2 => {
+                if !self.cop0.cop2_usable() {
+                    trap_exception!(Exception::CoprocessorUnusable, 2);
+                }
+                let addr = self.regs[instr.rs()].wrapping_add(instr.imm());
+                if !FLAT_TEST
+                    && ((addr & 3) != 0
+                        || ((*flags & FLAG_SLOW) != 0
+                            && self.cop0.in_user_mode()
+                            && addr >= 0x8000_0000))
+                {
+                    self.cop0.bad_vaddr = addr;
+                    trap_exception!(Exception::AddressErrorLoad, 0);
+                }
+                let val =
+                    self.read32_exec::<B, FLAT_TEST>(bus, target_cycle, addr, cycles, limit, flags);
+                bus.cop2_write_data(instr.rt_u8(), val);
+                StepWrite::None
+            }
+            op::SWC2 => {
+                if !self.cop0.cop2_usable() {
+                    trap_exception!(Exception::CoprocessorUnusable, 2);
+                }
+                let addr = self.regs[instr.rs()].wrapping_add(instr.imm());
+                if !FLAT_TEST
+                    && ((addr & 3) != 0
+                        || ((*flags & FLAG_SLOW) != 0
+                            && self.cop0.in_user_mode()
+                            && addr >= 0x8000_0000))
+                {
+                    self.cop0.bad_vaddr = addr;
+                    trap_exception!(Exception::AddressErrorStore, 0);
+                }
+                let val = bus.cop2_read_data(instr.rt_u8());
+                self.write32_exec::<B, FLAT_TEST>(
+                    bus,
+                    target_cycle,
+                    addr,
+                    val,
+                    cycles,
+                    limit,
+                    flags,
+                );
+                StepWrite::None
+            }
+
+            op::COP_UNUSABLE => trap_exception!(Exception::CoprocessorUnusable, instr.rd_u8()),
+            _ => trap_exception!(Exception::ReservedInstruction, 0),
+        };
+
+        // Shared writeback / load-delay epilogue keeps the match arms tiny.
+        let preg = (pending_load >> 32) as u8;
+        match outcome {
+            StepWrite::Reg(dst, val) => {
+                if preg != 0 {
+                    self.regs[(preg & 31) as usize] = pending_load as u32;
+                }
+                self.regs[(dst & 31) as usize] = val;
+            }
+            StepWrite::None => {
+                if preg != 0 {
+                    self.regs[(preg & 31) as usize] = pending_load as u32;
+                }
+            }
+            StepWrite::Load(dst, val) => {
+                if preg != 0 && preg != dst {
+                    self.regs[(preg & 31) as usize] = pending_load as u32;
+                }
+                if dst != 0 {
+                    *load_delay = pack_load_delay(dst, val);
+                }
             }
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_bios_trap_slow<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        target_cycle: u64,
+        code: u32,
+        limit: &mut u64,
+        flags: &mut u32,
+    ) -> bool {
+        if bus.on_bios_trap(self, code) {
+            let delay_bits = u32::from(self.in_delay_slot) | (u32::from(self.branch_taken) << 1);
+            *limit = target_cycle.min(bus.next_event());
+            *flags = delay_bits | FLAG_IRQ_DIRTY | FLAG_SLOW;
+            return true;
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn raise_exception_slow(
+        &mut self,
+        exc: Exception,
+        fault_pc: u32,
+        prev_delay: u32,
+        cop_num: u8,
+        flags: &mut u32,
+    ) {
+        self.raise_exception(
+            exc,
+            fault_pc,
+            (prev_delay & FLAG_IN_DELAY) != 0,
+            (prev_delay & FLAG_BRANCH_TAKEN) != 0,
+            cop_num,
+        );
+        let irq_ready = self.cop0.interrupt_ready();
+        let irq_dirty = (*flags & FLAG_IRQ_DIRTY) != 0;
+        *flags = self.rebuild_flags(0, irq_ready, irq_dirty);
     }
 
     #[inline(always)]
     fn commit_load_delay(&mut self) {
         if self.load_delay.0 != 0 {
-            self.regs[self.load_delay.0 as usize] = self.load_delay.1;
+            self.regs[(self.load_delay.0 & 31) as usize] = self.load_delay.1;
             self.load_delay = (0, 0);
         }
     }
 
     #[inline(always)]
-    fn data_read8<B: Bus, const FLAT_TEST: bool>(&mut self, bus: &mut B, vaddr: u32) -> u8 {
+    #[allow(clippy::too_many_arguments)]
+    fn read8_exec<B: Bus, const FLAT_TEST: bool>(
+        &mut self,
+        bus: &mut B,
+        target_cycle: u64,
+        vaddr: u32,
+        cycles: &mut u64,
+        limit: &mut u64,
+        flags: &mut u32,
+    ) -> u8 {
         if FLAT_TEST {
             return bus.read8(vaddr);
         }
         let phys = virt_to_phys(vaddr);
+        if (*flags & FLAG_SLOW) == 0 {
+            if phys < 0x0080_0000 {
+                *cycles = (*cycles).wrapping_add(4);
+                return bus.read8(phys);
+            }
+            if (0x1F80_0000..0x1F80_0400).contains(&phys) {
+                return bus.read8(phys);
+            }
+        }
+        self.cycles = *cycles;
+        let mut out_limit = *limit;
+        let mut out_flags = *flags;
+        let val =
+            self.data_read8_slow(bus, vaddr, phys, target_cycle, &mut out_limit, &mut out_flags);
+        *cycles = self.cycles;
+        *limit = out_limit;
+        *flags = out_flags;
+        val
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn read16_exec<B: Bus, const FLAT_TEST: bool>(
+        &mut self,
+        bus: &mut B,
+        target_cycle: u64,
+        vaddr: u32,
+        cycles: &mut u64,
+        limit: &mut u64,
+        flags: &mut u32,
+    ) -> u16 {
+        if FLAT_TEST {
+            return bus.read16(vaddr);
+        }
+        let phys = virt_to_phys(vaddr);
+        if (*flags & FLAG_SLOW) == 0 {
+            if phys < 0x0080_0000 {
+                *cycles = (*cycles).wrapping_add(4);
+                return bus.read16(phys);
+            }
+            if (0x1F80_0000..0x1F80_0400).contains(&phys) {
+                return bus.read16(phys);
+            }
+        }
+        self.cycles = *cycles;
+        let mut out_limit = *limit;
+        let mut out_flags = *flags;
+        let val =
+            self.data_read16_slow(bus, vaddr, phys, target_cycle, &mut out_limit, &mut out_flags);
+        *cycles = self.cycles;
+        *limit = out_limit;
+        *flags = out_flags;
+        val
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn read32_exec<B: Bus, const FLAT_TEST: bool>(
+        &mut self,
+        bus: &mut B,
+        target_cycle: u64,
+        vaddr: u32,
+        cycles: &mut u64,
+        limit: &mut u64,
+        flags: &mut u32,
+    ) -> u32 {
+        if FLAT_TEST {
+            return bus.read32(vaddr);
+        }
+        let phys = virt_to_phys(vaddr);
+        if (*flags & FLAG_SLOW) == 0 {
+            if phys < 0x0080_0000 {
+                *cycles = (*cycles).wrapping_add(4);
+                return bus.read32(phys);
+            }
+            if (0x1F80_0000..0x1F80_0400).contains(&phys) {
+                return bus.read32(phys);
+            }
+        }
+        self.cycles = *cycles;
+        let mut out_limit = *limit;
+        let mut out_flags = *flags;
+        let val =
+            self.data_read32_slow(bus, vaddr, phys, target_cycle, &mut out_limit, &mut out_flags);
+        *cycles = self.cycles;
+        *limit = out_limit;
+        *flags = out_flags;
+        val
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn write8_exec<B: Bus, const FLAT_TEST: bool>(
+        &mut self,
+        bus: &mut B,
+        target_cycle: u64,
+        vaddr: u32,
+        val: u8,
+        cycles: &mut u64,
+        limit: &mut u64,
+        flags: &mut u32,
+    ) {
+        if FLAT_TEST {
+            bus.write8(vaddr, val);
+            return;
+        }
+        let phys = virt_to_phys(vaddr);
+        if (*flags & FLAG_SLOW) == 0 {
+            if phys < 0x0080_0000 {
+                bus.write8(phys, val);
+                return;
+            }
+            if (0x1F80_0000..0x1F80_0400).contains(&phys) {
+                bus.write8(phys, val);
+                return;
+            }
+        }
+        self.cycles = *cycles;
+        let mut out_limit = *limit;
+        let mut out_flags = *flags;
+        self.data_write8_slow(bus, vaddr, phys, val, target_cycle, &mut out_limit, &mut out_flags);
+        *limit = out_limit;
+        *flags = out_flags;
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn write16_exec<B: Bus, const FLAT_TEST: bool>(
+        &mut self,
+        bus: &mut B,
+        target_cycle: u64,
+        vaddr: u32,
+        val: u16,
+        cycles: &mut u64,
+        limit: &mut u64,
+        flags: &mut u32,
+    ) {
+        if FLAT_TEST {
+            bus.write16(vaddr, val);
+            return;
+        }
+        let phys = virt_to_phys(vaddr);
+        if (*flags & FLAG_SLOW) == 0 {
+            if phys < 0x0080_0000 {
+                bus.write16(phys, val);
+                return;
+            }
+            if (0x1F80_0000..0x1F80_0400).contains(&phys) {
+                bus.write16(phys, val);
+                return;
+            }
+        }
+        self.cycles = *cycles;
+        let mut out_limit = *limit;
+        let mut out_flags = *flags;
+        self.data_write16_slow(bus, vaddr, phys, val, target_cycle, &mut out_limit, &mut out_flags);
+        *limit = out_limit;
+        *flags = out_flags;
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn write32_exec<B: Bus, const FLAT_TEST: bool>(
+        &mut self,
+        bus: &mut B,
+        target_cycle: u64,
+        vaddr: u32,
+        val: u32,
+        cycles: &mut u64,
+        limit: &mut u64,
+        flags: &mut u32,
+    ) {
+        if FLAT_TEST {
+            bus.write32(vaddr, val);
+            return;
+        }
+        let phys = virt_to_phys(vaddr);
+        if (*flags & FLAG_SLOW) == 0 {
+            if phys < 0x0080_0000 {
+                bus.write32(phys, val);
+                return;
+            }
+            if (0x1F80_0000..0x1F80_0400).contains(&phys) {
+                bus.write32(phys, val);
+                return;
+            }
+        }
+        self.cycles = *cycles;
+        let mut out_limit = *limit;
+        let mut out_flags = *flags;
+        self.data_write32_slow(bus, vaddr, phys, val, target_cycle, &mut out_limit, &mut out_flags);
+        *limit = out_limit;
+        *flags = out_flags;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn data_read8_slow<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        vaddr: u32,
+        phys: u32,
+        target_cycle: u64,
+        limit: &mut u64,
+        flags: &mut u32,
+    ) -> u8 {
         if self.cop0.cache_isolated() && is_cacheable(vaddr) {
             let (word, hit) = self.icache.isolated_read(phys & !3);
             if hit {
@@ -1145,20 +1495,33 @@ impl Cpu {
             return self.icache.control as u8;
         }
         if phys < 0x0080_0000 {
-            self.cycles += 4;
-        } else if phys >= 0x1F80_1000 {
+            self.cycles = self.cycles.wrapping_add(4);
+            return bus.read8(phys);
+        }
+        if phys >= 0x1F80_1000 {
             bus.set_cycle(self.cycles);
-            self.cycles += 2;
+            self.cycles = self.cycles.wrapping_add(2);
+            let val = bus.read8(phys);
+            if !(0x1FC0_0000..0x1FC8_0000).contains(&phys) {
+                *limit = target_cycle.min(bus.next_event());
+                *flags |= FLAG_IRQ_DIRTY | FLAG_SLOW;
+            }
+            return val;
         }
         bus.read8(phys)
     }
 
-    #[inline(always)]
-    fn data_read16<B: Bus, const FLAT_TEST: bool>(&mut self, bus: &mut B, vaddr: u32) -> u16 {
-        if FLAT_TEST {
-            return bus.read16(vaddr);
-        }
-        let phys = virt_to_phys(vaddr);
+    #[cold]
+    #[inline(never)]
+    fn data_read16_slow<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        vaddr: u32,
+        phys: u32,
+        target_cycle: u64,
+        limit: &mut u64,
+        flags: &mut u32,
+    ) -> u16 {
         if self.cop0.cache_isolated() && is_cacheable(vaddr) {
             let (word, hit) = self.icache.isolated_read(phys & !3);
             if hit {
@@ -1172,20 +1535,33 @@ impl Cpu {
             return self.icache.control as u16;
         }
         if phys < 0x0080_0000 {
-            self.cycles += 4;
-        } else if phys >= 0x1F80_1000 {
+            self.cycles = self.cycles.wrapping_add(4);
+            return bus.read16(phys);
+        }
+        if phys >= 0x1F80_1000 {
             bus.set_cycle(self.cycles);
-            self.cycles += 2;
+            self.cycles = self.cycles.wrapping_add(2);
+            let val = bus.read16(phys);
+            if !(0x1FC0_0000..0x1FC8_0000).contains(&phys) {
+                *limit = target_cycle.min(bus.next_event());
+                *flags |= FLAG_IRQ_DIRTY | FLAG_SLOW;
+            }
+            return val;
         }
         bus.read16(phys)
     }
 
-    #[inline(always)]
-    fn data_read32<B: Bus, const FLAT_TEST: bool>(&mut self, bus: &mut B, vaddr: u32) -> u32 {
-        if FLAT_TEST {
-            return bus.read32(vaddr);
-        }
-        let phys = virt_to_phys(vaddr);
+    #[cold]
+    #[inline(never)]
+    fn data_read32_slow<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        vaddr: u32,
+        phys: u32,
+        target_cycle: u64,
+        limit: &mut u64,
+        flags: &mut u32,
+    ) -> u32 {
         if self.cop0.cache_isolated() && is_cacheable(vaddr) {
             let (word, hit) = self.icache.isolated_read(phys);
             if hit {
@@ -1199,73 +1575,120 @@ impl Cpu {
             return self.icache.control;
         }
         if phys < 0x0080_0000 {
-            self.cycles += 4;
-        } else if phys >= 0x1F80_1000 {
+            self.cycles = self.cycles.wrapping_add(4);
+            return bus.read32(phys);
+        }
+        if phys >= 0x1F80_1000 {
             bus.set_cycle(self.cycles);
-            self.cycles += 2;
+            self.cycles = self.cycles.wrapping_add(2);
+            let val = bus.read32(phys);
+            if !(0x1FC0_0000..0x1FC8_0000).contains(&phys) {
+                *limit = target_cycle.min(bus.next_event());
+                *flags |= FLAG_IRQ_DIRTY | FLAG_SLOW;
+            }
+            return val;
         }
         bus.read32(phys)
     }
 
-    #[inline(always)]
-    fn data_write8<B: Bus, const FLAT_TEST: bool>(&mut self, bus: &mut B, vaddr: u32, val: u8) {
-        if FLAT_TEST {
-            bus.write8(vaddr, val);
-            return;
-        }
-        let phys = virt_to_phys(vaddr);
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn data_write8_slow<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        vaddr: u32,
+        phys: u32,
+        val: u8,
+        target_cycle: u64,
+        limit: &mut u64,
+        flags: &mut u32,
+    ) {
         if self.cop0.cache_isolated() {
             self.icache.isolated_write(phys & !3, u32::from(val));
             return;
         }
         if vaddr == 0xFFFE_0130 {
             self.icache.control = (self.icache.control & !0xFF) | u32::from(val);
+            let irq_ready = (*flags & FLAG_IRQ_READY) != 0;
+            let irq_dirty = (*flags & FLAG_IRQ_DIRTY) != 0;
+            *flags = self.rebuild_flags(*flags, irq_ready, irq_dirty);
             return;
         }
         if phys >= 0x1F80_1000 {
             bus.set_cycle(self.cycles);
+            bus.write8(phys, val);
+            *limit = target_cycle.min(bus.next_event());
+            *flags |= FLAG_IRQ_DIRTY | FLAG_SLOW;
+            return;
         }
         bus.write8(phys, val);
     }
 
-    #[inline(always)]
-    fn data_write16<B: Bus, const FLAT_TEST: bool>(&mut self, bus: &mut B, vaddr: u32, val: u16) {
-        if FLAT_TEST {
-            bus.write16(vaddr, val);
-            return;
-        }
-        let phys = virt_to_phys(vaddr);
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn data_write16_slow<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        vaddr: u32,
+        phys: u32,
+        val: u16,
+        target_cycle: u64,
+        limit: &mut u64,
+        flags: &mut u32,
+    ) {
         if self.cop0.cache_isolated() {
             self.icache.isolated_write(phys & !3, u32::from(val));
             return;
         }
         if vaddr == 0xFFFE_0130 {
             self.icache.control = (self.icache.control & !0xFFFF) | u32::from(val);
+            let irq_ready = (*flags & FLAG_IRQ_READY) != 0;
+            let irq_dirty = (*flags & FLAG_IRQ_DIRTY) != 0;
+            *flags = self.rebuild_flags(*flags, irq_ready, irq_dirty);
             return;
         }
         if phys >= 0x1F80_1000 {
             bus.set_cycle(self.cycles);
+            bus.write16(phys, val);
+            *limit = target_cycle.min(bus.next_event());
+            *flags |= FLAG_IRQ_DIRTY | FLAG_SLOW;
+            return;
         }
         bus.write16(phys, val);
     }
 
-    #[inline(always)]
-    fn data_write32<B: Bus, const FLAT_TEST: bool>(&mut self, bus: &mut B, vaddr: u32, val: u32) {
-        if FLAT_TEST {
-            bus.write32(vaddr, val);
-            return;
-        }
-        let phys = virt_to_phys(vaddr);
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn data_write32_slow<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        vaddr: u32,
+        phys: u32,
+        val: u32,
+        target_cycle: u64,
+        limit: &mut u64,
+        flags: &mut u32,
+    ) {
         if self.cop0.cache_isolated() {
             self.icache.isolated_write(phys, val);
             return;
         }
         if vaddr == 0xFFFE_0130 {
             self.icache.control = val;
+            let irq_ready = (*flags & FLAG_IRQ_READY) != 0;
+            let irq_dirty = (*flags & FLAG_IRQ_DIRTY) != 0;
+            *flags = self.rebuild_flags(*flags, irq_ready, irq_dirty);
             return;
         }
         if phys >= 0x1F80_1000 {
             bus.set_cycle(self.cycles);
+            bus.write32(phys, val);
+            *limit = target_cycle.min(bus.next_event());
+            *flags |= FLAG_IRQ_DIRTY | FLAG_SLOW;
+            return;
         }
         bus.write32(phys, val);
     }

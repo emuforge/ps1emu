@@ -300,8 +300,7 @@ impl BusState {
 
         while now >= self.next_scanline_cycle {
             let line_cycle = self.next_scanline_cycle;
-            self.timers.on_hblank_start(line_cycle);
-            self.timers.on_hblank_end(line_cycle);
+            self.timers.on_hblank(line_cycle);
 
             self.scanline += 1;
             if self.scanline == self.vblank_line() {
@@ -360,13 +359,17 @@ impl BusState {
     #[inline(always)]
     fn ram_read32(&self, addr: u32) -> u32 {
         let idx = (addr & 0x001F_FFFC) as usize;
-        u32::from_le_bytes(self.ram[idx..idx + 4].try_into().unwrap())
+        u32::from_le_bytes([self.ram[idx], self.ram[idx + 1], self.ram[idx + 2], self.ram[idx + 3]])
     }
 
     #[inline(always)]
     fn ram_write32(&mut self, addr: u32, val: u32) {
         let idx = (addr & 0x001F_FFFC) as usize;
-        self.ram[idx..idx + 4].copy_from_slice(&val.to_le_bytes());
+        let [b0, b1, b2, b3] = val.to_le_bytes();
+        self.ram[idx] = b0;
+        self.ram[idx + 1] = b1;
+        self.ram[idx + 2] = b2;
+        self.ram[idx + 3] = b3;
     }
 
     /// Execute an active DMA channel transfer.
@@ -698,30 +701,20 @@ impl BusState {
             _ => {}
         }
     }
-}
-
-impl Bus for BusState {
-    #[inline(always)]
-    fn fetch32(&mut self, phys_addr: u32) -> u32 {
-        if phys_addr < 0x0080_0000 {
-            let idx = (phys_addr & 0x001F_FFFC) as usize;
-            return u32::from_le_bytes(self.ram[idx..idx + 4].try_into().unwrap());
-        }
+    #[cold]
+    #[inline(never)]
+    fn fetch32_slow(&mut self, phys_addr: u32) -> u32 {
         if (0x1FC0_0000..0x1FC8_0000).contains(&phys_addr) {
             let idx = (phys_addr & 0x0007_FFFC) as usize;
-            return u32::from_le_bytes(self.bios.rom()[idx..idx + 4].try_into().unwrap());
+            let rom = self.bios.rom();
+            return u32::from_le_bytes([rom[idx], rom[idx + 1], rom[idx + 2], rom[idx + 3]]);
         }
         self.read_io32(phys_addr)
     }
 
-    #[inline(always)]
-    fn read8(&mut self, phys_addr: u32) -> u8 {
-        if phys_addr < 0x0080_0000 {
-            return self.ram[(phys_addr & 0x001F_FFFF) as usize];
-        }
-        if (0x1F80_0000..0x1F80_0400).contains(&phys_addr) {
-            return self.scratchpad[(phys_addr & 0x3FF) as usize];
-        }
+    #[cold]
+    #[inline(never)]
+    fn read8_slow(&mut self, phys_addr: u32) -> u8 {
         if (0x1FC0_0000..0x1FC8_0000).contains(&phys_addr) {
             let off = phys_addr & 0x0007_FFFF;
             if self.watch_bios_reads {
@@ -745,16 +738,9 @@ impl Bus for BusState {
         (word >> ((phys_addr & 3) * 8)) as u8
     }
 
-    #[inline(always)]
-    fn read16(&mut self, phys_addr: u32) -> u16 {
-        if phys_addr < 0x0080_0000 {
-            let idx = (phys_addr & 0x001F_FFFE) as usize;
-            return u16::from_le_bytes([self.ram[idx], self.ram[idx + 1]]);
-        }
-        if (0x1F80_0000..0x1F80_0400).contains(&phys_addr) {
-            let idx = (phys_addr & 0x3FE) as usize;
-            return u16::from_le_bytes([self.scratchpad[idx], self.scratchpad[idx + 1]]);
-        }
+    #[cold]
+    #[inline(never)]
+    fn read16_slow(&mut self, phys_addr: u32) -> u16 {
         if (0x1FC0_0000..0x1FC8_0000).contains(&phys_addr) {
             let off = phys_addr & 0x0007_FFFE;
             if self.watch_bios_reads {
@@ -781,16 +767,9 @@ impl Bus for BusState {
         (word >> ((phys_addr & 2) * 8)) as u16
     }
 
-    #[inline(always)]
-    fn read32(&mut self, phys_addr: u32) -> u32 {
-        if phys_addr < 0x0080_0000 {
-            let idx = (phys_addr & 0x001F_FFFC) as usize;
-            return u32::from_le_bytes(self.ram[idx..idx + 4].try_into().unwrap());
-        }
-        if (0x1F80_0000..0x1F80_0400).contains(&phys_addr) {
-            let idx = (phys_addr & 0x3FC) as usize;
-            return u32::from_le_bytes(self.scratchpad[idx..idx + 4].try_into().unwrap());
-        }
+    #[cold]
+    #[inline(never)]
+    fn read32_slow(&mut self, phys_addr: u32) -> u32 {
         if (0x1FC0_0000..0x1FC8_0000).contains(&phys_addr) {
             let off = phys_addr & 0x0007_FFFC;
             if self.watch_bios_reads {
@@ -799,21 +778,15 @@ impl Bus for BusState {
                 }
             }
             let idx = off as usize;
-            return u32::from_le_bytes(self.bios.rom()[idx..idx + 4].try_into().unwrap());
+            let rom = self.bios.rom();
+            return u32::from_le_bytes([rom[idx], rom[idx + 1], rom[idx + 2], rom[idx + 3]]);
         }
         self.read_io32(phys_addr)
     }
 
-    #[inline(always)]
-    fn write8(&mut self, phys_addr: u32, value: u8) {
-        if phys_addr < 0x0080_0000 {
-            self.ram[(phys_addr & 0x001F_FFFF) as usize] = value;
-            return;
-        }
-        if (0x1F80_0000..0x1F80_0400).contains(&phys_addr) {
-            self.scratchpad[(phys_addr & 0x3FF) as usize] = value;
-            return;
-        }
+    #[cold]
+    #[inline(never)]
+    fn write8_slow(&mut self, phys_addr: u32, value: u8) {
         if phys_addr == 0x1F80_1040 {
             self.sio0.step_to(self.current_cycle);
             self.sio0.write_data8(value);
@@ -844,18 +817,9 @@ impl Bus for BusState {
         self.write_io32(aligned, merged);
     }
 
-    #[inline(always)]
-    fn write16(&mut self, phys_addr: u32, value: u16) {
-        if phys_addr < 0x0080_0000 {
-            let idx = (phys_addr & 0x001F_FFFE) as usize;
-            self.ram[idx..idx + 2].copy_from_slice(&value.to_le_bytes());
-            return;
-        }
-        if (0x1F80_0000..0x1F80_0400).contains(&phys_addr) {
-            let idx = (phys_addr & 0x3FE) as usize;
-            self.scratchpad[idx..idx + 2].copy_from_slice(&value.to_le_bytes());
-            return;
-        }
+    #[cold]
+    #[inline(never)]
+    fn write16_slow(&mut self, phys_addr: u32, value: u16) {
         if (0x1F80_1040..=0x1F80_104E).contains(&phys_addr) {
             self.sio0.step_to(self.current_cycle);
             self.sio0.write16(phys_addr - 0x1F80_1040, value);
@@ -886,17 +850,120 @@ impl Bus for BusState {
         let merged = (cur & !(0xFFFF << shift)) | (u32::from(value) << shift);
         self.write_io32(aligned, merged);
     }
+}
+
+impl Bus for BusState {
+    #[inline(always)]
+    fn fetch32(&mut self, phys_addr: u32) -> u32 {
+        if phys_addr < 0x0080_0000 {
+            let idx = (phys_addr & 0x001F_FFFC) as usize;
+            return u32::from_le_bytes([
+                self.ram[idx],
+                self.ram[idx + 1],
+                self.ram[idx + 2],
+                self.ram[idx + 3],
+            ]);
+        }
+        self.fetch32_slow(phys_addr)
+    }
+
+    #[inline(always)]
+    fn read8(&mut self, phys_addr: u32) -> u8 {
+        if phys_addr < 0x0080_0000 {
+            return self.ram[(phys_addr & 0x001F_FFFF) as usize];
+        }
+        if (0x1F80_0000..0x1F80_0400).contains(&phys_addr) {
+            return self.scratchpad[(phys_addr & 0x3FF) as usize];
+        }
+        self.read8_slow(phys_addr)
+    }
+
+    #[inline(always)]
+    fn read16(&mut self, phys_addr: u32) -> u16 {
+        if phys_addr < 0x0080_0000 {
+            let idx = (phys_addr & 0x001F_FFFE) as usize;
+            return u16::from_le_bytes([self.ram[idx], self.ram[idx + 1]]);
+        }
+        if (0x1F80_0000..0x1F80_0400).contains(&phys_addr) {
+            let idx = (phys_addr & 0x3FE) as usize;
+            return u16::from_le_bytes([self.scratchpad[idx], self.scratchpad[idx + 1]]);
+        }
+        self.read16_slow(phys_addr)
+    }
+
+    #[inline(always)]
+    fn read32(&mut self, phys_addr: u32) -> u32 {
+        if phys_addr < 0x0080_0000 {
+            let idx = (phys_addr & 0x001F_FFFC) as usize;
+            return u32::from_le_bytes([
+                self.ram[idx],
+                self.ram[idx + 1],
+                self.ram[idx + 2],
+                self.ram[idx + 3],
+            ]);
+        }
+        if (0x1F80_0000..0x1F80_0400).contains(&phys_addr) {
+            let idx = (phys_addr & 0x3FC) as usize;
+            return u32::from_le_bytes([
+                self.scratchpad[idx],
+                self.scratchpad[idx + 1],
+                self.scratchpad[idx + 2],
+                self.scratchpad[idx + 3],
+            ]);
+        }
+        self.read32_slow(phys_addr)
+    }
+
+    #[inline(always)]
+    fn write8(&mut self, phys_addr: u32, value: u8) {
+        if phys_addr < 0x0080_0000 {
+            self.ram[(phys_addr & 0x001F_FFFF) as usize] = value;
+            return;
+        }
+        if (0x1F80_0000..0x1F80_0400).contains(&phys_addr) {
+            self.scratchpad[(phys_addr & 0x3FF) as usize] = value;
+            return;
+        }
+        self.write8_slow(phys_addr, value);
+    }
+
+    #[inline(always)]
+    fn write16(&mut self, phys_addr: u32, value: u16) {
+        if phys_addr < 0x0080_0000 {
+            let idx = (phys_addr & 0x001F_FFFE) as usize;
+            let [b0, b1] = value.to_le_bytes();
+            self.ram[idx] = b0;
+            self.ram[idx + 1] = b1;
+            return;
+        }
+        if (0x1F80_0000..0x1F80_0400).contains(&phys_addr) {
+            let idx = (phys_addr & 0x3FE) as usize;
+            let [b0, b1] = value.to_le_bytes();
+            self.scratchpad[idx] = b0;
+            self.scratchpad[idx + 1] = b1;
+            return;
+        }
+        self.write16_slow(phys_addr, value);
+    }
 
     #[inline(always)]
     fn write32(&mut self, phys_addr: u32, value: u32) {
         if phys_addr < 0x0080_0000 {
             let idx = (phys_addr & 0x001F_FFFC) as usize;
-            self.ram[idx..idx + 4].copy_from_slice(&value.to_le_bytes());
+            let [b0, b1, b2, b3] = value.to_le_bytes();
+            self.ram[idx] = b0;
+            self.ram[idx + 1] = b1;
+            self.ram[idx + 2] = b2;
+            self.ram[idx + 3] = b3;
             return;
         }
         if (0x1F80_0000..0x1F80_0400).contains(&phys_addr) {
             let idx = (phys_addr & 0x3FC) as usize;
-            self.scratchpad[idx..idx + 4].copy_from_slice(&value.to_le_bytes());
+            let [b0, b1, b2, b3] = value.to_le_bytes();
+            self.scratchpad[idx] = b0;
+            self.scratchpad[idx + 1] = b1;
+            self.scratchpad[idx + 2] = b2;
+            self.scratchpad[idx + 3] = b3;
             return;
         }
         self.write_io32(phys_addr, value);

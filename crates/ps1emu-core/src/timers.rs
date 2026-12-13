@@ -129,16 +129,6 @@ impl Timer {
             let cur = u64::from(self.count);
             let target = u64::from(self.target);
 
-            // Distance to target match (if counter is strictly below target, or target == 0 on wrap).
-            let dist_target = if cur < target {
-                target - cur
-            } else if cur == target {
-                0x1_0000
-            } else {
-                0x1_0000 - cur + target
-            };
-            let dist_ovfl = 0xFFFF - cur;
-
             // Determine next stopping point within `ticks`.
             let reset_target = self.reset_on_target();
             if reset_target && cur <= target && target > 0 {
@@ -171,6 +161,16 @@ impl Timer {
                 self.count = 0;
                 continue;
             }
+
+            // Distance to target match (if counter is strictly below target, or target == 0 on wrap).
+            let dist_target = if cur < target {
+                target - cur
+            } else if cur == target {
+                0x1_0000
+            } else {
+                0x1_0000 - cur + target
+            };
+            let dist_ovfl = 0xFFFF - cur;
 
             // Free-running to 0xFFFF wrap (or cur > target with ZRET set).
             if cur < target && ticks >= dist_target && dist_target <= dist_ovfl {
@@ -443,6 +443,21 @@ impl Timers {
             .next_irq_cycle(div)
             .min(self.timers[1].next_irq_cycle(div))
             .min(self.timers[2].next_irq_cycle(div))
+    }
+
+    /// Notify timers of a combined zero-width HBlank pulse at `now`.
+    ///
+    /// Equivalent to calling [`Timers::on_hblank_start`] followed immediately by
+    /// [`Timers::on_hblank_end`] at the same cycle, without a redundant second catch-up.
+    #[inline]
+    pub fn on_hblank(&mut self, now: u64) {
+        self.catch_up(now);
+        self.timers[0].on_blank_start();
+        if self.timers[1].is_hblank_clock() && self.timers[1].advance_ticks(1) {
+            self.pending_irqs |= Irq::Timer1.mask();
+        }
+        self.in_hblank = false;
+        self.timers[0].on_blank_end();
     }
 
     /// Notify timers of an HBlank start edge at `now`.
