@@ -38,7 +38,7 @@ fn start(path: &Path) -> Result<Box<dyn Machine>, NotStarted> {
         let raw = files::read_game(path, &["exe"]).map_err(|_| NotStarted::File)?;
         let mut system = System::new(Region::Ntsc, PowerOn::default());
         system.load_psx_exe(&raw).map_err(NotStarted::Game)?;
-        return Ok(Box::new(Console { system, rgb: Vec::new() }));
+        return Ok(Box::new(Console { system }));
     }
     let mut disc = forge_disc::Disc::open(path).map_err(|_| NotStarted::File)?;
     let region = detect_disc_region(&mut disc).unwrap_or(Region::Ntsc);
@@ -48,12 +48,11 @@ fn start(path: &Path) -> Result<Box<dyn Machine>, NotStarted> {
         Region::Pal => CdRegion::Pal,
     });
     system.insert_disc(disc);
-    Ok(Box::new(Console { system, rgb: Vec::new() }))
+    Ok(Box::new(Console { system }))
 }
 
 struct Console {
     system: System,
-    rgb: Vec<u8>,
 }
 
 fn active_low_buttons(b: Buttons) -> u16 {
@@ -94,7 +93,8 @@ impl Machine for Console {
     }
 
     fn picture(&self) -> Picture {
-        let mut rgb = self.rgb.clone();
+        let (w, h) = self.system.bus.gpu.display_resolution();
+        let mut rgb = Vec::with_capacity(w * h * 3);
         let (width, height) = self.system.read_display_rgb24(&mut rgb);
         Picture { width, height, rgb }
     }

@@ -212,8 +212,6 @@ struct Game {
     frame_buf: Vec<u8>,
     #[cfg(feature = "overscan")]
     overscan: OverscanPreset,
-    #[cfg(feature = "overscan")]
-    crop_buf: Vec<u8>,
     #[cfg(feature = "ntsc")]
     ntsc_mode: NtscMode,
     #[cfg(feature = "ntsc")]
@@ -255,11 +253,11 @@ impl Game {
             port_kinds,
             analog_override: 0,
             rumble_enabled: true,
-            frame_buf: Vec::with_capacity(640 * 480 * 4),
+            // Pre-allocate for the maximum PlayStation display resolution (640x512 RGBA8)
+            // so interlaced PAL/NTSC mode switches never reallocate during frame presentation.
+            frame_buf: Vec::with_capacity(640 * 512 * 4),
             #[cfg(feature = "overscan")]
             overscan: OverscanPreset::Off,
-            #[cfg(feature = "overscan")]
-            crop_buf: Vec::new(),
             #[cfg(feature = "ntsc")]
             ntsc_mode: NtscMode::Off,
             #[cfg(feature = "ntsc")]
@@ -397,8 +395,8 @@ impl Console for Game {
     }
 
     fn reset(&mut self) -> bool {
-        if let Some(exe) = self.exe_backup.clone() {
-            let _ = self.system.load_psx_exe(&exe);
+        if let Some(exe) = self.exe_backup.as_deref() {
+            let _ = self.system.load_psx_exe(exe);
         } else {
             self.system.reset();
         }
@@ -426,18 +424,20 @@ impl Console for Game {
         }
 
         #[cfg(feature = "overscan")]
-        if !self.overscan.is_off() {
+        if !self.overscan.is_off() && w > 0 && h > 0 {
             let crop = self.overscan.crop_for_dimensions(w, h);
             if !crop.is_empty() {
-                let (cw, ch) = forge_extra_overscan::crop_rgba(
-                    &self.frame_buf,
-                    w,
-                    h,
-                    crop,
-                    &mut self.crop_buf,
-                );
+                let clamped = forge_extra_overscan::clamp_crop(w, h, crop);
+                let cw = w - clamped.left - clamped.right;
+                let ch = h - clamped.top - clamped.bottom;
                 let dst = screen.pixels(cw as u32, ch as u32);
-                dst.copy_from_slice(&self.crop_buf);
+                let src_stride = w * 4;
+                let copy_bytes = cw * 4;
+                let x_offset = clamped.left * 4;
+                for (dy, dst_row) in dst.chunks_exact_mut(copy_bytes).enumerate() {
+                    let src_start = (clamped.top + dy) * src_stride + x_offset;
+                    dst_row.copy_from_slice(&self.frame_buf[src_start..src_start + copy_bytes]);
+                }
                 return Ok(());
             }
         }

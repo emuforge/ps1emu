@@ -68,6 +68,16 @@ impl XaDecoder {
         let half_rate = (coding_info & 0x04) != 0; // 1 = 18,900 Hz, 0 = 37,800 Hz
         let bits8 = (coding_info & 0x10) != 0;
 
+        // Pre-reserve exact output sample count so `out` never reallocates mid-sector.
+        let base_samples = match (bits8, stereo) {
+            (true, true) => 18 * 2 * 28,
+            (true, false) | (false, true) => 18 * 4 * 28,
+            (false, false) => 18 * 8 * 28,
+        };
+        let in_37800 = if half_rate { base_samples * 2 } else { base_samples };
+        let steps = (in_37800 + 6usize.saturating_sub(usize::from(self.sixstep))) / 6;
+        out.reserve(steps * 7);
+
         for group in payload[..18 * 128].as_chunks::<128>().0 {
             if bits8 {
                 if stereo {
@@ -109,11 +119,13 @@ impl XaDecoder {
 
     fn decode_block_4bit(
         &mut self,
-        group: &[u8],
+        group: &[u8; 128],
         blk: usize,
         nibble: usize,
         ch: usize,
     ) -> [i16; 28] {
+        let blk = blk & 3;
+        let nibble = nibble & 1;
         let hdr = group[4 + blk * 2 + nibble];
         let mut shift_raw = hdr & 0x0F;
         if shift_raw > 12 {
@@ -123,14 +135,14 @@ impl XaDecoder {
         let filter = usize::from((hdr >> 4) & 3);
         let f0 = XA_POS_FILTER[filter];
         let f1 = XA_NEG_FILTER[filter];
+        let pre_shift = 4 - nibble * 4;
 
         let mut old = self.old[ch];
         let mut older = self.older[ch];
         let mut out = [0i16; 28];
         for (j, slot) in out.iter_mut().enumerate() {
             let byte = group[16 + blk + j * 4];
-            let raw_nib = (byte >> (nibble * 4)) & 0x0F;
-            let signed_nib = i32::from((raw_nib << 4) as i8 >> 4);
+            let signed_nib = i32::from((byte << pre_shift) as i8 >> 4);
             let sample = ((signed_nib << shift) + ((old * f0 + older * f1 + 32) >> 6))
                 .clamp(-0x8000, 0x7FFF);
             *slot = sample as i16;
@@ -142,7 +154,8 @@ impl XaDecoder {
         out
     }
 
-    fn decode_block_8bit(&mut self, group: &[u8], blk: usize, ch: usize) -> [i16; 28] {
+    fn decode_block_8bit(&mut self, group: &[u8; 128], blk: usize, ch: usize) -> [i16; 28] {
+        let blk = blk & 3;
         let hdr = group[4 + blk];
         let mut shift_raw = hdr & 0x0F;
         if shift_raw > 12 {
@@ -184,6 +197,7 @@ impl XaDecoder {
         }
     }
 
+    #[inline]
     fn push_37800(
         &mut self,
         left: i16,
@@ -198,20 +212,35 @@ impl XaDecoder {
         self.sixstep -= 1;
         if self.sixstep == 0 {
             self.sixstep = 6;
-            for table in &ps1_tables::XA_ZIGZAG {
-                let l = Self::zigzag_sample(&self.ring_l, self.ring_pos, table);
-                let r = Self::zigzag_sample(&self.ring_r, self.ring_pos, table);
-                out.push(mix_cd_volume(l, r, atv, muted));
+            if muted {
+                out.extend_from_slice(&[(0, 0); 7]);
+                return;
             }
+            // Unwrap the 29-sample ring history once across all 7 zigzag phases so
+            // each phase runs as a contiguous, bounds-check-free dot product.
+            let mut hist_l = [0i32; 29];
+            let mut hist_r = [0i32; 29];
+            let pos = self.ring_pos;
+            for idx in 0..29 {
+                let ri = pos.wrapping_sub(idx + 1) & 31;
+                hist_l[idx] = i32::from(self.ring_l[ri]);
+                hist_r[idx] = i32::from(self.ring_r[ri]);
+            }
+            let mut batch = [(0i16, 0i16); 7];
+            for (dst, table) in batch.iter_mut().zip(&ps1_tables::XA_ZIGZAG) {
+                let l = Self::zigzag_dot(&hist_l, table);
+                let r = Self::zigzag_dot(&hist_r, table);
+                *dst = mix_cd_volume(l, r, atv, false);
+            }
+            out.extend_from_slice(&batch);
         }
     }
 
     #[inline]
-    fn zigzag_sample(ring: &[i16; 32], pos: usize, table: &[i16; 29]) -> i16 {
+    fn zigzag_dot(hist: &[i32; 29], table: &[i16; 29]) -> i16 {
         let mut sum: i32 = 0;
-        for (idx, &coeff) in table.iter().enumerate() {
-            let s = i32::from(ring[pos.wrapping_sub(idx + 1) & 31]);
-            sum += (s * i32::from(coeff)) >> 15;
+        for i in 0..29 {
+            sum += (hist[i] * i32::from(table[i])) >> 15;
         }
         sum.clamp(-0x8000, 0x7FFF) as i16
     }

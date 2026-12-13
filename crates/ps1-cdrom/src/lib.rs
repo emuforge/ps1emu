@@ -142,9 +142,44 @@ impl DiscImage {
     }
 }
 
+/// Maximum HC05 response length in bytes (hardware result FIFO depth).
+const MAX_RESPONSE_BYTES: usize = 16;
+/// Number of pre-allocated 2352-byte sector buffers in the queued-response pool.
+/// The CXD1815Q caps queued `INT1` sectors at 8; 16 slots give headroom for any
+/// savestate without heap allocation.
+const SECTOR_POOL_SIZE: usize = 16;
+/// Pre-allocated stereo sample capacity in `audio_out` (covers the largest single
+/// 18.9 kHz mono 4-bit XA-ADPCM sector of 9,408 pairs, plus headroom).
+const AUDIO_OUT_CAPACITY: usize = 12_288;
+
 /// Queued HC05 response waiting for delivery once `HINTSTS[2:0]` is clear.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct QueuedResponse {
+    irq: u8,
+    bytes: [u8; MAX_RESPONSE_BYTES],
+    len: u8,
+    sector_slot: Option<u8>,
+}
+
+impl QueuedResponse {
+    #[inline]
+    fn new(irq: u8, src: &[u8], sector_slot: Option<u8>) -> Self {
+        let mut bytes = [0u8; MAX_RESPONSE_BYTES];
+        let len = src.len().min(MAX_RESPONSE_BYTES);
+        bytes[..len].copy_from_slice(&src[..len]);
+        Self { irq, bytes, len: len as u8, sector_slot }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+}
+
+/// Wire-layout mirror of `QueuedResponse` used only when probing savestate shape
+/// (`StateIo::probe`), never allocated during normal save/load.
+#[derive(Default)]
+struct QueuedResponseWire {
     irq: u8,
     bytes: Vec<u8>,
     sector: Option<Vec<u8>>,
@@ -174,7 +209,7 @@ enum DriveMode {
 }
 
 forge_state::state_enum!(CdRegion { NtscU, Pal, NtscJ });
-forge_state::state_struct!(QueuedResponse { irq, bytes, sector });
+forge_state::state_struct!(QueuedResponseWire { irq, bytes, sector });
 
 impl forge_state::Stateful for SecondStage {
     fn state(&mut self, io: &mut forge_state::StateIo) {
@@ -264,7 +299,7 @@ pub struct Cdrom {
     result_len: usize,
     result_pos: usize,
 
-    pending_sector: [u8; SECTOR],
+    pending_sector: Box<[u8; SECTOR]>,
     has_pending_sector: bool,
     data_fifo: [u8; 0x924],
     data_len: usize,
@@ -300,6 +335,11 @@ pub struct Cdrom {
     promote_due_cycle: u64,
     response_queue: VecDeque<QueuedResponse>,
 
+    // Pre-allocated sector buffer pool for queued INT1 responses + reusable read scratch
+    sector_pool: Box<[[u8; SECTOR]; SECTOR_POOL_SIZE]>,
+    sector_pool_used: u16,
+    sector_scratch: Box<[u8; SECTOR]>,
+
     // IRQ2 edge latch
     irq_line: bool,
     irq_requested: bool,
@@ -309,57 +349,219 @@ pub struct Cdrom {
     audio_out: Vec<(i16, i16)>,
 }
 
-forge_state::state_struct!(Cdrom {
-    region,
-    shell_open,
-    shell_was_open,
-    index,
-    hintmsk,
-    hintsts,
-    hchpctl,
-    adpctl,
-    soundmap_ci,
-    soundmap_buf,
-    atv_pending,
-    atv_active,
-    param_fifo,
-    result_fifo,
-    result_len,
-    result_pos,
-    pending_sector,
-    has_pending_sector,
-    data_fifo,
-    data_len,
-    data_pos,
-    mode,
-    effective_whole_sector,
-    filter_file,
-    filter_channel,
-    muted,
-    motor_on,
-    seeking,
-    drive_mode,
-    xa_playing,
-    current_lba,
-    setloc_lba,
-    setloc_pending,
-    play_track,
-    last_header,
-    has_last_header,
-    report_peak_right,
-    current_cycle,
-    pending_cmd,
-    cmd_due_cycle,
-    second_stage,
-    second_due_cycle,
-    sector_due_cycle,
-    promote_due_cycle,
-    response_queue,
-    irq_line,
-    irq_requested,
-    xa,
-    audio_out,
-} skip { disc });
+impl forge_state::Stateful for Cdrom {
+    fn state(&mut self, io: &mut forge_state::StateIo) {
+        let Self {
+            disc: _,
+            region,
+            shell_open,
+            shell_was_open,
+            index,
+            hintmsk,
+            hintsts,
+            hchpctl,
+            adpctl,
+            soundmap_ci,
+            soundmap_buf,
+            atv_pending,
+            atv_active,
+            param_fifo,
+            result_fifo,
+            result_len,
+            result_pos,
+            pending_sector,
+            has_pending_sector,
+            data_fifo,
+            data_len,
+            data_pos,
+            mode,
+            effective_whole_sector,
+            filter_file,
+            filter_channel,
+            muted,
+            motor_on,
+            seeking,
+            drive_mode,
+            xa_playing,
+            current_lba,
+            setloc_lba,
+            setloc_pending,
+            play_track,
+            last_header,
+            has_last_header,
+            report_peak_right,
+            current_cycle,
+            pending_cmd,
+            cmd_due_cycle,
+            second_stage,
+            second_due_cycle,
+            sector_due_cycle,
+            promote_due_cycle,
+            response_queue,
+            sector_pool,
+            sector_pool_used,
+            sector_scratch: _,
+            irq_line,
+            irq_requested,
+            xa,
+            audio_out,
+        } = self;
+
+        io.io(region);
+        io.io(shell_open);
+        io.io(shell_was_open);
+        io.io(index);
+        io.io(hintmsk);
+        io.io(hintsts);
+        io.io(hchpctl);
+        io.io(adpctl);
+        io.io(soundmap_ci);
+        io.io(soundmap_buf);
+        io.io(atv_pending);
+        io.io(atv_active);
+        io.io(param_fifo);
+        io.io(result_fifo);
+        io.io(result_len);
+        io.io(result_pos);
+        io.io(pending_sector);
+        io.io(has_pending_sector);
+        io.io(data_fifo);
+        io.io(data_len);
+        io.io(data_pos);
+        io.io(mode);
+        io.io(effective_whole_sector);
+        io.io(filter_file);
+        io.io(filter_channel);
+        io.io(muted);
+        io.io(motor_on);
+        io.io(seeking);
+        io.io(drive_mode);
+        io.io(xa_playing);
+        io.io(current_lba);
+        io.io(setloc_lba);
+        io.io(setloc_pending);
+        io.io(play_track);
+        io.io(last_header);
+        io.io(has_last_header);
+        io.io(report_peak_right);
+        io.io(current_cycle);
+        io.io(pending_cmd);
+        io.io(cmd_due_cycle);
+        io.io(second_stage);
+        io.io(second_due_cycle);
+        io.io(sector_due_cycle);
+        io.io(promote_due_cycle);
+
+        // Preserve exact `VecDeque<{ irq: u8, bytes: Vec<u8>, sector: Option<Vec<u8>> }>`
+        // wire layout and probe shape with zero heap allocations during save/load.
+        if !io.shape().is_empty() {
+            io.io(&mut VecDeque::<QueuedResponseWire>::new());
+        } else if io.loading() {
+            response_queue.clear();
+            *sector_pool_used = 0;
+            let mut qlen = 0u64;
+            io.io(&mut qlen);
+            if io.failed().is_none() {
+                if qlen > 1024 {
+                    io.fail("CD-ROM response queue length too large");
+                } else {
+                    for _ in 0..qlen {
+                        let mut irq = 0u8;
+                        io.io(&mut irq);
+                        let mut blen = 0u64;
+                        io.io(&mut blen);
+                        if io.failed().is_some() {
+                            break;
+                        }
+                        if blen > 1024 {
+                            io.fail("CD-ROM response length too large");
+                            break;
+                        }
+                        let mut bytes = [0u8; MAX_RESPONSE_BYTES];
+                        let keep = (blen as usize).min(MAX_RESPONSE_BYTES);
+                        io.bytes(&mut bytes[..keep]);
+                        let mut rem = (blen as usize).saturating_sub(keep);
+                        let mut discard = [0u8; 16];
+                        while rem > 0 {
+                            let chunk = rem.min(discard.len());
+                            io.bytes(&mut discard[..chunk]);
+                            rem -= chunk;
+                        }
+                        let mut has_sec = false;
+                        io.io(&mut has_sec);
+                        if io.failed().is_some() {
+                            break;
+                        }
+                        let sector_slot = if has_sec {
+                            let mut slen = 0u64;
+                            io.io(&mut slen);
+                            if io.failed().is_some() {
+                                break;
+                            }
+                            if slen == SECTOR as u64 {
+                                let free = !*sector_pool_used;
+                                if free == 0 {
+                                    io.fail("CD-ROM sector pool exhausted while loading savestate");
+                                    break;
+                                }
+                                let slot = free.trailing_zeros() as u8;
+                                *sector_pool_used |= 1u16 << slot;
+                                io.bytes(&mut sector_pool[usize::from(slot)]);
+                                Some(slot)
+                            } else if slen <= 65_536 {
+                                let mut rem = slen as usize;
+                                let mut discard = [0u8; 256];
+                                while rem > 0 {
+                                    let chunk = rem.min(discard.len());
+                                    io.bytes(&mut discard[..chunk]);
+                                    rem -= chunk;
+                                }
+                                None
+                            } else {
+                                io.fail("CD-ROM sector length too large");
+                                break;
+                            }
+                        } else {
+                            None
+                        };
+                        if io.failed().is_some() {
+                            break;
+                        }
+                        response_queue.push_back(QueuedResponse {
+                            irq,
+                            bytes,
+                            len: keep as u8,
+                            sector_slot,
+                        });
+                    }
+                }
+            }
+        } else {
+            let mut qlen = response_queue.len() as u64;
+            io.io(&mut qlen);
+            for resp in response_queue.iter() {
+                let mut irq = resp.irq;
+                io.io(&mut irq);
+                let mut blen = u64::from(resp.len);
+                io.io(&mut blen);
+                let mut bytes_copy = resp.bytes;
+                io.bytes(&mut bytes_copy[..usize::from(resp.len)]);
+                let mut has_sec = resp.sector_slot.is_some();
+                io.io(&mut has_sec);
+                if let Some(slot) = resp.sector_slot {
+                    let mut slen = SECTOR as u64;
+                    io.io(&mut slen);
+                    io.bytes(&mut sector_pool[usize::from(slot)]);
+                }
+            }
+        }
+
+        io.io(irq_line);
+        io.io(irq_requested);
+        io.io(xa);
+        io.io(audio_out);
+    }
+}
 
 impl std::fmt::Debug for Cdrom {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -402,7 +604,7 @@ impl Cdrom {
             result_fifo: [0; 16],
             result_len: 0,
             result_pos: 0,
-            pending_sector: [0; SECTOR],
+            pending_sector: Box::new([0; SECTOR]),
             has_pending_sector: false,
             data_fifo: [0; 0x924],
             data_len: 0,
@@ -430,24 +632,69 @@ impl Cdrom {
             second_due_cycle: u64::MAX,
             sector_due_cycle: u64::MAX,
             promote_due_cycle: u64::MAX,
-            response_queue: VecDeque::new(),
+            response_queue: VecDeque::with_capacity(16),
+            sector_pool: Box::new([[0; SECTOR]; SECTOR_POOL_SIZE]),
+            sector_pool_used: 0,
+            sector_scratch: Box::new([0; SECTOR]),
             irq_line: false,
             irq_requested: false,
             xa: XaDecoder::new(),
-            audio_out: Vec::with_capacity(4096),
+            audio_out: Vec::with_capacity(AUDIO_OUT_CAPACITY),
         }
     }
 
-    /// Reset CD-ROM controller registers and queues while keeping any inserted disc.
+    /// Reset CD-ROM controller registers and queues in place without reallocating buffers,
+    /// while keeping any inserted disc.
     pub fn reset(&mut self) {
-        let disc = self.disc.take();
-        let region = self.region;
-        *self = Self::new();
-        self.region = region;
-        if let Some(d) = disc {
-            self.disc = Some(d);
-            self.motor_on = true;
-        }
+        self.shell_open = false;
+        self.shell_was_open = false;
+        self.index = 0;
+        self.hintmsk = 0;
+        self.hintsts = 0;
+        self.hchpctl = 0;
+        self.adpctl = 0;
+        self.soundmap_ci = 0;
+        self.soundmap_buf.clear();
+        self.atv_pending = [0x80, 0x00, 0x80, 0x00];
+        self.atv_active = [0x80, 0x00, 0x80, 0x00];
+        self.param_fifo.clear();
+        self.result_fifo.fill(0);
+        self.result_len = 0;
+        self.result_pos = 0;
+        self.pending_sector.fill(0);
+        self.has_pending_sector = false;
+        self.data_fifo.fill(0);
+        self.data_len = 0;
+        self.data_pos = 0;
+        self.mode = 0;
+        self.effective_whole_sector = false;
+        self.filter_file = 0;
+        self.filter_channel = 0;
+        self.muted = false;
+        self.motor_on = self.disc.is_some();
+        self.seeking = false;
+        self.drive_mode = DriveMode::Idle;
+        self.xa_playing = false;
+        self.current_lba = 0;
+        self.setloc_lba = 0;
+        self.setloc_pending = false;
+        self.play_track = 1;
+        self.last_header.fill(0);
+        self.has_last_header = false;
+        self.report_peak_right = false;
+        self.current_cycle = 0;
+        self.pending_cmd = None;
+        self.cmd_due_cycle = u64::MAX;
+        self.second_stage = None;
+        self.second_due_cycle = u64::MAX;
+        self.sector_due_cycle = u64::MAX;
+        self.promote_due_cycle = u64::MAX;
+        self.response_queue.clear();
+        self.sector_pool_used = 0;
+        self.irq_line = false;
+        self.irq_requested = false;
+        self.xa.reset();
+        self.audio_out.clear();
     }
 
     /// Configure the console region reported by `GetID` (`SCEx`) and `Test(22h)`.
@@ -492,7 +739,7 @@ impl Cdrom {
         self.second_due_cycle = u64::MAX;
         self.sector_due_cycle = u64::MAX;
         if had_disc {
-            self.enqueue_response(5, vec![0x11, 0x08]);
+            self.enqueue_response(5, &[0x11, 0x08]);
         }
     }
 
@@ -508,6 +755,36 @@ impl Cdrom {
             return false;
         }
         self.disc.as_mut().is_some_and(|d| d.read(lba, buf))
+    }
+
+    /// Read a raw 2352-byte sector into the reusable `sector_scratch` buffer without
+    /// stack zero-initialization.
+    #[inline]
+    fn read_raw_sector_into_scratch(&mut self, lba: u32) -> bool {
+        if self.shell_open {
+            return false;
+        }
+        let buf = &mut *self.sector_scratch;
+        self.disc.as_mut().is_some_and(|d| d.read(lba, buf))
+    }
+
+    /// Allocate a free 2352-byte slot from the pre-allocated sector pool.
+    #[inline]
+    fn alloc_sector_slot(&mut self) -> Option<u8> {
+        let free = !self.sector_pool_used;
+        if free == 0 {
+            return None;
+        }
+        let idx = free.trailing_zeros() as u8;
+        self.sector_pool_used |= 1u16 << idx;
+        Some(idx)
+    }
+
+    /// Return a previously allocated sector pool slot to the free bitmap.
+    #[inline]
+    fn free_sector_slot(&mut self, slot: u8) {
+        debug_assert!(usize::from(slot) < SECTOR_POOL_SIZE);
+        self.sector_pool_used &= !(1u16 << slot);
     }
 
     /// Track list of the currently inserted disc, or an empty slice when no disc is loaded.
@@ -560,43 +837,67 @@ impl Cdrom {
     }
 
     /// Push a response onto the delivery queue, activating it immediately if no INT is pending.
-    fn enqueue_response(&mut self, irq: u8, bytes: Vec<u8>) {
-        self.enqueue_response_with_sector(irq, bytes, None);
-    }
-
-    /// Push a response with an optional paired raw sector (for `INT1`), capping queued `INT1`
-    /// sectors at the CXD1815Q 8-sector hardware buffer depth.
-    fn enqueue_response_with_sector(&mut self, irq: u8, bytes: Vec<u8>, sector: Option<Vec<u8>>) {
-        let resp = QueuedResponse { irq, bytes, sector };
+    fn enqueue_response(&mut self, irq: u8, bytes: &[u8]) {
         if (self.hintsts & 0x07) == 0 && self.response_queue.is_empty() {
-            self.deliver_response(resp);
+            self.deliver_response_bytes(irq, bytes);
         } else {
             if irq == 1 {
-                let queued_int1 = self.response_queue.iter().filter(|r| r.irq == 1).count();
-                if queued_int1 >= 8
-                    && let Some(pos) = self.response_queue.iter().position(|r| r.irq == 1)
-                {
-                    self.response_queue.remove(pos);
-                }
+                self.evict_oldest_int1_if_full();
             }
-            self.response_queue.push_back(resp);
+            self.response_queue.push_back(QueuedResponse::new(irq, bytes, None));
         }
     }
 
-    /// Load a response into the result FIFO and assert `HINTSTS[2:0]`.
-    fn deliver_response(&mut self, resp: QueuedResponse) {
-        if let Some(sec) = resp.sector
-            && sec.len() == SECTOR
-        {
-            self.pending_sector.copy_from_slice(&sec);
+    /// Push a response paired with the raw sector currently in `self.sector_scratch` (for `INT1`),
+    /// capping queued `INT1` sectors at the CXD1815Q 8-sector hardware buffer depth.
+    fn enqueue_response_with_scratch_sector(&mut self, irq: u8, bytes: &[u8]) {
+        if (self.hintsts & 0x07) == 0 && self.response_queue.is_empty() {
+            core::mem::swap(&mut self.pending_sector, &mut self.sector_scratch);
             self.has_pending_sector = true;
+            self.deliver_response_bytes(irq, bytes);
+        } else {
+            if irq == 1 {
+                self.evict_oldest_int1_if_full();
+            }
+            let slot = self.alloc_sector_slot();
+            if let Some(idx) = slot {
+                self.sector_pool[usize::from(idx)].copy_from_slice(&*self.sector_scratch);
+            }
+            self.response_queue.push_back(QueuedResponse::new(irq, bytes, slot));
         }
+    }
+
+    /// Evict the oldest queued `INT1` entry once 8 `INT1` responses are already pending.
+    fn evict_oldest_int1_if_full(&mut self) {
+        let queued_int1 = self.response_queue.iter().filter(|r| r.irq == 1).count();
+        if queued_int1 >= 8
+            && let Some(pos) = self.response_queue.iter().position(|r| r.irq == 1)
+            && let Some(evicted) = self.response_queue.remove(pos)
+            && let Some(slot) = evicted.sector_slot
+        {
+            self.free_sector_slot(slot);
+        }
+    }
+
+    /// Load a queued response into the result FIFO, promote any paired sector, and assert `HINTSTS[2:0]`.
+    fn deliver_response(&mut self, resp: QueuedResponse) {
+        if let Some(slot) = resp.sector_slot {
+            self.pending_sector.copy_from_slice(&self.sector_pool[usize::from(slot)]);
+            self.has_pending_sector = true;
+            self.free_sector_slot(slot);
+        }
+        self.deliver_response_bytes(resp.irq, resp.as_bytes());
+    }
+
+    /// Load response bytes directly into the result FIFO and assert `HINTSTS[2:0]`.
+    #[inline]
+    fn deliver_response_bytes(&mut self, irq: u8, bytes: &[u8]) {
         self.result_fifo.fill(0);
-        let len = resp.bytes.len().min(16);
-        self.result_fifo[..len].copy_from_slice(&resp.bytes[..len]);
+        let len = bytes.len().min(MAX_RESPONSE_BYTES);
+        self.result_fifo[..len].copy_from_slice(&bytes[..len]);
         self.result_len = len;
         self.result_pos = 0;
-        self.hintsts = (self.hintsts & !0x07) | (resp.irq & 0x07);
+        self.hintsts = (self.hintsts & !0x07) | (irq & 0x07);
         self.update_irq_line();
     }
 
@@ -664,14 +965,31 @@ impl Cdrom {
     }
 
     /// Read a 16-bit halfword from `RDDATA` (2 sequential bytes, little-endian).
+    #[inline]
     pub fn read_data16(&mut self) -> u16 {
+        if self.data_pos + 2 <= self.data_len {
+            let p = self.data_pos;
+            self.data_pos = p + 2;
+            return u16::from_le_bytes([self.data_fifo[p], self.data_fifo[p + 1]]);
+        }
         let lo = u16::from(self.read_data_byte());
         let hi = u16::from(self.read_data_byte());
         lo | (hi << 8)
     }
 
     /// Read a 32-bit word for DMA3 transfers from the active data sector buffer.
+    #[inline]
     pub fn read_dma_word(&mut self) -> u32 {
+        if self.data_pos + 4 <= self.data_len {
+            let p = self.data_pos;
+            self.data_pos = p + 4;
+            return u32::from_le_bytes([
+                self.data_fifo[p],
+                self.data_fifo[p + 1],
+                self.data_fifo[p + 2],
+                self.data_fifo[p + 3],
+            ]);
+        }
         let b0 = u32::from(self.read_data_byte());
         let b1 = u32::from(self.read_data_byte());
         let b2 = u32::from(self.read_data_byte());
@@ -900,7 +1218,7 @@ impl Cdrom {
         match cmd {
             // 0x01 Nop: returns stat, clears ShellOpen latch if door is closed.
             0x01 => {
-                self.enqueue_response(3, vec![stat]);
+                self.enqueue_response(3, &[stat]);
                 if !self.shell_open {
                     self.shell_was_open = false;
                 }
@@ -908,27 +1226,27 @@ impl Cdrom {
             // 0x02 Setloc(amm, ass, asect)
             0x02 => {
                 if pcount < 3 {
-                    self.enqueue_response(5, vec![stat | 0x01, 0x20]);
+                    self.enqueue_response(5, &[stat | 0x01, 0x20]);
                     return;
                 }
                 if let Some(lba) = bcd_msf_to_lba(params[0], params[1], params[2]) {
                     self.setloc_lba = lba;
                     self.setloc_pending = true;
-                    self.enqueue_response(3, vec![stat]);
+                    self.enqueue_response(3, &[stat]);
                 } else {
-                    self.enqueue_response(5, vec![stat | 0x01, 0x10]);
+                    self.enqueue_response(5, &[stat | 0x01, 0x10]);
                 }
             }
             // 0x03 Play([track_bcd])
             0x03 => {
                 if !self.has_disc() {
-                    self.enqueue_response(5, vec![stat | 0x01, 0x80]);
+                    self.enqueue_response(5, &[stat | 0x01, 0x80]);
                     return;
                 }
                 let track_param = if pcount >= 1 { params[0] } else { 0 };
                 if track_param != 0 {
                     let Some(tnum) = from_bcd(track_param) else {
-                        self.enqueue_response(5, vec![stat | 0x01, 0x10]);
+                        self.enqueue_response(5, &[stat | 0x01, 0x10]);
                         return;
                     };
                     if let Some(disc) = &self.disc {
@@ -959,22 +1277,24 @@ impl Cdrom {
                 self.second_due_cycle = u64::MAX;
                 self.sector_due_cycle =
                     self.current_cycle.saturating_add(self.sector_period_cycles());
-                self.enqueue_response(3, vec![self.stat_byte()]);
+                let new_stat = self.stat_byte();
+                self.enqueue_response(3, &[new_stat]);
             }
             // 0x04 Forward / 0x05 Backward
             0x04 | 0x05 => {
                 if !matches!(self.drive_mode, DriveMode::Playing { .. }) {
-                    self.enqueue_response(5, vec![stat | 0x01, 0x80]);
+                    self.enqueue_response(5, &[stat | 0x01, 0x80]);
                     return;
                 }
                 let step = if cmd == 0x04 { 4 } else { -4 };
                 self.drive_mode = DriveMode::Playing { speed_step: step };
-                self.enqueue_response(3, vec![self.stat_byte()]);
+                let new_stat = self.stat_byte();
+                self.enqueue_response(3, &[new_stat]);
             }
             // 0x06 ReadN / 0x1B ReadS
             0x06 | 0x1B => {
                 if !self.has_disc() {
-                    self.enqueue_response(5, vec![stat | 0x01, 0x80]);
+                    self.enqueue_response(5, &[stat | 0x01, 0x80]);
                     return;
                 }
                 if self.setloc_pending {
@@ -989,19 +1309,20 @@ impl Cdrom {
                 self.second_due_cycle = u64::MAX;
                 self.sector_due_cycle =
                     self.current_cycle.saturating_add(self.sector_period_cycles());
-                self.enqueue_response(3, vec![self.stat_byte()]);
+                let new_stat = self.stat_byte();
+                self.enqueue_response(3, &[new_stat]);
             }
             // 0x07 MotorOn
             0x07 => {
                 if !self.has_disc() {
-                    self.enqueue_response(5, vec![stat | 0x01, 0x80]);
+                    self.enqueue_response(5, &[stat | 0x01, 0x80]);
                     return;
                 }
                 if self.motor_on {
-                    self.enqueue_response(5, vec![stat | 0x01, 0x20]);
+                    self.enqueue_response(5, &[stat | 0x01, 0x20]);
                     return;
                 }
-                self.enqueue_response(3, vec![stat]);
+                self.enqueue_response(3, &[stat]);
                 self.second_stage = Some(SecondStage::MotorOn);
                 self.second_due_cycle = self.current_cycle.saturating_add(40_000);
             }
@@ -1012,7 +1333,7 @@ impl Cdrom {
                 self.xa_playing = false;
                 self.sector_due_cycle = u64::MAX;
                 let first_stat = self.stat_byte();
-                self.enqueue_response(3, vec![first_stat]);
+                self.enqueue_response(3, &[first_stat]);
                 self.second_stage = Some(SecondStage::Stop);
                 self.second_due_cycle = self.current_cycle.saturating_add(50_000);
             }
@@ -1024,7 +1345,7 @@ impl Cdrom {
                 self.seeking = false;
                 self.xa_playing = false;
                 self.sector_due_cycle = u64::MAX;
-                self.enqueue_response(3, vec![first_stat]);
+                self.enqueue_response(3, &[first_stat]);
                 self.second_stage = Some(SecondStage::Pause);
                 let delay = if was_active { 100_000 } else { 8_000 };
                 self.second_due_cycle = self.current_cycle.saturating_add(delay);
@@ -1043,34 +1364,35 @@ impl Cdrom {
                 self.effective_whole_sector = true;
                 self.muted = false;
                 self.motor_on = self.has_disc();
-                self.enqueue_response(3, vec![self.stat_byte()]);
+                let new_stat = self.stat_byte();
+                self.enqueue_response(3, &[new_stat]);
                 self.second_stage = Some(SecondStage::Init);
                 self.second_due_cycle = self.current_cycle.saturating_add(40_000);
             }
             // 0x0B Mute
             0x0B => {
                 self.muted = true;
-                self.enqueue_response(3, vec![stat]);
+                self.enqueue_response(3, &[stat]);
             }
             // 0x0C Demute
             0x0C => {
                 self.muted = false;
-                self.enqueue_response(3, vec![stat]);
+                self.enqueue_response(3, &[stat]);
             }
             // 0x0D Setfilter(file, channel)
             0x0D => {
                 if pcount < 2 {
-                    self.enqueue_response(5, vec![stat | 0x01, 0x20]);
+                    self.enqueue_response(5, &[stat | 0x01, 0x20]);
                     return;
                 }
                 self.filter_file = params[0];
                 self.filter_channel = params[1];
-                self.enqueue_response(3, vec![stat]);
+                self.enqueue_response(3, &[stat]);
             }
             // 0x0E Setmode(mode)
             0x0E => {
                 if pcount < 1 {
-                    self.enqueue_response(5, vec![stat | 0x01, 0x20]);
+                    self.enqueue_response(5, &[stat | 0x01, 0x20]);
                     return;
                 }
                 self.mode = params[0];
@@ -1078,75 +1400,75 @@ impl Cdrom {
                 if (self.mode & 0x10) == 0 {
                     self.effective_whole_sector = (self.mode & 0x20) != 0;
                 }
-                self.enqueue_response(3, vec![stat]);
+                self.enqueue_response(3, &[stat]);
             }
             // 0x0F Getparam
             0x0F => {
-                self.enqueue_response(
-                    3,
-                    vec![stat, self.mode, 0x00, self.filter_file, self.filter_channel],
-                );
+                let resp = [stat, self.mode, 0x00, self.filter_file, self.filter_channel];
+                self.enqueue_response(3, &resp);
             }
             // 0x10 GetlocL
             0x10 => {
                 if !self.has_disc() || self.seeking || !self.has_last_header {
-                    self.enqueue_response(5, vec![stat | 0x01, 0x80]);
+                    self.enqueue_response(5, &[stat | 0x01, 0x80]);
                     return;
                 }
-                self.enqueue_response(3, self.last_header.to_vec());
+                let header = self.last_header;
+                self.enqueue_response(3, &header);
             }
             // 0x11 GetlocP
             0x11 => {
                 if !self.has_disc() {
-                    self.enqueue_response(5, vec![stat | 0x01, 0x80]);
+                    self.enqueue_response(5, &[stat | 0x01, 0x80]);
                     return;
                 }
                 let (track, index, rmm, rss, rff, amm, ass, asect) = self.subq_position();
-                self.enqueue_response(3, vec![track, index, rmm, rss, rff, amm, ass, asect]);
+                self.enqueue_response(3, &[track, index, rmm, rss, rff, amm, ass, asect]);
             }
             // 0x12 SetSession(session)
             0x12 => {
                 if pcount < 1 {
-                    self.enqueue_response(5, vec![stat | 0x01, 0x20]);
+                    self.enqueue_response(5, &[stat | 0x01, 0x20]);
                     return;
                 }
                 let session = params[0];
                 if session == 0 {
-                    self.enqueue_response(5, vec![stat | 0x01, 0x10]);
+                    self.enqueue_response(5, &[stat | 0x01, 0x10]);
                     return;
                 }
                 if !self.has_disc() || self.drive_mode != DriveMode::Idle {
-                    self.enqueue_response(5, vec![stat | 0x01, 0x80]);
+                    self.enqueue_response(5, &[stat | 0x01, 0x80]);
                     return;
                 }
                 self.seeking = true;
-                self.enqueue_response(3, vec![self.stat_byte()]);
+                let new_stat = self.stat_byte();
+                self.enqueue_response(3, &[new_stat]);
                 self.second_stage = Some(SecondStage::SetSession(session));
                 self.second_due_cycle = self.current_cycle.saturating_add(40_000);
             }
             // 0x13 GetTN -> (stat, first_bcd, last_bcd)
             0x13 => {
                 let Some(disc) = self.disc.as_ref().filter(|_| !self.shell_open) else {
-                    self.enqueue_response(5, vec![stat | 0x01, 0x80]);
+                    self.enqueue_response(5, &[stat | 0x01, 0x80]);
                     return;
                 };
                 let tracks = disc.tracks();
                 let first = tracks.first().map_or(1, |t| t.number);
                 let last = tracks.last().map_or(1, |t| t.number);
-                self.enqueue_response(3, vec![stat, to_bcd(first), to_bcd(last)]);
+                self.enqueue_response(3, &[stat, to_bcd(first), to_bcd(last)]);
             }
             // 0x14 GetTD(track_bcd) -> (stat, mm_bcd, ss_bcd)
             0x14 => {
                 if pcount < 1 {
-                    self.enqueue_response(5, vec![stat | 0x01, 0x20]);
+                    self.enqueue_response(5, &[stat | 0x01, 0x20]);
                     return;
                 }
                 let Some(disc) = self.disc.as_ref().filter(|_| !self.shell_open) else {
-                    self.enqueue_response(5, vec![stat | 0x01, 0x80]);
+                    self.enqueue_response(5, &[stat | 0x01, 0x80]);
                     return;
                 };
                 let Some(tnum) = from_bcd(params[0]) else {
-                    self.enqueue_response(5, vec![stat | 0x01, 0x10]);
+                    self.enqueue_response(5, &[stat | 0x01, 0x10]);
                     return;
                 };
                 let lba = if tnum == 0 {
@@ -1154,16 +1476,16 @@ impl Cdrom {
                 } else if let Some(tr) = disc.tracks().iter().find(|t| t.number == tnum) {
                     tr.start
                 } else {
-                    self.enqueue_response(5, vec![stat | 0x01, 0x10]);
+                    self.enqueue_response(5, &[stat | 0x01, 0x10]);
                     return;
                 };
                 let (mm, ss, _) = lba_to_bcd_msf(lba);
-                self.enqueue_response(3, vec![stat, mm, ss]);
+                self.enqueue_response(3, &[stat, mm, ss]);
             }
             // 0x15 SeekL / 0x16 SeekP
             0x15 | 0x16 => {
                 if !self.has_disc() {
-                    self.enqueue_response(5, vec![stat | 0x01, 0x80]);
+                    self.enqueue_response(5, &[stat | 0x01, 0x80]);
                     return;
                 }
                 let target = if self.setloc_pending {
@@ -1177,7 +1499,8 @@ impl Cdrom {
                 self.seeking = true;
                 self.xa_playing = false;
                 self.sector_due_cycle = u64::MAX;
-                self.enqueue_response(3, vec![self.stat_byte()]);
+                let new_stat = self.stat_byte();
+                self.enqueue_response(3, &[new_stat]);
                 self.second_stage = Some(if cmd == 0x15 {
                     SecondStage::SeekL(target)
                 } else {
@@ -1188,7 +1511,7 @@ impl Cdrom {
             // 0x19 Test(sub, ...)
             0x19 => {
                 if pcount < 1 {
-                    self.enqueue_response(5, vec![stat | 0x01, 0x20]);
+                    self.enqueue_response(5, &[stat | 0x01, 0x20]);
                     return;
                 }
                 match params[0] {
@@ -1197,35 +1520,35 @@ impl Cdrom {
                     // On genuine unmodded hardware outside the lead-in wobble groove, no SCEx
                     // strings arrive, so both counters stay (0, 0). Returning non-zero mimics
                     // a modchip and triggers anti-modchip lockout in retail games.
-                    0x04 => self.enqueue_response(3, vec![stat]),
-                    0x05 => self.enqueue_response(3, vec![0, 0]),
+                    0x04 => self.enqueue_response(3, &[stat]),
+                    0x05 => self.enqueue_response(3, &[0, 0]),
                     // 10 Jan 1997, vC2 (PU-18 US/EUR retail)
-                    0x20 => self.enqueue_response(3, vec![0x97, 0x01, 0x10, 0xC2]),
+                    0x20 => self.enqueue_response(3, &[0x97, 0x01, 0x10, 0xC2]),
                     // Switches: bit 0 = POS0, bit 1 = DoorOpen
                     0x21 => {
                         let sw = u8::from(self.current_lba == 0) | (u8::from(self.shell_open) << 1);
-                        self.enqueue_response(3, vec![sw]);
+                        self.enqueue_response(3, &[sw]);
                     }
-                    0x22 => self.enqueue_response(3, self.region.test22_string().to_vec()),
-                    0x23 => self.enqueue_response(3, b"CXD2545Q".to_vec()),
-                    0x24 => self.enqueue_response(3, b"CXD2510Q".to_vec()),
-                    0x25 => self.enqueue_response(3, b"CXD1815Q".to_vec()),
-                    _ => self.enqueue_response(5, vec![stat | 0x01, 0x10]),
+                    0x22 => self.enqueue_response(3, self.region.test22_string()),
+                    0x23 => self.enqueue_response(3, b"CXD2545Q"),
+                    0x24 => self.enqueue_response(3, b"CXD2510Q"),
+                    0x25 => self.enqueue_response(3, b"CXD1815Q"),
+                    _ => self.enqueue_response(5, &[stat | 0x01, 0x10]),
                 }
             }
             // 0x1A GetID
             0x1A => {
                 if self.shell_open {
-                    self.enqueue_response(5, vec![0x11, 0x80]);
+                    self.enqueue_response(5, &[0x11, 0x80]);
                     return;
                 }
-                self.enqueue_response(3, vec![stat]);
+                self.enqueue_response(3, &[stat]);
                 self.second_stage = Some(SecondStage::GetId);
                 self.second_due_cycle = self.current_cycle.saturating_add(19_000);
             }
             // 0x1C Reset
             0x1C => {
-                self.enqueue_response(3, vec![stat]);
+                self.enqueue_response(3, &[stat]);
                 self.drive_mode = DriveMode::Idle;
                 self.seeking = false;
                 self.xa_playing = false;
@@ -1242,19 +1565,20 @@ impl Cdrom {
             // 0x1E ReadTOC
             0x1E => {
                 if !self.has_disc() {
-                    self.enqueue_response(5, vec![stat | 0x01, 0x80]);
+                    self.enqueue_response(5, &[stat | 0x01, 0x80]);
                     return;
                 }
                 self.drive_mode = DriveMode::Idle;
                 self.seeking = false;
                 self.sector_due_cycle = u64::MAX;
-                self.enqueue_response(3, vec![self.stat_byte()]);
+                let new_stat = self.stat_byte();
+                self.enqueue_response(3, &[new_stat]);
                 self.second_stage = Some(SecondStage::ReadToc);
                 self.second_due_cycle = self.current_cycle.saturating_add(40_000);
             }
             // Unsupported command
             _ => {
-                self.enqueue_response(5, vec![stat | 0x01, 0x40]);
+                self.enqueue_response(5, &[stat | 0x01, 0x40]);
             }
         }
     }
@@ -1264,38 +1588,38 @@ impl Cdrom {
             SecondStage::GetId => {
                 let Some(disc) = &self.disc else {
                     // No disc inserted
-                    self.enqueue_response(5, vec![0x08, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+                    self.enqueue_response(5, &[0x08, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
                     return;
                 };
                 if !disc.is_data_disc() {
                     // Audio-only CD
-                    self.enqueue_response(5, vec![0x0A, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+                    self.enqueue_response(5, &[0x0A, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
                 } else {
                     // Licensed Mode 2 PlayStation disc
-                    self.enqueue_response(
-                        2,
-                        vec![0x02, 0x00, 0x20, 0x00, b'S', b'C', b'E', self.region.scex_letter()],
-                    );
+                    let letter = self.region.scex_letter();
+                    self.enqueue_response(2, &[0x02, 0x00, 0x20, 0x00, b'S', b'C', b'E', letter]);
                 }
             }
             SecondStage::Pause | SecondStage::Init | SecondStage::ReadToc => {
-                self.enqueue_response(2, vec![self.stat_byte()]);
+                let stat = self.stat_byte();
+                self.enqueue_response(2, &[stat]);
             }
             SecondStage::Stop => {
                 self.motor_on = false;
                 self.current_lba = 0;
                 self.has_last_header = false;
-                self.enqueue_response(2, vec![self.stat_byte()]);
+                let stat = self.stat_byte();
+                self.enqueue_response(2, &[stat]);
             }
             SecondStage::MotorOn => {
                 self.motor_on = true;
-                self.enqueue_response(2, vec![self.stat_byte()]);
+                let stat = self.stat_byte();
+                self.enqueue_response(2, &[stat]);
             }
             SecondStage::SeekL(target) => {
                 self.seeking = false;
                 self.current_lba = target;
                 self.xa.reset();
-                let mut raw = [0u8; SECTOR];
                 let is_audio = self
                     .disc
                     .as_ref()
@@ -1303,28 +1627,32 @@ impl Cdrom {
                     .is_some_and(|t| t.kind == TrackKind::Audio);
                 if is_audio {
                     self.motor_on = false;
-                    self.enqueue_response(5, vec![self.stat_byte() | 0x04, 0x04]);
+                    let stat = self.stat_byte();
+                    self.enqueue_response(5, &[stat | 0x04, 0x04]);
                     return;
                 }
-                if self.read_raw_sector(target, &mut raw) {
-                    self.last_header.copy_from_slice(&raw[12..20]);
+                if self.read_raw_sector_into_scratch(target) {
+                    self.last_header.copy_from_slice(&self.sector_scratch[12..20]);
                     self.has_last_header = true;
                 }
-                self.enqueue_response(2, vec![self.stat_byte()]);
+                let stat = self.stat_byte();
+                self.enqueue_response(2, &[stat]);
             }
             SecondStage::SeekP(target) => {
                 self.seeking = false;
                 self.current_lba = target;
                 self.xa.reset();
-                self.enqueue_response(2, vec![self.stat_byte()]);
+                let stat = self.stat_byte();
+                self.enqueue_response(2, &[stat]);
             }
             SecondStage::SetSession(session) => {
                 self.seeking = false;
                 if session == 1 {
-                    self.enqueue_response(2, vec![self.stat_byte()]);
+                    let stat = self.stat_byte();
+                    self.enqueue_response(2, &[stat]);
                 } else {
                     self.motor_on = false;
-                    self.enqueue_response(5, vec![0x06, 0x40]);
+                    self.enqueue_response(5, &[0x06, 0x40]);
                 }
             }
         }
@@ -1345,16 +1673,17 @@ impl Cdrom {
                     self.motor_on = false;
                     self.xa_playing = false;
                     self.sector_due_cycle = u64::MAX;
-                    self.enqueue_response(4, vec![self.stat_byte()]);
+                    let stat = self.stat_byte();
+                    self.enqueue_response(4, &[stat]);
                     return;
                 }
 
                 let lba = self.current_lba;
                 self.current_lba = self.current_lba.saturating_add(1);
 
-                let mut raw = [0u8; SECTOR];
-                if !self.read_raw_sector(lba, &mut raw) {
-                    self.enqueue_response(5, vec![self.stat_byte() | 0x04, 0x80]);
+                if !self.read_raw_sector_into_scratch(lba) {
+                    let stat = self.stat_byte();
+                    self.enqueue_response(5, &[stat | 0x04, 0x80]);
                     return;
                 }
 
@@ -1368,19 +1697,20 @@ impl Cdrom {
                     // Reading CD-DA track without Setmode.0 (CDDA) enabled -> error 40h.
                     self.drive_mode = DriveMode::Idle;
                     self.sector_due_cycle = u64::MAX;
-                    self.enqueue_response(5, vec![self.stat_byte() | 0x01, 0x40]);
+                    let stat = self.stat_byte();
+                    self.enqueue_response(5, &[stat | 0x01, 0x40]);
                     return;
                 }
 
                 if !track_is_audio {
-                    self.last_header.copy_from_slice(&raw[12..20]);
+                    self.last_header.copy_from_slice(&self.sector_scratch[12..20]);
                     self.has_last_header = true;
 
-                    let sector_mode = raw[15];
-                    let file_num = raw[16];
-                    let chan_num = raw[17];
-                    let submode = raw[18];
-                    let coding_info = raw[19];
+                    let sector_mode = self.sector_scratch[15];
+                    let file_num = self.sector_scratch[16];
+                    let chan_num = self.sector_scratch[17];
+                    let submode = self.sector_scratch[18];
+                    let coding_info = self.sector_scratch[19];
 
                     let is_adpcm_sector = sector_mode == 2 && (submode & 0x44) == 0x44;
                     let filter_enabled = (self.mode & 0x08) != 0;
@@ -1392,7 +1722,7 @@ impl Cdrom {
                         self.xa_playing = true;
                         let muted = self.muted || (self.adpctl & 1) != 0;
                         self.xa.decode_sector(
-                            &raw[24..24 + 0x900],
+                            &self.sector_scratch[24..24 + 0x900],
                             coding_info,
                             self.atv_active,
                             muted,
@@ -1415,14 +1745,15 @@ impl Cdrom {
                 if (self.mode & 0x10) != 0 {
                     stat |= 1 << 3; // IdError when Ignore Bit is set
                 }
-                self.enqueue_response_with_sector(1, vec![stat], Some(raw.to_vec()));
+                self.enqueue_response_with_scratch_sector(1, &[stat]);
             }
             DriveMode::Playing { speed_step } => {
                 if self.current_lba >= total_sectors {
                     self.drive_mode = DriveMode::Idle;
                     self.motor_on = false;
                     self.sector_due_cycle = u64::MAX;
-                    self.enqueue_response(4, vec![self.stat_byte()]);
+                    let stat = self.stat_byte();
+                    self.enqueue_response(4, &[stat]);
                     return;
                 }
 
@@ -1433,12 +1764,12 @@ impl Cdrom {
                 {
                     self.drive_mode = DriveMode::Idle;
                     self.sector_due_cycle = u64::MAX;
-                    self.enqueue_response(4, vec![self.stat_byte()]);
+                    let stat = self.stat_byte();
+                    self.enqueue_response(4, &[stat]);
                     return;
                 }
 
                 let lba = self.current_lba;
-                let mut raw = [0u8; SECTOR];
                 let mut peak: u16 = 0;
 
                 let is_audio = self
@@ -1447,14 +1778,18 @@ impl Cdrom {
                     .and_then(|d| d.track_at(lba))
                     .is_some_and(|t| t.kind == TrackKind::Audio);
 
-                if is_audio && self.read_raw_sector(lba, &mut raw) {
+                if is_audio && self.read_raw_sector_into_scratch(lba) {
                     // 588 stereo 16-bit PCM frames per CD-DA sector (588 * 4 = 2352 bytes).
-                    for frame in raw.as_chunks::<4>().0 {
+                    self.audio_out.reserve(588);
+                    let atv = self.atv_active;
+                    let muted = self.muted;
+                    let peak_right = self.report_peak_right;
+                    for frame in self.sector_scratch.as_chunks::<4>().0 {
                         let l = i16::from_le_bytes([frame[0], frame[1]]);
                         let r = i16::from_le_bytes([frame[2], frame[3]]);
-                        let ch_sample = if self.report_peak_right { r } else { l };
+                        let ch_sample = if peak_right { r } else { l };
                         peak = peak.max(ch_sample.unsigned_abs().min(0x7FFF));
-                        self.audio_out.push(mix_cd_volume(l, r, self.atv_active, self.muted));
+                        self.audio_out.push(mix_cd_volume(l, r, atv, muted));
                     }
                 } else {
                     // Data sectors played as CD-DA output silence per psx-spx.
@@ -1471,10 +1806,11 @@ impl Cdrom {
                         let peak_word =
                             (peak & 0x7FFF) | if self.report_peak_right { 0x8000 } else { 0 };
                         self.report_peak_right = !self.report_peak_right;
+                        let stat = self.stat_byte();
                         self.enqueue_response(
                             1,
-                            vec![
-                                self.stat_byte(),
+                            &[
+                                stat,
                                 track,
                                 index,
                                 m,
@@ -1558,7 +1894,7 @@ impl Cdrom {
             result_fifo: self.result_fifo,
             result_len: self.result_len,
             result_pos: self.result_pos,
-            pending_sector: self.pending_sector,
+            pending_sector: self.pending_sector.clone(),
             has_pending_sector: self.has_pending_sector,
             data_fifo: self.data_fifo,
             data_len: self.data_len,
@@ -1587,6 +1923,9 @@ impl Cdrom {
             sector_due_cycle: self.sector_due_cycle,
             promote_due_cycle: self.promote_due_cycle,
             response_queue: self.response_queue.clone(),
+            sector_pool: self.sector_pool.clone(),
+            sector_pool_used: self.sector_pool_used,
+            sector_scratch: Box::new([0; SECTOR]),
             irq_line: self.irq_line,
             irq_requested: self.irq_requested,
             xa: self.xa.clone(),
@@ -1966,5 +2305,429 @@ mod tests {
         let mut samples = Vec::new();
         cd.drain_audio(|l, r| samples.push((l, r)));
         assert_eq!(samples.len(), 588);
+    }
+
+    #[test]
+    fn sector_pool_cycles_past_16_sectors_with_eviction_and_zero_leaks() {
+        let mut cd = Cdrom::new();
+        let total = 48u32;
+        let sectors = (0..total).map(|lba| make_mode2_sector(lba, (lba + 1) as u8)).collect();
+        cd.insert_memory_disc(
+            vec![Track { number: 1, kind: TrackKind::Data, pause: 0, start: 0, end: total }],
+            sectors,
+        );
+
+        // Setmode = 0x80 (2x speed) + ReadN.
+        cd.write8(0, 0);
+        cd.write8(2, 0x80);
+        cd.write8(1, 0x0E);
+        let mut cycle = 30_000u64;
+        cd.step_to(cycle);
+        assert_eq!(ack_int(&mut cd).0, 3);
+
+        cd.write8(0, 0);
+        cd.write8(1, 0x06);
+        cycle += 30_000;
+        cd.step_to(cycle);
+        assert_eq!(ack_int(&mut cd).0, 3);
+
+        // Stream 20 sectors immediately (zero pool slots used, exercises direct scratch swap).
+        for lba in 0..20u32 {
+            cycle += CYCLES_PER_SECTOR_2X;
+            cd.step_to(cycle);
+            assert_eq!(cd.sector_pool_used, 0);
+            assert_eq!(ack_int(&mut cd).0, 1);
+            cd.write8(0, 0);
+            cd.write8(3, 0x80); // BFRD=1
+            let tag = (lba + 1) as u8;
+            let expected_word = u32::from_le_bytes([
+                tag,
+                tag.wrapping_add(1),
+                tag.wrapping_add(2),
+                tag.wrapping_add(3),
+            ]);
+            assert_eq!(cd.read_dma_word(), expected_word);
+            let expected_half = u16::from_le_bytes([tag.wrapping_add(4), tag.wrapping_add(5)]);
+            assert_eq!(cd.read_data16(), expected_half);
+        }
+
+        // Now let 12 sectors arrive without acknowledging INT1:
+        // LBA 20 is delivered immediately; LBAs 21..=31 queue with 8-sector cap, so 21, 22, 23 are
+        // evicted and LBAs 24..=31 remain in the 8 queued INT1 slots.
+        cycle += CYCLES_PER_SECTOR_2X * 12;
+        cd.step_to(cycle);
+        assert_eq!(cd.response_queue.len(), 8);
+        assert_eq!(cd.sector_pool_used.count_ones(), 8);
+
+        // Pause reading so no more sectors arrive while draining the queued burst.
+        // Deliver all 9 sectors (LBA 20, then LBAs 24..=31) and verify each payload.
+        let expected_lbas = [20u32, 24, 25, 26, 27, 28, 29, 30, 31];
+        for (i, &lba) in expected_lbas.iter().enumerate() {
+            let (irq, _) = ack_int(&mut cd);
+            assert_eq!(irq, 1, "burst sector {i} (lba {lba})");
+            cd.write8(0, 0);
+            cd.write8(3, 0x80);
+            let tag = (lba + 1) as u8;
+            assert_eq!(cd.read8(2), tag, "payload mismatch for lba {lba}");
+            if i + 1 < expected_lbas.len() {
+                cycle += IRQ_PROMOTE_CYCLES;
+                cd.step_to(cycle);
+            }
+        }
+        assert!(cd.response_queue.is_empty());
+        assert_eq!(cd.sector_pool_used, 0);
+
+        // Queue another 10 sectors (LBAs 32..=41) to cycle pool slots well past 16 total allocations.
+        cycle += CYCLES_PER_SECTOR_2X * 10;
+        cd.step_to(cycle);
+        assert_eq!(cd.response_queue.len(), 8);
+        assert_eq!(cd.sector_pool_used.count_ones(), 8);
+        let expected_lbas_2 = [32u32, 34, 35, 36, 37, 38, 39, 40, 41];
+        for (i, &lba) in expected_lbas_2.iter().enumerate() {
+            let (irq, _) = ack_int(&mut cd);
+            assert_eq!(irq, 1);
+            cd.write8(0, 0);
+            cd.write8(3, 0x80);
+            assert_eq!(cd.read8(2), (lba + 1) as u8);
+            if i + 1 < expected_lbas_2.len() {
+                cycle += IRQ_PROMOTE_CYCLES;
+                cd.step_to(cycle);
+            }
+        }
+        assert!(cd.response_queue.is_empty());
+        assert_eq!(cd.sector_pool_used, 0);
+    }
+
+    #[test]
+    fn xa_adpcm_decoding_matches_reference_across_all_modes_and_mute() {
+        const POS_FILTER: [i32; 4] = [0, 60, 115, 98];
+        const NEG_FILTER: [i32; 4] = [0, 0, -52, -55];
+
+        struct RefXa {
+            old: [i32; 2],
+            older: [i32; 2],
+            ring_l: [i16; 32],
+            ring_r: [i16; 32],
+            ring_pos: usize,
+            sixstep: u8,
+        }
+        impl RefXa {
+            fn new() -> Self {
+                Self {
+                    old: [0; 2],
+                    older: [0; 2],
+                    ring_l: [0; 32],
+                    ring_r: [0; 32],
+                    ring_pos: 0,
+                    sixstep: 6,
+                }
+            }
+            fn dec4(&mut self, group: &[u8], blk: usize, nibble: usize, ch: usize) -> [i16; 28] {
+                let hdr = group[4 + blk * 2 + nibble];
+                let mut shift_raw = hdr & 0x0F;
+                if shift_raw > 12 {
+                    shift_raw = 9;
+                }
+                let shift = 12 - shift_raw;
+                let filter = usize::from((hdr >> 4) & 3);
+                let mut out = [0i16; 28];
+                for (j, slot) in out.iter_mut().enumerate() {
+                    let raw_nib = (group[16 + blk + j * 4] >> (nibble * 4)) & 0x0F;
+                    let signed_nib = i32::from((raw_nib << 4) as i8 >> 4);
+                    let s = ((signed_nib << shift)
+                        + ((self.old[ch] * POS_FILTER[filter]
+                            + self.older[ch] * NEG_FILTER[filter]
+                            + 32)
+                            >> 6))
+                        .clamp(-0x8000, 0x7FFF);
+                    *slot = s as i16;
+                    self.older[ch] = self.old[ch];
+                    self.old[ch] = s;
+                }
+                out
+            }
+            fn dec8(&mut self, group: &[u8], blk: usize, ch: usize) -> [i16; 28] {
+                let hdr = group[4 + blk];
+                let mut shift_raw = hdr & 0x0F;
+                if shift_raw > 12 {
+                    shift_raw = 9;
+                }
+                let filter = usize::from((hdr >> 4) & 3);
+                let mut out = [0i16; 28];
+                for (j, slot) in out.iter_mut().enumerate() {
+                    let byte = i32::from(group[16 + blk + j * 4] as i8);
+                    let scaled = (byte << 8) >> shift_raw;
+                    let s = (scaled
+                        + ((self.old[ch] * POS_FILTER[filter]
+                            + self.older[ch] * NEG_FILTER[filter]
+                            + 32)
+                            >> 6))
+                        .clamp(-0x8000, 0x7FFF);
+                    *slot = s as i16;
+                    self.older[ch] = self.old[ch];
+                    self.old[ch] = s;
+                }
+                out
+            }
+            fn push(
+                &mut self,
+                l: i16,
+                r: i16,
+                atv: [u8; 4],
+                muted: bool,
+                out: &mut Vec<(i16, i16)>,
+            ) {
+                self.ring_l[self.ring_pos & 31] = l;
+                self.ring_r[self.ring_pos & 31] = r;
+                self.ring_pos = self.ring_pos.wrapping_add(1);
+                self.sixstep -= 1;
+                if self.sixstep == 0 {
+                    self.sixstep = 6;
+                    for table in &ps1_tables::XA_ZIGZAG {
+                        let mut sum_l = 0i32;
+                        let mut sum_r = 0i32;
+                        for (idx, &coeff) in table.iter().enumerate() {
+                            let ri = self.ring_pos.wrapping_sub(idx + 1) & 31;
+                            sum_l += (i32::from(self.ring_l[ri]) * i32::from(coeff)) >> 15;
+                            sum_r += (i32::from(self.ring_r[ri]) * i32::from(coeff)) >> 15;
+                        }
+                        let sl = sum_l.clamp(-0x8000, 0x7FFF) as i16;
+                        let sr = sum_r.clamp(-0x8000, 0x7FFF) as i16;
+                        out.push(mix_cd_volume(sl, sr, atv, muted));
+                    }
+                }
+            }
+            fn decode(
+                &mut self,
+                payload: &[u8],
+                ci: u8,
+                atv: [u8; 4],
+                muted: bool,
+                out: &mut Vec<(i16, i16)>,
+            ) {
+                let stereo = (ci & 0x01) != 0;
+                let half_rate = (ci & 0x04) != 0;
+                let bits8 = (ci & 0x10) != 0;
+                for group in payload[..18 * 128].as_chunks::<128>().0 {
+                    if bits8 {
+                        if stereo {
+                            for blk in 0..2 {
+                                let l = self.dec8(group, blk * 2, 0);
+                                let r = self.dec8(group, blk * 2 + 1, 1);
+                                for i in 0..28 {
+                                    self.push(l[i], r[i], atv, muted, out);
+                                    if half_rate {
+                                        self.push(l[i], r[i], atv, muted, out);
+                                    }
+                                }
+                            }
+                        } else {
+                            for blk in 0..4 {
+                                let m = self.dec8(group, blk, 0);
+                                for s in m {
+                                    self.push(s, s, atv, muted, out);
+                                    if half_rate {
+                                        self.push(s, s, atv, muted, out);
+                                    }
+                                }
+                            }
+                        }
+                    } else if stereo {
+                        for blk in 0..4 {
+                            let l = self.dec4(group, blk, 0, 0);
+                            let r = self.dec4(group, blk, 1, 1);
+                            for i in 0..28 {
+                                self.push(l[i], r[i], atv, muted, out);
+                                if half_rate {
+                                    self.push(l[i], r[i], atv, muted, out);
+                                }
+                            }
+                        }
+                    } else {
+                        for blk in 0..4 {
+                            for nib in 0..2 {
+                                let m = self.dec4(group, blk, nib, 0);
+                                for s in m {
+                                    self.push(s, s, atv, muted, out);
+                                    if half_rate {
+                                        self.push(s, s, atv, muted, out);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Deterministic pseudo-random 0x900-byte XA payload covering all filters and shift ranges.
+        let mut payload = [0u8; 0x900];
+        let mut rng = 0x1234_5678u32;
+        for b in &mut payload {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *b = (rng >> 24) as u8;
+        }
+        let atv = [0x60, 0x20, 0x70, 0x10];
+
+        for muted in [false, true] {
+            for ci in [0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15] {
+                let mut fast = XaDecoder::new();
+                let mut reference = RefXa::new();
+                let mut out_fast = Vec::with_capacity(AUDIO_OUT_CAPACITY);
+                let mut out_ref = Vec::with_capacity(AUDIO_OUT_CAPACITY);
+                // Decode two consecutive sectors to verify cross-sector predictor and ring carry-over.
+                for _ in 0..2 {
+                    fast.decode_sector(&payload, ci, atv, muted, &mut out_fast);
+                    reference.decode(&payload, ci, atv, muted, &mut out_ref);
+                }
+                assert_eq!(out_fast, out_ref, "XA mismatch for ci=0x{ci:02X} muted={muted}");
+                if !muted {
+                    assert!(out_fast.iter().any(|&(l, r)| l != 0 || r != 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn forge_state_wire_format_matches_legacy_layout_and_roundtrips_queued_responses() {
+        let make_sectors = || -> Vec<[u8; SECTOR]> {
+            (0..12).map(|lba| make_mode2_sector(lba, (lba + 0x30) as u8)).collect()
+        };
+        let make_tracks =
+            || vec![Track { number: 1, kind: TrackKind::Data, pause: 0, start: 0, end: 12 }];
+
+        let mut cd = Cdrom::new();
+        cd.insert_memory_disc(make_tracks(), make_sectors());
+
+        // Start 2x ReadN and let 4 sectors arrive so 1 is delivered and 3 sit in response_queue.
+        cd.write8(0, 0);
+        cd.write8(2, 0x80);
+        cd.write8(1, 0x0E);
+        let mut cycle = 30_000u64;
+        cd.step_to(cycle);
+        assert_eq!(ack_int(&mut cd).0, 3);
+
+        cd.write8(0, 0);
+        cd.write8(1, 0x06);
+        cycle += 30_000;
+        cd.step_to(cycle);
+        assert_eq!(ack_int(&mut cd).0, 3);
+
+        cycle += CYCLES_PER_SECTOR_2X * 4;
+        cd.step_to(cycle);
+        // Also queue a sector-less response behind the queued INT1 sectors.
+        cd.enqueue_response(3, b"CXD1815Q");
+        assert_eq!(cd.response_queue.len(), 4);
+        assert_eq!(cd.sector_pool_used.count_ones(), 3);
+
+        // 1. Verify probe shape keeps the exact legacy `seq(1,seq(1,)opt(seq(1,)))` signature.
+        let mut probe = forge_state::StateIo::probe();
+        forge_state::Stateful::state(&mut cd, &mut probe);
+        assert!(
+            probe.shape().contains("seq(1,seq(1,)opt(seq(1,)))"),
+            "probe shape drifted: {}",
+            probe.shape()
+        );
+
+        // 2. Save state and verify the queued responses serialize byte-for-byte identically to
+        // `VecDeque<QueuedResponseWire>`.
+        let mut save_io = forge_state::StateIo::save();
+        forge_state::Stateful::state(&mut cd, &mut save_io);
+        let saved = save_io.into_bytes();
+
+        let mut expected_wire = VecDeque::new();
+        for resp in &cd.response_queue {
+            expected_wire.push_back(QueuedResponseWire {
+                irq: resp.irq,
+                bytes: resp.as_bytes().to_vec(),
+                sector: resp.sector_slot.map(|s| cd.sector_pool[usize::from(s)].to_vec()),
+            });
+        }
+        let mut wire_io = forge_state::StateIo::save();
+        forge_state::Stateful::state(&mut expected_wire, &mut wire_io);
+        let wire_bytes = wire_io.into_bytes();
+        assert!(
+            saved.windows(wire_bytes.len()).any(|w| w == wire_bytes.as_slice()),
+            "saved Cdrom stream does not contain exact legacy QueuedResponse wire bytes"
+        );
+
+        // 3. Load into a dirty Cdrom (with pre-occupied pool bits) and verify bit-exact playback.
+        let mut loaded = Cdrom::new();
+        loaded.insert_memory_disc(make_tracks(), make_sectors());
+        loaded.sector_pool_used = 0xFFFF; // must be cleared and rebuilt from state
+
+        let mut load_io = forge_state::StateIo::load(saved.clone());
+        forge_state::Stateful::state(&mut loaded, &mut load_io);
+        assert_eq!(load_io.failed(), None);
+        assert_eq!(loaded.response_queue.len(), 4);
+        assert_eq!(loaded.sector_pool_used.count_ones(), 3);
+
+        // Re-saving loaded must produce the exact same bytes.
+        let mut resave_io = forge_state::StateIo::save();
+        forge_state::Stateful::state(&mut loaded, &mut resave_io);
+        assert_eq!(resave_io.into_bytes(), saved);
+
+        // Drain all 5 pending/queued responses (4 INT1 with sectors + 1 INT3 without sector)
+        // in lockstep and verify identical IRQs, response bytes, and sector payloads.
+        for step in 0..5 {
+            let orig_resp = ack_int(&mut cd);
+            let load_resp = ack_int(&mut loaded);
+            assert_eq!(orig_resp, load_resp, "response mismatch at step {step}");
+            if orig_resp.0 == 1 {
+                cd.write8(0, 0);
+                cd.write8(3, 0x80);
+                loaded.write8(0, 0);
+                loaded.write8(3, 0x80);
+                for _ in 0..512 {
+                    assert_eq!(cd.read_dma_word(), loaded.read_dma_word());
+                }
+            }
+            cycle += IRQ_PROMOTE_CYCLES;
+            cd.step_to(cycle);
+            loaded.step_to(cycle);
+        }
+        assert_eq!(cd.sector_pool_used, 0);
+        assert_eq!(loaded.sector_pool_used, 0);
+
+        // 4. Truncated savestate must fail cleanly without panicking.
+        let mut bad_io = forge_state::StateIo::load(saved[..saved.len() / 2].to_vec());
+        forge_state::Stateful::state(&mut loaded, &mut bad_io);
+        assert!(bad_io.failed().is_some());
+    }
+
+    #[test]
+    fn reset_in_place_matches_fresh_cdrom_state_and_keeps_capacities() {
+        let mut cd = Cdrom::new();
+        cd.set_region(CdRegion::Pal);
+        cd.insert_memory_disc(
+            vec![Track { number: 1, kind: TrackKind::Data, pause: 0, start: 0, end: 4 }],
+            (0..4).map(|lba| make_mode2_sector(lba, lba as u8)).collect(),
+        );
+        cd.write8(0, 0);
+        cd.write8(2, 0x80);
+        cd.write8(1, 0x0E);
+        cd.step_to(30_000);
+        let _ = ack_int(&mut cd);
+        cd.write8(0, 0);
+        cd.write8(1, 0x06);
+        cd.step_to(60_000 + CYCLES_PER_SECTOR_2X * 3);
+
+        cd.reset();
+        assert_eq!(cd.sector_pool_used, 0);
+        assert!(cd.audio_out.capacity() >= AUDIO_OUT_CAPACITY);
+        assert!(cd.response_queue.capacity() >= 16);
+
+        let mut fresh = Cdrom::new();
+        fresh.set_region(CdRegion::Pal);
+        fresh.insert_memory_disc(
+            vec![Track { number: 1, kind: TrackKind::Data, pause: 0, start: 0, end: 4 }],
+            (0..4).map(|lba| make_mode2_sector(lba, lba as u8)).collect(),
+        );
+
+        let mut io_a = forge_state::StateIo::save();
+        forge_state::Stateful::state(&mut cd, &mut io_a);
+        let mut io_b = forge_state::StateIo::save();
+        forge_state::Stateful::state(&mut fresh, &mut io_b);
+        assert_eq!(io_a.into_bytes(), io_b.into_bytes());
     }
 }
