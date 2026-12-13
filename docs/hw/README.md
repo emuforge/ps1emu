@@ -8,4 +8,5 @@ is missing or a guess. Add it to `SUMMARY.md`, and list it here.
 Facts from psx-spx come from its `stable` version at commit `6d7d1bc106a7e0b616b0330fe58401ab1ba57f0f`
 ([the caveat](../../ATTRIBUTION.md#a-caveat-about-psx-spx)).
 
+- [MIPS R3000A CPU](cpu.md): `ps1-r3000`, the main processor, COP0, and 4 KiB instruction cache
 - [The BIOS](bios.md): `ps1-bios`, the console's BIOS, written for ps1emu

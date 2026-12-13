@@ -14,4 +14,5 @@
 # Hardware and formats
 
 - [The hardware](hw/README.md)
+  - [MIPS R3000A CPU](hw/cpu.md)
   - [The BIOS](hw/bios.md)

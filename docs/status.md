@@ -5,13 +5,21 @@ on ps1emu belongs in its compatibility database on emuforge.org, and never here.
 
 ## The console
 
-Nothing runs yet. Replace this with a table of each hardware subsystem (CPU, video, sound,
-cartridges/discs, input, built-in BIOS/firmware, savestates) and its current state.
+| Subsystem | Crate | State |
+|---|---|---|
+| MIPS R3000A CPU, COP0, I-cache | `crates/ps1-r3000` | Implemented; passes all 55,000 `SingleStepTests/r3000` cases and unit tests |
+| Geometry Transformation Engine (COP2) | `crates/ps1-gte` | Scaffolded; implementation next |
+| Bus, RAM, IRQ, Timers, DMA, SIO0 | `crates/ps1emu-core` | Scaffolded; bus and memory map next |
+| GPU (exact 1x software rasterizer) | `crates/ps1-gpu` | Scaffolded |
+| SPU (24 voices, ADPCM, reverb) | `crates/ps1-spu` | Scaffolded |
+| MDEC (macroblock decoder) | `crates/ps1-mdec` | Scaffolded |
+| CD-ROM (CXD1815Q) | `crates/ps1-cdrom` | Scaffolded |
+| Built-in BIOS (`ps1-bios`) | `crates/ps1-bios` | Scaffolded |
+| Savestates (`forge-state`) | `crates/ps1emu-core` | Not started |
 
 ## The app
 
-Replace this with what the standalone app (`apps/ps1emu`), libretro (`apps/ps1emu-libretro`),
-WebAssembly (`apps/ps1emu-wasm`), lab (`apps/ps1emu-lab`), and developer CLI (`apps/ps1emu-dev`) provide.
+Only `apps/ps1emu-dev` (basic CLI scaffold) exists so far. Standalone (`apps/ps1emu`), libretro (`apps/ps1emu-libretro`), WebAssembly (`apps/ps1emu-wasm`), and lab (`apps/ps1emu-lab`) will be wired once the hardware core runs test programs and games.
 
 ## Commandments not kept yet
 
@@ -20,10 +28,9 @@ and what is missing here. Take a row out when a test shows that it is kept.
 
 | | Missing |
 |---|---|
-| 1 to 9 | everything: nothing runs yet |
-| 10 | the base and its license in `ATTRIBUTION.md` |
+| 1 to 9 | Front-end core interface, one binary / four modes, built-in BIOS, button mapping, settings, savestates, remaining hardware subsystems, lab, speed standard |
+| 10 | Complete crate attribution table as external dependencies are added |
 
 ## Known gaps and guesses
 
-List hardware behaviors that are simplified, unmeasured, or guessed, and point to where each is
-documented in `docs/hw/`.
+- **CPU timing (`docs/hw/cpu.md`):** Simplified cache-miss/uncached wait-states (no full DRAM wait-state or write-queue stall model yet); COP0 debug breakpoint trapping (`DCIC`) not yet wired; COP2 store delay is immediate.
