@@ -1001,6 +1001,7 @@ fn sweep_compare(args: &[String]) -> ExitCode {
     let mut threads: usize = 12;
     let mut frames: u32 = 3600;
     let mut region_filter: Option<&str> = None;
+    let mut name_filters: Vec<String> = Vec::new();
     #[cfg(feature = "firmware")]
     let mut fw_usa_path: Option<&str> = None;
     #[cfg(feature = "firmware")]
@@ -1022,6 +1023,17 @@ fn sweep_compare(args: &[String]) -> ExitCode {
             "--region" => {
                 i += 1;
                 region_filter = args.get(i).map(String::as_str);
+            }
+            "--filter" => {
+                i += 1;
+                if let Some(s) = args.get(i) {
+                    for part in s.split(',') {
+                        let trimmed = part.trim();
+                        if !trimmed.is_empty() {
+                            name_filters.push(trimmed.to_ascii_lowercase());
+                        }
+                    }
+                }
             }
             #[cfg(feature = "firmware")]
             "--firmware" => {
@@ -1049,7 +1061,7 @@ fn sweep_compare(args: &[String]) -> ExitCode {
 
     let Some(dir_str) = dir else {
         eprintln!(
-            "usage: ps1emu-dev sweep-compare <dir> [--threads 12] [--frames 3600] [--region usa|eur|jpn|all] [--firmware <usa.bin>] [--firmware-pal <eur.bin>] [--firmware-jpn <jpn.bin>]"
+            "usage: ps1emu-dev sweep-compare <dir> [--threads 12] [--frames 3600] [--region usa|eur|jpn|all] [--filter a,b] [--firmware <usa.bin>] [--firmware-pal <eur.bin>] [--firmware-jpn <jpn.bin>]"
         );
         return ExitCode::FAILURE;
     };
@@ -1073,6 +1085,12 @@ fn sweep_compare(args: &[String]) -> ExitCode {
                     return false;
                 }
                 let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if !name_filters.is_empty() {
+                    let lower = fname.to_ascii_lowercase();
+                    if !name_filters.iter().any(|f| lower.contains(f)) {
+                        return false;
+                    }
+                }
                 match region_filter {
                     Some("usa") => fname.contains("(USA"),
                     Some("eur") | Some("pal") => fname.contains("(Europe"),
