@@ -2,9 +2,11 @@
 //! benchmarks, and diagnostics.
 #![forbid(unsafe_code)]
 
-use std::io::Write;
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
+use ps1_cdrom::{Cdrom, Disc, SECTOR};
 use ps1emu_core::{MAIN_RAM_BYTES, Region, System};
 
 fn main() -> ExitCode {
@@ -28,6 +30,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "run-exe" => run_exe(&args[1..]),
+        "disc-info" => disc_info(&args[1..]),
         other => {
             eprintln!("ps1emu-dev: unknown command '{other}'");
             print_usage();
@@ -44,6 +47,9 @@ fn print_usage() {
     println!("    --frames N                            Number of frames to run (default 120)");
     println!("    --dump-vram <out.ppm>                 Write 1024x512 RGB PPM of VRAM at end");
     println!("    --dump-screen <out.ppm>               Write active display RGB PPM at end");
+    println!(
+        "  disc-info <file.chd|.cue|.zip|.disk1>   Inspect tracks, ISO-9660 volume, and SYSTEM.CNF"
+    );
 }
 
 fn run_exe(args: &[String]) -> ExitCode {
@@ -162,4 +168,102 @@ fn write_ppm(path: &str, width: usize, height: usize, rgb: &[u8]) -> std::io::Re
     let mut file = std::fs::File::create(path)?;
     write!(file, "P6\n{width} {height}\n255\n")?;
     file.write_all(rgb)
+}
+
+fn open_disc_any(path: &Path) -> Result<Disc, String> {
+    match Disc::open(path) {
+        Ok(d) => Ok(d),
+        Err(first_err) => {
+            // Handle renamed CHD files such as `.disk1` / `.disk2` by checking magic bytes.
+            let mut f = std::fs::File::open(path).map_err(|_| first_err.clone())?;
+            let mut magic = [0u8; 8];
+            if f.read_exact(&mut magic).is_ok() && Disc::is_chd_bytes(&magic) {
+                f.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+                Disc::from_chd(Box::new(BufReader::new(f)))
+            } else {
+                Err(first_err)
+            }
+        }
+    }
+}
+
+fn sector_user_data(raw: &[u8; SECTOR]) -> &[u8] {
+    let start = if raw[15] == 1 { 16 } else { 24 };
+    &raw[start..start + 2048]
+}
+
+fn disc_info(args: &[String]) -> ExitCode {
+    let Some(path_str) = args.first() else {
+        eprintln!("disc-info requires a disc path");
+        return ExitCode::FAILURE;
+    };
+    let disc = match open_disc_any(Path::new(path_str)) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("failed to open disc '{path_str}': {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut cd = Cdrom::new();
+    cd.insert_disc(disc);
+    println!("disc: {path_str}");
+    println!("sectors: {}  tracks: {}", cd.disc_sectors(), cd.disc_tracks().len());
+    for tr in cd.disc_tracks() {
+        println!(
+            "  track {:02}: {:?} pause={} start={} end={}",
+            tr.number, tr.kind, tr.pause, tr.start, tr.end
+        );
+    }
+
+    // Read ISO-9660 Primary Volume Descriptor at LBA 16.
+    let mut raw = [0u8; SECTOR];
+    if cd.read_raw_sector(16, &mut raw) {
+        let pvd = sector_user_data(&raw);
+        if pvd[0] == 1 && &pvd[1..6] == b"CD001" {
+            let vol_id = String::from_utf8_lossy(&pvd[40..72]).trim().to_string();
+            let root_lba = u32::from_le_bytes(pvd[156 + 2..156 + 6].try_into().unwrap());
+            let root_len = u32::from_le_bytes(pvd[156 + 10..156 + 14].try_into().unwrap());
+            println!("iso9660 volume: '{vol_id}' (root_lba={root_lba}, root_len={root_len})");
+
+            // Scan root directory for SYSTEM.CNF.
+            let dir_sectors = root_len.div_ceil(2048);
+            'outer: for s in 0..dir_sectors {
+                if !cd.read_raw_sector(root_lba + s, &mut raw) {
+                    break;
+                }
+                let dir = sector_user_data(&raw);
+                let mut pos = 0usize;
+                while pos < 2048 {
+                    let rec_len = dir[pos] as usize;
+                    if rec_len == 0 || pos + rec_len > 2048 {
+                        break;
+                    }
+                    let name_len = dir[pos + 32] as usize;
+                    if pos + 33 + name_len <= pos + rec_len {
+                        let name = String::from_utf8_lossy(&dir[pos + 33..pos + 33 + name_len]);
+                        let clean = name.split(';').next().unwrap_or(&name);
+                        if clean.eq_ignore_ascii_case("SYSTEM.CNF") {
+                            let file_lba =
+                                u32::from_le_bytes(dir[pos + 2..pos + 6].try_into().unwrap());
+                            let file_len =
+                                u32::from_le_bytes(dir[pos + 10..pos + 14].try_into().unwrap())
+                                    as usize;
+                            if cd.read_raw_sector(file_lba, &mut raw) {
+                                let data = sector_user_data(&raw);
+                                let text = String::from_utf8_lossy(&data[..file_len.min(2048)]);
+                                println!("SYSTEM.CNF (lba={file_lba}, {file_len} bytes):");
+                                for line in text.lines() {
+                                    println!("  {}", line.trim_end());
+                                }
+                            }
+                            break 'outer;
+                        }
+                    }
+                    pos += rec_len;
+                }
+            }
+        }
+    }
+    ExitCode::SUCCESS
 }

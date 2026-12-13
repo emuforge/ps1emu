@@ -99,7 +99,6 @@ pub struct PowerOn {
 }
 
 /// Complete PlayStation hardware instance.
-#[derive(Clone)]
 pub struct System {
     /// MIPS R3000A CPU.
     pub cpu: Cpu,
@@ -123,6 +122,11 @@ impl System {
     pub fn reset(&mut self) {
         self.cpu.reset();
         self.bus.reset();
+    }
+
+    /// Insert a `forge-disc` CD image into the CD-ROM drive.
+    pub fn insert_disc(&mut self, disc: ps1_cdrom::Disc) {
+        self.bus.cdrom.insert_disc(disc);
     }
 
     /// Run the console for at least `cycles` CPU cycles, servicing peripheral events

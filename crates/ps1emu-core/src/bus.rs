@@ -6,7 +6,7 @@
 //! peripheral dispatch.
 
 use ps1_bios::Bios;
-use ps1_cdrom::Cdrom;
+use ps1_cdrom::{CdRegion, Cdrom};
 use ps1_gpu::Gpu;
 use ps1_gte::Gte;
 use ps1_mdec::Mdec;
@@ -33,7 +33,6 @@ pub const PAL_LINES_PER_FRAME: u32 = 314;
 pub const PAL_VBLANK_LINE: u32 = 256;
 
 /// All motherboard devices and memories behind the [`Bus`] trait.
-#[derive(Clone)]
 pub struct BusState {
     /// 2 MiB Main RAM.
     pub ram: Box<[u8; MAIN_RAM_BYTES]>,
@@ -132,6 +131,10 @@ impl BusState {
             audio_samples: Vec::with_capacity(4096),
             power_on,
         };
+        bus.cdrom.set_region(match region {
+            Region::Ntsc => CdRegion::NtscU,
+            Region::Pal => CdRegion::Pal,
+        });
         bus.recompute_next_event();
         bus
     }
@@ -250,6 +253,8 @@ impl BusState {
         }
 
         self.cdrom.step_to(now);
+        let spu = &mut self.spu;
+        self.cdrom.drain_audio(|l, r| spu.push_cd_audio(l, r));
         if self.cdrom.take_irq() {
             self.raise_irq(Irq::Cdrom);
         }
@@ -483,7 +488,14 @@ impl BusState {
                 }
                 val
             }
-            0x1F80_1800..=0x1F80_1803 => u32::from(self.cdrom.read8((phys_addr & 3) as u8)),
+            0x1F80_1800..=0x1F80_1803 => {
+                self.cdrom.step_to(self.current_cycle);
+                let val = u32::from(self.cdrom.read8((phys_addr & 3) as u8));
+                if self.cdrom.take_irq() {
+                    self.raise_irq(Irq::Cdrom);
+                }
+                val
+            }
             0x1F80_1810 => self.gpu.read_gpuread(),
             0x1F80_1814 => self.gpu.read_gpustat(),
             0x1F80_1820 => self.mdec.read_data(),
@@ -526,7 +538,14 @@ impl BusState {
                 }
                 self.recompute_next_event();
             }
-            0x1F80_1800..=0x1F80_1803 => self.cdrom.write8((phys_addr & 3) as u8, value as u8),
+            0x1F80_1800..=0x1F80_1803 => {
+                self.cdrom.step_to(self.current_cycle);
+                self.cdrom.write8((phys_addr & 3) as u8, value as u8);
+                if self.cdrom.take_irq() {
+                    self.raise_irq(Irq::Cdrom);
+                }
+                self.recompute_next_event();
+            }
             0x1F80_1810 => self.gpu.write_gp0(value),
             0x1F80_1814 => {
                 self.gpu.write_gp1(value);
@@ -576,7 +595,12 @@ impl Bus for BusState {
             return self.bios.rom()[(phys_addr & 0x0007_FFFF) as usize];
         }
         if (0x1F80_1800..=0x1F80_1803).contains(&phys_addr) {
-            return self.cdrom.read8((phys_addr & 3) as u8);
+            self.cdrom.step_to(self.current_cycle);
+            let val = self.cdrom.read8((phys_addr & 3) as u8);
+            if self.cdrom.take_irq() {
+                self.raise_irq(Irq::Cdrom);
+            }
+            return val;
         }
         let word = self.read_io32(phys_addr & !3);
         (word >> ((phys_addr & 3) * 8)) as u8
@@ -596,6 +620,10 @@ impl Bus for BusState {
             let idx = (phys_addr & 0x0007_FFFE) as usize;
             let rom = self.bios.rom();
             return u16::from_le_bytes([rom[idx], rom[idx + 1]]);
+        }
+        if phys_addr == 0x1F80_1802 {
+            self.cdrom.step_to(self.current_cycle);
+            return self.cdrom.read_data16();
         }
         if (0x1F80_1C00..=0x1F80_1FFF).contains(&phys_addr) {
             self.catch_up_spu();
@@ -633,7 +661,12 @@ impl Bus for BusState {
             return;
         }
         if (0x1F80_1800..=0x1F80_1803).contains(&phys_addr) {
+            self.cdrom.step_to(self.current_cycle);
             self.cdrom.write8((phys_addr & 3) as u8, value);
+            if self.cdrom.take_irq() {
+                self.raise_irq(Irq::Cdrom);
+            }
+            self.recompute_next_event();
             return;
         }
         if phys_addr == 0x1F80_2023 {

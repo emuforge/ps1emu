@@ -13,7 +13,7 @@ on ps1emu belongs in its compatibility database on emuforge.org, and never here.
 | GPU (exact 1x software rasterizer) | `crates/ps1-gpu` | Implemented; 100% pixel-exact on 7 `ps1-tests/gpu` suites, 10/10 `gp0-e1`, 5/5 `mask-bit` |
 | SPU (24 voices, ADPCM, reverb) | `crates/ps1-spu` | Implemented; passes 9/9 `ps1-tests/spu/memory-transfer` tests and DMA4/IRQ9 unit tests |
 | MDEC (macroblock decoder) | `crates/ps1-mdec` | Implemented; 99.99% exact on `ps1-tests/mdec/{4bit,8bit}`, 100% within 1 LSB on `frame-15bit-dma` |
-| CD-ROM (CXD1815Q) | `crates/ps1-cdrom` | Scaffolded |
+| CD-ROM (CXD1815Q) | `crates/ps1-cdrom` | Implemented on `forge-disc`; passes unit tests and reads real `.chd`/`.disk1` ISO-9660 `SYSTEM.CNF` |
 | Built-in BIOS (`ps1-bios`) | `crates/ps1-bios` | Scaffolded |
 | Savestates (`forge-state`) | `crates/ps1emu-core` | Not started |
 
