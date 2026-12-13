@@ -48,9 +48,9 @@ const EV_CLASS_HW_CARD: u32 = 0xF000_0011;
 /// Standard event specs.
 const EV_SPEC_IRQ: u32 = 0x0002;
 const EV_SPEC_IOE: u32 = 0x0004;
-const EV_SPEC_ERROR: u32 = 0x0100;
-const EV_SPEC_TIMEOUT: u32 = 0x8000;
+const EV_SPEC_TIMEOUT: u32 = 0x0100;
 const EV_SPEC_NEW: u32 = 0x2000;
+const EV_SPEC_ERROR: u32 = 0x8000;
 
 /// Active step inside the native MIPS General Exception callback loop.
 #[derive(Clone, Debug, Default)]

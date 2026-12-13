@@ -586,7 +586,7 @@ mod tests {
 
         let sw_ioe = open_enable(&mut bios, &mut host, 0xF400_0001, 0x0004);
         let sw_new = open_enable(&mut bios, &mut host, 0xF400_0001, 0x2000);
-        let sw_to = open_enable(&mut bios, &mut host, 0xF400_0001, 0x8000);
+        let sw_to = open_enable(&mut bios, &mut host, 0xF400_0001, 0x0100);
         let hw_ioe = open_enable(&mut bios, &mut host, 0xF000_0011, 0x0004);
         let hw_new = open_enable(&mut bios, &mut host, 0xF000_0011, 0x2000);
 
