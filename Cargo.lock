@@ -1922,6 +1922,7 @@ version = "0.1.0"
 dependencies = [
  "forge-disc",
  "forge-state",
+ "ps1-tables",
 ]
 
 [[package]]
@@ -1957,7 +1958,12 @@ name = "ps1-spu"
 version = "0.1.0"
 dependencies = [
  "forge-state",
+ "ps1-tables",
 ]
+
+[[package]]
+name = "ps1-tables"
+version = "0.1.0"
 
 [[package]]
 name = "ps1emu"

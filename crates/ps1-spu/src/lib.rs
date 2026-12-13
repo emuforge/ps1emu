@@ -24,32 +24,6 @@ pub const SPU_RAM_BYTES: usize = 512 * 1024;
 /// 5 standard PS1 BRR ADPCM prediction filter pairs `(f0, f1)` scaled by 64.
 const ADPCM_FILTERS: [(i32, i32); 5] = [(0, 0), (60, 0), (115, -52), (98, -55), (122, -60)];
 
-/// Generate a 512-entry 4-point Gaussian interpolation table normalized to `0x7F80`
-/// across each 4-tap group `(g[0x000+i], g[0x0FF-i], g[0x100+i], g[0x1FF-i])`.
-fn build_gauss_table() -> Box<[i16; 512]> {
-    let mut table = vec![0i16; 512].into_boxed_slice();
-    // Gaussian window exp(-2.0 * x^2) over x in [-2.0, +2.0] sampled at 512 half-steps.
-    let mut raw = [0.0f64; 512];
-    for (idx, slot) in raw.iter_mut().enumerate() {
-        // idx = 0 -> x = -2.0, idx = 511 -> x = 0.0
-        let x = -2.0 + (idx as f64 + 0.5) * (2.0 / 512.0);
-        *slot = (-1.65 * x * x).exp();
-    }
-    for i in 0..256 {
-        let i0 = i;
-        let i1 = 0x0FF - i;
-        let i2 = 0x100 + i;
-        let i3 = 0x1FF - i;
-        let sum = raw[i0] + raw[i1] + raw[i2] + raw[i3];
-        let scale = 32640.0 / sum; // ~0x7F80 so 4-tap sum never overflows i16
-        table[i0] = (raw[i0] * scale).round() as i16;
-        table[i1] = (raw[i1] * scale).round() as i16;
-        table[i2] = (raw[i2] * scale).round() as i16;
-        table[i3] = (raw[i3] * scale).round() as i16;
-    }
-    table.try_into().expect("exact 512-entry gauss table")
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum AdsrPhase {
     #[default]
@@ -282,7 +256,6 @@ impl Voice {
 #[derive(Clone)]
 pub struct Spu {
     ram: Box<[u8; SPU_RAM_BYTES]>,
-    gauss: Box<[i16; 512]>,
     voices: [Voice; 24],
 
     main_vol_left: VolumeChannel,
@@ -386,7 +359,7 @@ forge_state::state_struct!(Spu {
     cd_audio_fifo,
     last_cycle,
     cycle_rem,
-} skip { gauss });
+});
 
 impl Default for Spu {
     fn default() -> Self {
@@ -402,7 +375,6 @@ impl Spu {
                 .into_boxed_slice()
                 .try_into()
                 .expect("exact SPU RAM size"),
-            gauss: build_gauss_table(),
             voices: core::array::from_fn(|_| Voice::default()),
             main_vol_left: VolumeChannel::default(),
             main_vol_right: VolumeChannel::default(),
@@ -943,7 +915,7 @@ impl Spu {
                 let s2 = sample_at(idx as isize - 1);
                 let s3 = sample_at(idx as isize);
 
-                let g = &self.gauss;
+                let g = &ps1_tables::GAUSS;
                 let out = ((i32::from(g[0x0FF - frac]) * s0) >> 15)
                     + ((i32::from(g[0x1FF - frac]) * s1) >> 15)
                     + ((i32::from(g[0x100 + frac]) * s2) >> 15)

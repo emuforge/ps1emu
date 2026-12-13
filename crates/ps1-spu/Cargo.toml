@@ -11,6 +11,7 @@ publish.workspace = true
 
 [dependencies]
 forge-state.workspace = true
+ps1-tables = { path = "../ps1-tables" }
 
 [lints]
 workspace = true

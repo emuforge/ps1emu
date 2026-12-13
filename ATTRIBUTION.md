@@ -31,6 +31,11 @@ summarized and rephrased", and that no license was acquired to republish it. So:
 - **Nothing derived from it is called clean.** ps1emu does not claim that its sources are free of Sony's material.
 - **Only facts are taken.** No text, table or diagram is copied. A table that is in the hardware is made from a
   published formula or measurement, or checked against a test.
+- **Three exceptions, each an owner decision (2026-12-13).** No published formula or measurement gives the sound
+  unit's interpolation table, the reverb's resampling filter or the XA sound resampler's tables exactly, and no console
+  was available to measure them. The owner allowed the tables that psx-spx prints, as data in a crate of their own,
+  `crates/ps1-tables`, credited to psx-spx. psx-spx does not say how they were read out, and says that its XA tables
+  are only nearly exact.
 - **Its kernel chapter ("Kernel (BIOS)") has a few lines of kernel code. Those lines are never used,** in any form.
   What ps1emu's own BIOS does comes from [what games are seen to do and the original's behaviour at its
   boundary](docs/hw/bios.md), not from that chapter's code.

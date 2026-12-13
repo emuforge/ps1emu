@@ -1,9 +1,9 @@
 # The hardware
 
-A page for each part of the PlayStation and each format of its games, such as a processor,
-the picture, sound, cartridges or discs, and controllers. So far only the BIOS has one, a stub. Each
-one says what the part does, how ps1emu emulates it, where its facts are from, and what
-is missing or a guess. Add it to `SUMMARY.md`, and list it here.
+A page for each part of the PlayStation and each format of its games, such as the processor,
+graphics, sound, disc drive, controllers, and BIOS. Each page says what the part does, how ps1emu
+emulates it, where its facts are from, and what is missing or a guess. Add each new page to
+`SUMMARY.md`, and list it here.
 
 Facts from psx-spx come from its `stable` version at commit `6d7d1bc106a7e0b616b0330fe58401ab1ba57f0f`
 ([the caveat](../../ATTRIBUTION.md#a-caveat-about-psx-spx)).
