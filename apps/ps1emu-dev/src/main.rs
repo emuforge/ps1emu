@@ -267,7 +267,12 @@ fn disc_info(args: &[String]) -> ExitCode {
     let mut cd = Cdrom::new();
     cd.insert_disc(disc);
     println!("disc: {path_str}");
-    println!("sectors: {}  tracks: {}", cd.disc_sectors(), cd.disc_tracks().len());
+    println!(
+        "sectors: {}  tracks: {}  subchannel: {}",
+        cd.disc_sectors(),
+        cd.disc_tracks().len(),
+        cd.disc_has_subchannel()
+    );
     for tr in cd.disc_tracks() {
         println!(
             "  track {:02}: {:?} pause={} start={} end={}",

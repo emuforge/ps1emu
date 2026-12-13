@@ -30,16 +30,17 @@ Implemented in `crates/ps1-cdrom/src/lib.rs` and `crates/ps1-cdrom/src/xa.rs`, w
   - **Sound Map (`WRDATA`):** Accumulates `0x900`-byte manual XA-ADPCM uploads configured by `CI` and routes decoded audio into the same SPU CD-Audio queue.
 - **Single-horizon timing:** Sectors arrive at 75 Hz (1x, `451,584` CPU cycles) or 150 Hz (2x, `225,792` CPU cycles). Command ACKs, second-stage completions, response promotions, and sector ticks are scheduled on `BusState::next_event_cycle`.
 - **Identity (`GetID`) and `Test(04h/05h)`:** Reports region (`SCEx`) from the console/disc region; `Test(19h,05h)` reports zero SCEx counters outside the lead-in wobble groove so unmodded anti-modchip checks pass cleanly.
+- **Subchannel Q and `.sbi` / CHD subchannels:** Reads 12-byte Subchannel Q frames from `forge-disc` (matching `.sbi` sidecars next to `.chd`/`.cue`/`.zip`, `.sbi` bundled inside `.zip`, or embedded CHD `SUBTYPE:RW_RAW` / `SUBTYPE:RW` 96-byte P-W subcode trailers, falling back to synthesized Mode-1 position SubQ). On each sector pass (`SeekL`, `SeekP`, `ReadN`, `ReadS`, `Play`), `ps1-cdrom` validates the ECMA-130 CRC-16 (`x^16 + x^12 + x^5 + 1`, initial `0x0000`, inverted parity) and latches `GetlocP (11h)` / `Report` position data only when the CRC is valid and `ADR == 1`. Sectors with invalid Subchannel Q CRC (such as PAL LibCrypt sectors) leave the previously latched Subchannel Q unchanged, matching hardware behavior without any game-specific database.
 
 ## Verification
 
-- `cargo test -p ps1-cdrom`: unit tests covering `GetID`, `Setloc` + `ReadN` + `BFRD` + `DMA3` sector delivery, paired 8-sector `INT1` queueing and `BFRD=1` reload, `HCLRCTL` result preservation, `Play` after `SeekP` with `AutoPause`, `Test(04h/05h)` SCEx counters, XA-ADPCM 4-bit stereo 6:7 resampling to exact 2,352 frames at 44.1 kHz without `INT1`, and BCD MSF <-> LBA lead-in conversion.
+- `cargo test -p ps1-cdrom`: unit tests covering `GetID`, `Setloc` + `ReadN` + `BFRD` + `DMA3` sector delivery, paired 8-sector `INT1` queueing and `BFRD=1` reload, `HCLRCTL` result preservation, `Play` after `SeekP` with `AutoPause`, `Test(04h/05h)` SCEx counters, `GetlocP` Subchannel Q CRC validation and latching across `.sbi` bad-CRC sectors, XA-ADPCM 4-bit stereo 6:7 resampling to exact 2,352 frames at 44.1 kHz without `INT1`, and BCD MSF <-> LBA lead-in conversion.
 - `ps1emu-dev disc-info` and multi-region `sweep-compare` sweeps across NTSC-U, NTSC-J, and PAL disc images.
 
 ## Known gaps and guesses
 
 - **The XA resampler (`crates/ps1-tables::XA_ZIGZAG`) is only nearly exact:** psx-spx says its printed tables give small rounding differences in some cases, and the exact hardware coefficients have not been measured on a console for ps1emu.
 - **Seek timing model:** Seek latency currently uses a fixed representative delay (~40,000 cycles) rather than a distance-dependent coarse/fine optical sled model.
-- **Subchannel Q / LibCrypt (`.sbi`) and `.m3u` live disc swaps:** Synthetic Subchannel Q from the disc TOC covers NTSC-U, NTSC-J, and non-LibCrypt PAL titles. Reading modified Subchannel Q from `.sbi` sidecar files or raw subchannel CHDs, along with `.m3u` multi-disc live swapping, depends on shared work in `forge-disc`.
+- **Multi-disc `.m3u` live disc swaps:** `.m3u` playlist loading and live disc swapping depend on shared work in `forge-disc` and `forge-app`.
 - **Fast-loading drive speed setting:** Authentic 1x/2x timing is implemented; the optional `Fast` speed setting is planned.
 - **Multi-session `GetQ (1Dh)` and HC05 RAM poke (`19h,60h`):** Not yet implemented; unsupported commands return `INT5(stat | 1, 0x40)` without clearing the parameter FIFO as on hardware.

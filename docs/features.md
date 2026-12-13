@@ -44,7 +44,7 @@ that every emuforge core has, and emulates the PlayStation's hardware. **State**
 | Memory cards, of 128 KiB | done |
 | Disc formats: CUE with BIN (`MODE2/2352`), CHD and ZIP, through forge-disc; PBP planned later | done (CUE/BIN, CHD, ZIP, renamed `.disk1`/`.disk2`); PBP planned later |
 | Multi-disc games: a playlist (`.m3u`) opens as one game and the disc can be changed while it runs | planned. Needs shared work in forge: [the roadmap](../ROADMAP.md) |
-| The discs' subchannel Q data, and the `.sbi` files that carry it for some discs | planned. Shared work in forge, which other disc consoles will use |
+| The discs' subchannel Q data, and the `.sbi` files that carry it for some discs | done (shared in `forge-disc`: `.sbi` sidecars for `.chd`/`.cue`/`.zip`, bundled `.sbi` inside `.zip`, and embedded CHD `SUBTYPE:RW` / `RW_RAW` subchannels) |
 | Each region: NTSC-U, NTSC-J and PAL, found from the disc (60 Hz and 50 Hz) | done |
 | Our own BIOS (`ps1-bios`), with our own font: no console BIOS file is ever needed | done ([how](hw/bios.md)) |
 | Deinterlacing of the 480i modes: bob (the default) or weave | planned |

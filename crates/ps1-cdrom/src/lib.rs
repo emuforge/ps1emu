@@ -9,7 +9,10 @@ mod xa;
 
 use std::collections::VecDeque;
 
-pub use forge_disc::{Disc, SECTOR, SECTORS_PER_SECOND, Track, TrackKind};
+pub use forge_disc::{
+    Disc, SECTOR, SECTORS_PER_SECOND, SUBCODE, SUBQ, Track, TrackKind, encode_subq_interleaved,
+    extract_subq_interleaved, subq_crc, subq_crc_valid,
+};
 
 use crate::xa::{XaDecoder, mix_cd_volume};
 
@@ -110,6 +113,22 @@ impl DiscImage {
 
     fn is_data_disc(&self) -> bool {
         self.tracks().first().is_some_and(|t| t.kind == TrackKind::Data)
+    }
+
+    fn has_subchannel(&self) -> bool {
+        match self {
+            Self::Forge(d) => d.has_subchannel(),
+            Self::Shared { disc, .. } => disc.lock().expect("disc lock").has_subchannel(),
+            Self::Memory { .. } => false,
+        }
+    }
+
+    fn read_subq(&mut self, lba: u32) -> Option<[u8; SUBQ]> {
+        match self {
+            Self::Forge(d) => d.read_subq(lba).ok(),
+            Self::Shared { disc, .. } => disc.lock().expect("disc lock").read_subq(lba).ok(),
+            Self::Memory { .. } => None,
+        }
     }
 
     fn read(&mut self, lba: u32, buf: &mut [u8; SECTOR]) -> bool {
@@ -323,6 +342,10 @@ pub struct Cdrom {
     play_track: u8,
     last_header: [u8; 8],
     has_last_header: bool,
+    /// Latched Subchannel Q position `(track, index, rmm, rss, rff, amm, ass, asect)` updated
+    /// only when a sector's Subchannel Q passes ECMA-130 CRC-16 validation (per `psx-spx`).
+    last_subq: [u8; 8],
+    has_last_subq: bool,
     report_peak_right: bool,
 
     // Command / response / sector event scheduling (CPU cycles)
@@ -389,6 +412,8 @@ impl forge_state::Stateful for Cdrom {
             play_track,
             last_header,
             has_last_header,
+            last_subq: _,
+            has_last_subq: _,
             report_peak_right,
             current_cycle,
             pending_cmd,
@@ -624,6 +649,8 @@ impl Cdrom {
             play_track: 1,
             last_header: [0; 8],
             has_last_header: false,
+            last_subq: [0; 8],
+            has_last_subq: false,
             report_peak_right: false,
             current_cycle: 0,
             pending_cmd: None,
@@ -681,6 +708,8 @@ impl Cdrom {
         self.play_track = 1;
         self.last_header.fill(0);
         self.has_last_header = false;
+        self.last_subq.fill(0);
+        self.has_last_subq = false;
         self.report_peak_right = false;
         self.current_cycle = 0;
         self.pending_cmd = None;
@@ -711,6 +740,8 @@ impl Cdrom {
         self.seeking = false;
         self.current_lba = 0;
         self.has_last_header = false;
+        self.last_subq.fill(0);
+        self.has_last_subq = false;
         self.xa.reset();
     }
 
@@ -723,6 +754,8 @@ impl Cdrom {
         self.seeking = false;
         self.current_lba = 0;
         self.has_last_header = false;
+        self.last_subq.fill(0);
+        self.has_last_subq = false;
         self.xa.reset();
     }
 
@@ -735,6 +768,9 @@ impl Cdrom {
         self.seeking = false;
         self.drive_mode = DriveMode::Idle;
         self.xa_playing = false;
+        self.has_last_header = false;
+        self.last_subq.fill(0);
+        self.has_last_subq = false;
         self.second_stage = None;
         self.second_due_cycle = u64::MAX;
         self.sector_due_cycle = u64::MAX;
@@ -747,6 +783,24 @@ impl Cdrom {
     #[inline]
     pub fn has_disc(&self) -> bool {
         self.disc.is_some() && !self.shell_open
+    }
+
+    /// Returns `true` if the inserted disc provides `.sbi` or embedded CHD subchannel data.
+    #[inline]
+    pub fn disc_has_subchannel(&self) -> bool {
+        self.disc.as_ref().is_some_and(DiscImage::has_subchannel)
+    }
+
+    /// Serialize or restore the latched Subchannel Q fields (savestate `PS10` v2+).
+    pub fn state_subq(&mut self, io: &mut forge_state::StateIo) {
+        io.io(&mut self.last_subq);
+        io.io(&mut self.has_last_subq);
+    }
+
+    /// Clear the latched Subchannel Q register (used when loading older v1 savestates).
+    pub fn reset_subq_latch(&mut self) {
+        self.last_subq.fill(0);
+        self.has_last_subq = false;
     }
 
     /// Read a raw 2352-byte sector directly from the inserted disc (helper for BIOS/tools).
@@ -1608,6 +1662,8 @@ impl Cdrom {
                 self.motor_on = false;
                 self.current_lba = 0;
                 self.has_last_header = false;
+                self.last_subq.fill(0);
+                self.has_last_subq = false;
                 let stat = self.stat_byte();
                 self.enqueue_response(2, &[stat]);
             }
@@ -1631,6 +1687,7 @@ impl Cdrom {
                     self.enqueue_response(5, &[stat | 0x04, 0x04]);
                     return;
                 }
+                self.latch_subq(target);
                 if self.read_raw_sector_into_scratch(target) {
                     self.last_header.copy_from_slice(&self.sector_scratch[12..20]);
                     self.has_last_header = true;
@@ -1642,6 +1699,7 @@ impl Cdrom {
                 self.seeking = false;
                 self.current_lba = target;
                 self.xa.reset();
+                self.latch_subq(target);
                 let stat = self.stat_byte();
                 self.enqueue_response(2, &[stat]);
             }
@@ -1680,6 +1738,7 @@ impl Cdrom {
 
                 let lba = self.current_lba;
                 self.current_lba = self.current_lba.saturating_add(1);
+                self.latch_subq(lba);
 
                 if !self.read_raw_sector_into_scratch(lba) {
                     let stat = self.stat_byte();
@@ -1770,6 +1829,7 @@ impl Cdrom {
                 }
 
                 let lba = self.current_lba;
+                self.latch_subq(lba);
                 let mut peak: u16 = 0;
 
                 let is_audio = self
@@ -1839,9 +1899,35 @@ impl Cdrom {
         }
     }
 
-    /// Compute BCD Subchannel Q position `(track, index, rmm, rss, rff, amm, ass, asect)`.
+    /// Read Subchannel Q for `lba` from the inserted disc and latch it when its ECMA-130 CRC-16
+    /// is valid and ADR == 1 (Mode-1 position data). Sectors whose Subchannel Q fails CRC leave
+    /// `last_subq` unchanged, matching the CXD1815Q / HC05 behavior documented in `psx-spx`.
+    fn latch_subq(&mut self, lba: u32) {
+        if let Some(subq) = self.disc.as_mut().and_then(|d| d.read_subq(lba)) {
+            if subq_crc_valid(&subq) && (subq[0] & 0x0F) == 1 {
+                self.last_subq =
+                    [subq[1], subq[2], subq[3], subq[4], subq[5], subq[7], subq[8], subq[9]];
+                self.has_last_subq = true;
+            }
+        } else {
+            let (track, index, rmm, rss, rff, amm, ass, asect) = self.synthetic_subq(lba);
+            self.last_subq = [track, index, rmm, rss, rff, amm, ass, asect];
+            self.has_last_subq = true;
+        }
+    }
+
+    /// Return the latched BCD Subchannel Q position `(track, index, rmm, rss, rff, amm, ass, asect)`
+    /// or synthesize it from `current_lba` before the first seek/read.
     fn subq_position(&self) -> (u8, u8, u8, u8, u8, u8, u8, u8) {
-        let lba = self.current_lba;
+        if self.has_last_subq {
+            let q = self.last_subq;
+            return (q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
+        }
+        self.synthetic_subq(self.current_lba)
+    }
+
+    /// Compute synthetic BCD Subchannel Q position for `lba` from the disc TOC.
+    fn synthetic_subq(&self, lba: u32) -> (u8, u8, u8, u8, u8, u8, u8, u8) {
         let (amm, ass, asect) = lba_to_bcd_msf(lba);
         let Some(disc) = &self.disc else {
             return (0x01, 0x01, 0, 0, 0, amm, ass, asect);
@@ -1870,6 +1956,8 @@ impl Cdrom {
         self.disc = Some(DiscImage::Shared { disc, tracks, sectors });
         self.shell_open = false;
         self.motor_on = true;
+        self.last_subq.fill(0);
+        self.has_last_subq = false;
     }
 
     /// Clone controller state while sharing the underlying disc handle (when inserted via
@@ -1914,6 +2002,8 @@ impl Cdrom {
             play_track: self.play_track,
             last_header: self.last_header,
             has_last_header: self.has_last_header,
+            last_subq: self.last_subq,
+            has_last_subq: self.has_last_subq,
             report_peak_right: self.report_peak_right,
             current_cycle: self.current_cycle,
             pending_cmd: self.pending_cmd,
@@ -2729,5 +2819,98 @@ mod tests {
         let mut io_b = forge_state::StateIo::save();
         forge_state::Stateful::state(&mut fresh, &mut io_b);
         assert_eq!(io_a.into_bytes(), io_b.into_bytes());
+    }
+
+    #[test]
+    fn getlocp_retains_last_valid_subq_across_bad_crc_sbi_sectors() {
+        // Build a 10-sector Mode 2 disc with an .sbi marking LBA 4 (00:02:04) as bad-CRC.
+        let mut raw_bin = Vec::with_capacity(10 * SECTOR);
+        for lba in 0..10u32 {
+            raw_bin.extend_from_slice(&make_mode2_sector(lba, lba as u8));
+        }
+        let mut sbi = Vec::from(&b"SBI\0"[..]);
+        sbi.extend([0x00, 0x02, 0x04, 1]);
+        sbi.extend([0x41, 0x01, 0x01, 0x20, 0x00, 0x04, 0x00, 0x00, 0x02, 0x00]);
+
+        let sheet = "FILE \"disc.bin\" BINARY\nTRACK 01 MODE2/2352\nINDEX 01 00:00:00\n";
+        let disc = Disc::from_cue(sheet, |_| Ok(Box::new(std::io::Cursor::new(raw_bin.clone()))))
+            .expect("cue disc")
+            .with_sbi_bytes(&sbi)
+            .expect("sbi attach");
+
+        let mut cd = Cdrom::new();
+        cd.insert_disc(disc);
+        assert!(cd.disc_has_subchannel());
+
+        // Setloc(00:02:02 = LBA 2) and ReadS (0x1B) at 1x speed.
+        let mut cycle = 0u64;
+        cd.write8(0, 0);
+        cd.write8(2, 0x00);
+        cd.write8(2, 0x02);
+        cd.write8(2, 0x02);
+        cd.write8(1, 0x02); // Setloc
+        cycle += 30_000;
+        cd.step_to(cycle);
+        assert_eq!(ack_int(&mut cd).0, 3);
+
+        cd.write8(0, 0);
+        cd.write8(1, 0x1B); // ReadS
+        cycle += 30_000;
+        cd.step_to(cycle);
+        assert_eq!(ack_int(&mut cd).0, 3);
+
+        let query_getlocp = |cd: &mut Cdrom, cycle: &mut u64| -> Vec<u8> {
+            cd.write8(0, 0);
+            cd.write8(1, 0x11); // GetlocP
+            *cycle += 30_000;
+            cd.step_to(*cycle);
+            let (irq, resp) = ack_int(cd);
+            assert_eq!(irq, 3);
+            resp
+        };
+
+        // Read LBA 2 (valid) -> GetlocP reports 00:02:02.
+        cycle += CYCLES_PER_SECTOR_1X;
+        cd.step_to(cycle);
+        assert_eq!(ack_int(&mut cd).0, 1);
+        assert_eq!(query_getlocp(&mut cd, &mut cycle), vec![1, 1, 0, 0, 2, 0, 2, 2]);
+
+        // Read LBA 3 (valid) -> GetlocP reports 00:02:03.
+        cycle += CYCLES_PER_SECTOR_1X;
+        cd.step_to(cycle);
+        assert_eq!(ack_int(&mut cd).0, 1);
+        assert_eq!(query_getlocp(&mut cd, &mut cycle), vec![1, 1, 0, 0, 3, 0, 2, 3]);
+
+        // Read LBA 4 (bad SubQ CRC from .sbi) -> GetlocP retains 00:02:03!
+        cycle += CYCLES_PER_SECTOR_1X;
+        cd.step_to(cycle);
+        assert_eq!(ack_int(&mut cd).0, 1);
+        assert_eq!(query_getlocp(&mut cd, &mut cycle), vec![1, 1, 0, 0, 3, 0, 2, 3]);
+
+        // Read LBA 5 (valid) -> GetlocP advances to 00:02:05.
+        cycle += CYCLES_PER_SECTOR_1X;
+        cd.step_to(cycle);
+        assert_eq!(ack_int(&mut cd).0, 1);
+        assert_eq!(query_getlocp(&mut cd, &mut cycle), vec![1, 1, 0, 0, 5, 0, 2, 5]);
+
+        // SeekP directly to bad-CRC LBA 4 also retains the previously latched 00:02:05.
+        cd.write8(0, 0);
+        cd.write8(2, 0x00);
+        cd.write8(2, 0x02);
+        cd.write8(2, 0x04);
+        cd.write8(1, 0x02); // Setloc(LBA 4)
+        cycle += 30_000;
+        cd.step_to(cycle);
+        assert_eq!(ack_int(&mut cd).0, 3);
+
+        cd.write8(0, 0);
+        cd.write8(1, 0x16); // SeekP
+        cycle += 30_000;
+        cd.step_to(cycle);
+        assert_eq!(ack_int(&mut cd).0, 3);
+        cycle += 60_000;
+        cd.step_to(cycle);
+        assert_eq!(ack_int(&mut cd).0, 2);
+        assert_eq!(query_getlocp(&mut cd, &mut cycle), vec![1, 1, 0, 0, 5, 0, 2, 5]);
     }
 }

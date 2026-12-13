@@ -331,9 +331,14 @@ impl System {
 
 impl forge_state::Stateful for System {
     fn state(&mut self, io: &mut forge_state::StateIo) {
-        io.section(*b"PS10", 1, |io, _| {
+        io.section(*b"PS10", 2, |io, version| {
             io.io(&mut self.cpu);
             io.io(&mut self.bus);
+            if version >= 2 {
+                self.bus.cdrom.state_subq(io);
+            } else {
+                self.bus.cdrom.reset_subq_latch();
+            }
         });
     }
 }
@@ -609,5 +614,36 @@ mod tests {
             irq9_hits >= 3,
             "expected >=3 mid-frame SPU IRQ9 ping-pong ticks in one NTSC frame, got {irq9_hits}"
         );
+    }
+
+    #[test]
+    fn savestate_v2_preserves_subq_latch_and_loads_legacy_v1_states() {
+        let mut sys = System::default();
+        // Save a legacy PS10 v1 payload (cpu + bus, without trailing subq fields).
+        let mut v1_io = forge_state::StateIo::save();
+        v1_io.section(*b"PS10", 1, |io, _| {
+            io.io(&mut sys.cpu);
+            io.io(&mut sys.bus);
+        });
+        let v1_bytes = v1_io.into_bytes();
+
+        // Populate the SubQ latch and save a v2 state.
+        let mut subq_io = forge_state::StateIo::save();
+        subq_io.io(&mut [1u8, 1, 0, 3, 8, 0, 3, 10]);
+        subq_io.io(&mut true);
+        let mut load_subq = forge_state::StateIo::load(subq_io.into_bytes());
+        sys.bus.cdrom.state_subq(&mut load_subq);
+        let v2_bytes = sys.save_state();
+
+        // Restoring v2 preserves the latched SubQ state.
+        let mut restored_v2 = System::default();
+        restored_v2.load_state(&v2_bytes).expect("v2 load");
+        assert_eq!(restored_v2.save_state(), v2_bytes);
+
+        // Restoring legacy v1 succeeds and clears any stale SubQ latch.
+        restored_v2.load_state(&v1_bytes).expect("v1 load");
+        let mut probe_subq = forge_state::StateIo::save();
+        restored_v2.bus.cdrom.state_subq(&mut probe_subq);
+        assert_eq!(probe_subq.into_bytes(), vec![0u8; 9]);
     }
 }
