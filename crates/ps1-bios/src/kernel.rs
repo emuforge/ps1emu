@@ -61,6 +61,10 @@ enum ExcPhase {
     SysIntCheck { prio: usize, node: u32 },
     /// Just returned from `func1`; if `$v0 != 0` invoke `func2`, then advance to `next`.
     SysIntAfterCheck { prio: usize, node: u32 },
+    /// Walking `SysIntRP[0]` linked list during a `SYSCALL` exception, about to invoke `func1`.
+    SyscallIntCheck { node: u32 },
+    /// Just returned from `SysIntRP[0]` `func1` during `SYSCALL`; if `$v0 != 0` invoke `func2` and finish.
+    SyscallIntAfterCheck { node: u32 },
     /// Running built-in hardware IRQ + event delivery, then draining queued `EvCB` callbacks.
     BuiltInIrqs,
     /// Invoking queued `EvCB` callback addresses one by one.
@@ -104,6 +108,8 @@ impl forge_state::Stateful for ExcPhase {
             Self::SysIntAfterCheck { .. } => 2,
             Self::BuiltInIrqs => 3,
             Self::EventCallbacks => 4,
+            Self::SyscallIntCheck { .. } => 5,
+            Self::SyscallIntAfterCheck { .. } => 6,
         };
         io.io(&mut tag);
         if io.loading() {
@@ -113,6 +119,8 @@ impl forge_state::Stateful for ExcPhase {
                 2 => Self::SysIntAfterCheck { prio: 0, node: 0 },
                 3 => Self::BuiltInIrqs,
                 4 => Self::EventCallbacks,
+                5 => Self::SyscallIntCheck { node: 0 },
+                6 => Self::SyscallIntAfterCheck { node: 0 },
                 _ => {
                     io.fail("invalid BIOS exception phase");
                     return;
@@ -122,6 +130,9 @@ impl forge_state::Stateful for ExcPhase {
         match self {
             Self::SysIntCheck { prio, node } | Self::SysIntAfterCheck { prio, node } => {
                 io.io(prio);
+                io.io(node);
+            }
+            Self::SyscallIntCheck { node } | Self::SyscallIntAfterCheck { node } => {
                 io.io(node);
             }
             _ => {}
@@ -591,9 +602,21 @@ impl KernelState {
         let cause = host.cause();
         let exc_code = (cause >> 2) & 0x1F;
 
-        // Fast path for SYSCALL (ExcCode == 8): atomic without touching TCB or stack.
+        // SYSCALL (ExcCode == 8): Priority-0 SysIntRP handlers run first when installed
+        // (games such as Dragon Warrior VII enqueue custom SYSCALL dispatchers at priority 0);
+        // otherwise use the zero-overhead atomic fast path without touching TCB or stack.
         if exc_code == 8 {
             self.exc_counts[0] += 1;
+            let (sysint_base, _) = Self::sysintrp_table(host.ram());
+            let prio0_head = read_ram32(host.ram(), sysint_base);
+            if prio0_head != 0 {
+                self.save_current_tcb(host);
+                self.exc_skip_hook = true;
+                host.regs_mut()[29] = KERNEL_EXC_STACK;
+                host.regs_mut()[28] = 0;
+                self.exc_phase = ExcPhase::SyscallIntCheck { node: prio0_head };
+                return;
+            }
             let fn_num = host.regs()[4];
             let mut sr = host.sr();
             match fn_num {
@@ -725,6 +748,41 @@ impl KernelState {
                         return;
                     }
                 }
+                ExcPhase::SyscallIntCheck { node } => {
+                    let func1 = read_ram32(host.ram(), node + 8);
+                    self.exc_phase = ExcPhase::SyscallIntAfterCheck { node };
+                    if func1 != 0 {
+                        host.regs_mut()[8] = func1; // $t0 = func1
+                        return;
+                    }
+                    let next = read_ram32(host.ram(), node);
+                    if next != 0 {
+                        self.exc_phase = ExcPhase::SyscallIntCheck { node: next };
+                    } else {
+                        self.handle_builtin_syscall_on_tcb(host);
+                        self.exc_phase = ExcPhase::Done;
+                        host.regs_mut()[8] = 0;
+                        return;
+                    }
+                }
+                ExcPhase::SyscallIntAfterCheck { node } => {
+                    let matched = host.regs()[2] != 0; // $v0 from func1
+                    let func2 = read_ram32(host.ram(), node + 4);
+                    let next = read_ram32(host.ram(), node);
+                    if matched {
+                        self.exc_phase = ExcPhase::Done;
+                        host.regs_mut()[8] = func2; // $t0 = func2 (or 0 -> RFE)
+                        return;
+                    }
+                    if next != 0 {
+                        self.exc_phase = ExcPhase::SyscallIntCheck { node: next };
+                    } else {
+                        self.handle_builtin_syscall_on_tcb(host);
+                        self.exc_phase = ExcPhase::Done;
+                        host.regs_mut()[8] = 0;
+                        return;
+                    }
+                }
                 ExcPhase::BuiltInIrqs => {
                     self.exc_skip_hook = self.handle_builtin_irqs(host);
                     self.exc_phase = ExcPhase::EventCallbacks;
@@ -806,6 +864,40 @@ impl KernelState {
             ExcPhase::SysIntCheck { prio, node: next_node }
         } else {
             self.find_first_sysintrp(ram, prio + 1)
+        }
+    }
+
+    /// Execute the built-in `SYSCALL(0..=3)` service against the saved active TCB
+    /// when all Priority-0 `SysIntRP` handlers declined the `SYSCALL`.
+    fn handle_builtin_syscall_on_tcb<H: BiosHost>(&mut self, host: &mut H) {
+        let pcb = Self::pcb_slot_addr(host.ram());
+        let tcb = read_ram32(host.ram(), pcb);
+        if tcb == 0 {
+            return;
+        }
+        let fn_num = read_ram32(host.ram(), tcb + 0x08 + 4 * 4); // $a0
+        let epc = read_ram32(host.ram(), tcb + 0x88);
+        let mut sr = read_ram32(host.ram(), tcb + 0x94);
+        let ram = host.ram_mut();
+        write_ram32(ram, tcb + 0x88, epc.wrapping_add(4));
+        match fn_num {
+            0 => {}
+            1 => {
+                let was_enabled = (sr & 0x0404) == 0x0404;
+                sr &= !0x0404;
+                write_ram32(ram, tcb + 0x94, sr);
+                write_ram32(ram, tcb + 0x08 + 2 * 4, u32::from(was_enabled));
+            }
+            2 => {
+                sr |= 0x0404;
+                write_ram32(ram, tcb + 0x94, sr);
+            }
+            3 => {
+                let tcb_ptr = read_ram32(ram, tcb + 0x08 + 5 * 4); // $a1
+                write_ram32(ram, tcb + 0x08 + 2 * 4, 1); // $v0 = 1
+                write_ram32(ram, pcb, tcb_ptr);
+            }
+            _ => {}
         }
     }
 
@@ -1985,6 +2077,7 @@ impl KernelState {
             }
             // ReturnFromException()
             0x17 => {
+                self.exc_phase = ExcPhase::Done;
                 self.restore_current_tcb(host);
                 host.set_pc(RFE_EXIT_PC);
             }

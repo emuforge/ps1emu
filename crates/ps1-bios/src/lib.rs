@@ -907,4 +907,61 @@ mod tests {
         assert!(host.scratchpad[0x288..0x298].iter().all(|&b| b == 0));
         assert_eq!(host.mem_read32(rom::RAM_A0_TABLE + 0x22 * 4), a0_22_before);
     }
+
+    #[test]
+    fn syscall_dispatches_priority0_sysintrp_and_falls_back_to_builtin() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // Install a Priority-0 SysIntRP node at 0x8001_0000 with func1=0x8002_0000, func2=0.
+        let node = 0x8001_0000u32;
+        host.mem_write32(node, 0);
+        host.mem_write32(node + 4, 0);
+        host.mem_write32(node + 8, 0x8002_0000);
+        host.regs[4] = 0; // priority 0
+        host.regs[5] = node;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_C0_BASE + 0x02)); // SysEnqIntRP
+
+        // 1. Trigger SYSCALL(1) (EnterCriticalSection): must save TCB and dispatch func1 first.
+        host.cause = 8 << 2; // ExcCode = 8 (SYSCALL)
+        host.epc = 0x8003_0000;
+        host.sr = 0x4000_0404;
+        host.regs[4] = 1; // EnterCriticalSection
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_ENTER));
+        assert_eq!(host.regs[29], rom::KERNEL_EXC_STACK);
+
+        // TRAP_EXC_NEXT returns func1 in $t0 ($8).
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_NEXT));
+        assert_eq!(host.regs[8], 0x8002_0000);
+
+        // Simulate func1 declining ($v0 = 0): built-in SYSCALL(1) must run on saved TCB.
+        host.regs[2] = 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_NEXT));
+        assert_eq!(host.regs[8], 0);
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_RFE));
+        assert_eq!(host.regs[2], 1, "EnterCriticalSection returns 1 when IRQs were enabled");
+        assert_eq!(host.sr & 0x0404, 0, "EnterCriticalSection clears IM2+IEp");
+        assert_eq!(host.regs[26], 0x8003_0004, "EPC advanced past SYSCALL instruction");
+
+        // 2. Trigger custom SYSCALL(0x10) where func1 handles it and returns $v0 = 1.
+        host.cause = 8 << 2;
+        host.epc = 0x8004_0000;
+        host.sr = 0x4000_0404;
+        host.regs[4] = 0x10;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_ENTER));
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_NEXT));
+        assert_eq!(host.regs[8], 0x8002_0000);
+
+        // Simulate custom handler advancing TCB->EPC and setting TCB->$v0 = 0x1234, returning $v0 = 1.
+        let tcb = host.mem_read32(rom::RAM_PCB_SLOT);
+        host.mem_write32(tcb + 0x88, 0x8004_0004);
+        host.mem_write32(tcb + 0x08 + 2 * 4, 0x1234);
+        host.regs[2] = 1;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_NEXT));
+        assert_eq!(host.regs[8], 0);
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_RFE));
+        assert_eq!(host.regs[2], 0x1234);
+        assert_eq!(host.regs[26], 0x8004_0004);
+    }
 }
