@@ -315,7 +315,7 @@ impl BusState {
             self.gpu.set_scanline_status(
                 self.scanline,
                 self.scanline >= self.vblank_line(),
-                self.frame_count,
+                self.scanline == self.vblank_line(),
             );
 
             self.next_scanline_cycle += Self::cycles_per_line_for(self.region);

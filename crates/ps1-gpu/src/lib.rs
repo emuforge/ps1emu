@@ -351,19 +351,29 @@ impl Gpu {
         self.rgb24_display = false;
         self.interlace = false;
         self.reverse_flag = false;
+        self.odd_line = false;
+        self.interlace_field = true;
     }
 
     /// Update GPU odd/even scanline status for `GPUSTAT` bit 31 and interlace field bit 13.
     #[inline]
-    pub fn set_scanline_status(&mut self, scanline: u32, in_vblank: bool, frame: u64) {
-        if in_vblank {
+    pub fn set_scanline_status(&mut self, scanline: u32, in_vblank: bool, vblank_start: bool) {
+        if vblank_start {
+            if self.interlace {
+                self.interlace_field = !self.interlace_field;
+            } else {
+                self.interlace_field = true;
+            }
+        }
+        if self.vres_480 && self.interlace {
+            // In 480i interlaced mode, GPUSTAT.31 tracks the active field parity
+            // (0 = even, 1 = odd), toggling cleanly at VBlank start.
+            self.odd_line = self.interlace_field;
+        } else if in_vblank {
             self.odd_line = false;
-        } else if self.vres_480 && self.interlace {
-            self.odd_line = (frame & 1) != 0;
         } else {
             self.odd_line = (scanline & 1) != 0;
         }
-        self.interlace_field = if self.interlace { (frame & 1) != 0 } else { true };
     }
 
     /// Active horizontal dotclock divider (`4`, `5`, `7`, `8`, or `10`) for Timer 0.
@@ -394,8 +404,16 @@ impl Gpu {
                 _ => 640,
             }
         };
+        let raw_lines = self.display_vert_y2.saturating_sub(self.display_vert_y1) as usize;
         let height = if self.vres_480 && self.interlace {
-            480
+            if raw_lines >= 16 {
+                let h = raw_lines * 2;
+                if h > 512 { 512 } else { h }
+            } else {
+                480
+            }
+        } else if raw_lines >= 16 {
+            if raw_lines > 288 { 288 } else { raw_lines }
         } else if self.pal_mode {
             256
         } else {
@@ -835,6 +853,7 @@ impl Gpu {
                 self.display_vert_y2 = ((param >> 10) & 0x3FF) as u16;
             }
             0x08 => {
+                let was_interlace = self.interlace;
                 self.hres1 = (param & 3) as u8;
                 self.vres_480 = (param & (1 << 2)) != 0;
                 self.pal_mode = (param & (1 << 3)) != 0;
@@ -842,6 +861,13 @@ impl Gpu {
                 self.interlace = (param & (1 << 5)) != 0;
                 self.hres2 = (param & (1 << 6)) != 0;
                 self.reverse_flag = (param & (1 << 7)) != 0;
+                if !self.interlace {
+                    self.interlace_field = true;
+                } else if !was_interlace {
+                    // Enabling interlace starts on the even field so the next VBlank
+                    // transitions cleanly to the odd field regardless of global frame parity.
+                    self.interlace_field = false;
+                }
             }
             0x09 => self.allow_tex_disable = (param & 1) != 0,
             // GP1(10h..=1Fh): Read GPU internal register (v2 GPU).
@@ -1113,5 +1139,36 @@ mod tests {
         let mut gpu = Gpu::new();
         gpu.write_gp1(0x1000_0007);
         assert_eq!(gpu.read_gpuread(), 2);
+    }
+
+    #[test]
+    fn gp1_07_vertical_display_range_clips_height_for_216_line_modes() {
+        let mut gpu = Gpu::new();
+        // 512px horizontal (hres1=2), 216 visible vertical lines (y1=0x1C, y2=0x1C+216=0xF4).
+        gpu.write_gp1(0x0800_0002);
+        gpu.write_gp1(0x0700_0000 | (0x0F4 << 10) | 0x01C);
+        assert_eq!(gpu.display_resolution(), (512, 216));
+
+        // 480i interlaced doubles the GP1(07h) scanline span.
+        gpu.write_gp1(0x0800_0027); // 640x480i
+        gpu.write_gp1(0x0700_0000 | (0x100 << 10) | 0x010);
+        assert_eq!(gpu.display_resolution(), (640, 480));
+    }
+
+    #[test]
+    fn interlace_enable_starts_even_and_toggles_at_vblank_start() {
+        let mut gpu = Gpu::new();
+        gpu.write_gp1(0x0800_0027); // 640x480i
+        gpu.set_scanline_status(100, false, false);
+        assert_eq!(gpu.read_gpustat() >> 31, 0, "first interlaced field starts even");
+
+        gpu.set_scanline_status(240, true, true);
+        assert_eq!(gpu.read_gpustat() >> 31, 1, "vblank start flips 480i field to odd");
+
+        gpu.set_scanline_status(0, false, false);
+        assert_eq!(gpu.read_gpustat() >> 31, 1, "active display keeps odd field");
+
+        gpu.set_scanline_status(240, true, true);
+        assert_eq!(gpu.read_gpustat() >> 31, 0, "following vblank start flips back to even");
     }
 }
