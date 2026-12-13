@@ -445,20 +445,18 @@ impl Gte {
 
         let cycles = match cmd {
             0x30 => {
-                match (sf_bit, lm) {
-                    (true, false) => self.rtpt_const::<12, false>(),
-                    (true, true) => self.rtpt_const::<12, true>(),
-                    (false, false) => self.rtpt_const::<0, false>(),
-                    (false, true) => self.rtpt_const::<0, true>(),
+                if sf_bit && !lm {
+                    self.rtpt_const::<12, false>();
+                } else {
+                    self.rtpt_slow(sf_bit, lm);
                 }
                 23
             }
             0x01 => {
-                match (sf_bit, lm) {
-                    (true, false) => self.rtps_const::<12, false>(),
-                    (true, true) => self.rtps_const::<12, true>(),
-                    (false, false) => self.rtps_const::<0, false>(),
-                    (false, true) => self.rtps_const::<0, true>(),
+                if sf_bit && !lm {
+                    self.rtps_const::<12, false>();
+                } else {
+                    self.rtps_slow(sf_bit, lm);
                 }
                 15
             }
@@ -470,11 +468,10 @@ impl Gte {
                 let mx = ((opcode >> 17) & 3) as u8;
                 let v = ((opcode >> 15) & 3) as u8;
                 let cv = ((opcode >> 13) & 3) as u8;
-                match (sf_bit, lm) {
-                    (true, false) => self.mvmva_const::<12, false>(mx, v, cv),
-                    (true, true) => self.mvmva_const::<12, true>(mx, v, cv),
-                    (false, false) => self.mvmva_const::<0, false>(mx, v, cv),
-                    (false, true) => self.mvmva_const::<0, true>(mx, v, cv),
+                if sf_bit && !lm {
+                    self.mvmva_const::<12, false>(mx, v, cv);
+                } else {
+                    self.mvmva_slow(sf_bit, lm, mx, v, cv);
                 }
                 8
             }
@@ -487,38 +484,34 @@ impl Gte {
                 6
             }
             0x16 => {
-                match (sf_bit, lm) {
-                    (true, true) => self.ncdt_const::<12, true>(),
-                    (true, false) => self.ncdt_const::<12, false>(),
-                    (false, true) => self.ncdt_const::<0, true>(),
-                    (false, false) => self.ncdt_const::<0, false>(),
+                if sf_bit && lm {
+                    self.ncdt_const::<12, true>();
+                } else {
+                    self.ncdt_slow(sf_bit, lm);
                 }
                 44
             }
             0x3F => {
-                match (sf_bit, lm) {
-                    (true, true) => self.ncct_const::<12, true>(),
-                    (true, false) => self.ncct_const::<12, false>(),
-                    (false, true) => self.ncct_const::<0, true>(),
-                    (false, false) => self.ncct_const::<0, false>(),
+                if sf_bit && lm {
+                    self.ncct_const::<12, true>();
+                } else {
+                    self.ncct_slow(sf_bit, lm);
                 }
                 39
             }
             0x13 => {
-                match (sf_bit, lm) {
-                    (true, true) => self.ncds_const::<12, true>(),
-                    (true, false) => self.ncds_const::<12, false>(),
-                    (false, true) => self.ncds_const::<0, true>(),
-                    (false, false) => self.ncds_const::<0, false>(),
+                if sf_bit && lm {
+                    self.ncds_const::<12, true>();
+                } else {
+                    self.ncds_slow(sf_bit, lm);
                 }
                 19
             }
             0x1B => {
-                match (sf_bit, lm) {
-                    (true, true) => self.nccs_const::<12, true>(),
-                    (true, false) => self.nccs_const::<12, false>(),
-                    (false, true) => self.nccs_const::<0, true>(),
-                    (false, false) => self.nccs_const::<0, false>(),
+                if sf_bit && lm {
+                    self.nccs_const::<12, true>();
+                } else {
+                    self.nccs_slow(sf_bit, lm);
                 }
                 17
             }
@@ -873,6 +866,84 @@ impl Gte {
         (mac1, mac2, mac3, ir1, ir2, ir3, sz3, xy, div)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn rtps_slow(&mut self, sf_bit: bool, lm: bool) {
+        match (sf_bit, lm) {
+            (true, true) => self.rtps_const::<12, true>(),
+            (false, false) => self.rtps_const::<0, false>(),
+            (false, true) => self.rtps_const::<0, true>(),
+            (true, false) => self.rtps_const::<12, false>(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rtpt_slow(&mut self, sf_bit: bool, lm: bool) {
+        match (sf_bit, lm) {
+            (true, true) => self.rtpt_const::<12, true>(),
+            (false, false) => self.rtpt_const::<0, false>(),
+            (false, true) => self.rtpt_const::<0, true>(),
+            (true, false) => self.rtpt_const::<12, false>(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn mvmva_slow(&mut self, sf_bit: bool, lm: bool, mx: u8, v: u8, cv: u8) {
+        match (sf_bit, lm) {
+            (true, true) => self.mvmva_const::<12, true>(mx, v, cv),
+            (false, false) => self.mvmva_const::<0, false>(mx, v, cv),
+            (false, true) => self.mvmva_const::<0, true>(mx, v, cv),
+            (true, false) => self.mvmva_const::<12, false>(mx, v, cv),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ncdt_slow(&mut self, sf_bit: bool, lm: bool) {
+        match (sf_bit, lm) {
+            (true, false) => self.ncdt_const::<12, false>(),
+            (false, true) => self.ncdt_const::<0, true>(),
+            (false, false) => self.ncdt_const::<0, false>(),
+            (true, true) => self.ncdt_const::<12, true>(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ncct_slow(&mut self, sf_bit: bool, lm: bool) {
+        match (sf_bit, lm) {
+            (true, false) => self.ncct_const::<12, false>(),
+            (false, true) => self.ncct_const::<0, true>(),
+            (false, false) => self.ncct_const::<0, false>(),
+            (true, true) => self.ncct_const::<12, true>(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ncds_slow(&mut self, sf_bit: bool, lm: bool) {
+        match (sf_bit, lm) {
+            (true, false) => self.ncds_const::<12, false>(),
+            (false, true) => self.ncds_const::<0, true>(),
+            (false, false) => self.ncds_const::<0, false>(),
+            (true, true) => self.ncds_const::<12, true>(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn nccs_slow(&mut self, sf_bit: bool, lm: bool) {
+        match (sf_bit, lm) {
+            (true, false) => self.nccs_const::<12, false>(),
+            (false, true) => self.nccs_const::<0, true>(),
+            (false, false) => self.nccs_const::<0, false>(),
+            (true, true) => self.nccs_const::<12, true>(),
+        }
+    }
+
+    #[inline(always)]
     fn rtps_const<const SF: u32, const LM: bool>(&mut self) {
         let mut flag = 0u32;
         let rt = self.rt;
@@ -915,6 +986,7 @@ impl Gte {
         self.flag = flag;
     }
 
+    #[inline(always)]
     fn rtpt_const<const SF: u32, const LM: bool>(&mut self) {
         let mut flag = 0u32;
         let rt = self.rt;
@@ -1022,6 +1094,7 @@ impl Gte {
         }
     }
 
+    #[inline(always)]
     fn mvmva_const<const SF: u32, const LM: bool>(&mut self, mx: u8, v_sel: u8, cv: u8) {
         let vec: [i16; 3] = match v_sel {
             0 => self.v[0],

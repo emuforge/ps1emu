@@ -196,14 +196,40 @@ const fn edge_bias_i32(ax: i32, ay: i32, bx: i32, by: i32) -> i32 {
     if (ay == by && bx > ax) || by < ay { 0 } else { -1 }
 }
 
-/// Narrow inclusive horizontal offset span `[d_start, d_end]` (relative to `min_x`) to the
-/// exact integer offsets `dx` satisfying `w + dx * a >= 0`. Returns `false` if empty.
+/// Precomputed 31-bit ceil reciprocals `ceil(2^31 / a)` for edge X-steps `a in 1..=511`.
+///
+/// For any non-negative dividend `n <= 1_046_017 < 2^21` and `a in 1..=511`,
+/// `((u64::from(n) * u64::from(INV_EDGE_512[a])) >> 31) as i32` equals `n / a` bit-exactly
+/// because `n * (INV_EDGE_512[a] * a - 2^31) <= 1_046_017 * 510 < 2^30 < 2^31`.
+static INV_EDGE_512: [u32; 512] = {
+    let mut lut = [0u32; 512];
+    let mut a = 1usize;
+    while a < 512 {
+        lut[a] = (1u64 << 31).div_ceil(a as u64) as u32;
+        a += 1;
+    }
+    lut
+};
+
+/// Compute exact truncating division `num / area` using precomputed `inv_area = ceil(2^63 / area)`.
+///
+/// Exact for all `area in 1..=1_045_506` (`< 2^20`) and `|num| < 2^42` (covering all 15
+/// PlayStation triangle gradient and initial-attribute numerators with >2x headroom).
 #[inline(always)]
-fn clip_edge_span(d_start: &mut i32, d_end: &mut i32, w: i32, a: i32) -> bool {
+fn div_by_area_exact(num: i64, inv_area: u64) -> i32 {
+    let q = ((u128::from(num.unsigned_abs()) * u128::from(inv_area)) >> 63) as i32;
+    if num < 0 { q.wrapping_neg() } else { q }
+}
+
+/// Narrow inclusive horizontal offset span `[d_start, d_end]` (relative to `min_x`) to the
+/// exact integer offsets `dx` satisfying `w + dx * a >= 0` using preloaded `inv_abs_a`.
+/// Returns `false` if empty.
+#[inline(always)]
+fn clip_edge_span_inv(d_start: &mut i32, d_end: &mut i32, w: i32, a: i32, inv_abs_a: u32) -> bool {
     if a > 0 {
         if w + *d_start * a < 0 {
-            // Both `a - 1 - w` (>= 1) and `a` (>= 1) are strictly positive.
-            *d_start = ((a - 1 - w) as u32 / (a as u32)) as i32;
+            let num = (a - 1 - w) as u32;
+            *d_start = ((u64::from(num) * u64::from(inv_abs_a)) >> 31) as i32;
         }
     } else if a < 0 {
         if w < 0 {
@@ -211,8 +237,7 @@ fn clip_edge_span(d_start: &mut i32, d_end: &mut i32, w: i32, a: i32) -> bool {
         }
         let neg_a = -a;
         if w < *d_end * neg_a {
-            // Both `w` (>= 0) and `neg_a` (>= 1) are non-negative.
-            *d_end = ((w as u32) / (neg_a as u32)) as i32;
+            *d_end = ((u64::from(w as u32) * u64::from(inv_abs_a)) >> 31) as i32;
         }
     } else if w < 0 {
         return false;
@@ -222,6 +247,7 @@ fn clip_edge_span(d_start: &mut i32, d_end: &mut i32, w: i32, a: i32) -> bool {
 
 /// Compute the exact inclusive horizontal offset span `(d_start, d_end)` relative to `min_x`
 /// for a scanline with biased edge values `(w0, w1, w2)` and X-steps `(a12, a20, a01)`.
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline(always)]
 fn triangle_scanline_span(
     max_dx: i32,
@@ -232,11 +258,14 @@ fn triangle_scanline_span(
     a20: i32,
     a01: i32,
 ) -> Option<(i32, i32)> {
+    let inv12 = INV_EDGE_512[(a12.unsigned_abs() as usize) & 511];
+    let inv20 = INV_EDGE_512[(a20.unsigned_abs() as usize) & 511];
+    let inv01 = INV_EDGE_512[(a01.unsigned_abs() as usize) & 511];
     let mut d_start = 0;
     let mut d_end = max_dx;
-    if clip_edge_span(&mut d_start, &mut d_end, w0, a12)
-        && clip_edge_span(&mut d_start, &mut d_end, w1, a20)
-        && clip_edge_span(&mut d_start, &mut d_end, w2, a01)
+    if clip_edge_span_inv(&mut d_start, &mut d_end, w0, a12, inv12)
+        && clip_edge_span_inv(&mut d_start, &mut d_end, w1, a20, inv20)
+        && clip_edge_span_inv(&mut d_start, &mut d_end, w2, a01, inv01)
     {
         Some((d_start, d_end))
     } else {
@@ -260,6 +289,26 @@ struct TriEdges {
     b20: i32,
     a01: i32,
     b01: i32,
+    inv12: u32,
+    inv20: u32,
+    inv01: u32,
+}
+
+impl TriEdges {
+    /// Division-free exact inclusive horizontal offset span for the current scanline.
+    #[inline(always)]
+    fn span(&self) -> Option<(i32, i32)> {
+        let mut d_start = 0;
+        let mut d_end = self.max_dx;
+        if clip_edge_span_inv(&mut d_start, &mut d_end, self.w0_row, self.a12, self.inv12)
+            && clip_edge_span_inv(&mut d_start, &mut d_end, self.w1_row, self.a20, self.inv20)
+            && clip_edge_span_inv(&mut d_start, &mut d_end, self.w2_row, self.a01, self.inv01)
+        {
+            Some((d_start, d_end))
+        } else {
+            None
+        }
+    }
 }
 
 /// Precomputed 20.12 fixed-point attribute values at `(min_x, min_y)` and per-pixel gradients.
@@ -366,6 +415,9 @@ fn split_vram_disjoint_slices(
 }
 
 /// Fetch a 4bpp texture nibble (`0..16`) at `(u, v)` with optional texture window masking.
+///
+/// Since `tex.page_y` is `0` or `256` and `tex.page_x <= 960` while `tu >> 2 <= 63` and `tv <= 255`,
+/// `page_y + tv < 512` and `page_x + (tu >> 2) < 1024` always hold without wrap masks.
 #[inline(always)]
 fn sample_nibble_4bpp<const HAS_TEXWIN: bool>(
     vram: &[u16; VRAM_HALFWORD_COUNT],
@@ -375,9 +427,21 @@ fn sample_nibble_4bpp<const HAS_TEXWIN: bool>(
 ) -> usize {
     let tu = if HAS_TEXWIN { ((u as u8) & tex.win_mask_x) | tex.win_off_x } else { u as u8 };
     let tv = if HAS_TEXWIN { ((v as u8) & tex.win_mask_y) | tex.win_off_y } else { v as u8 };
-    let vy = (tex.page_y + usize::from(tv)) & (VRAM_HEIGHT - 1);
-    let vx = (tex.page_x + usize::from(tu >> 2)) & (VRAM_WIDTH - 1);
-    let word = vram[(vy << 10) | vx];
+    let word = vram[((tex.page_y + usize::from(tv)) << 10) | (tex.page_x + usize::from(tu >> 2))];
+    usize::from((word >> ((tu & 3) << 2)) & 0xF)
+}
+
+/// Fetch a 4bpp texture nibble (`0..16`) from a 256-row half-VRAM slice (`tex_half.len() == 262_144`).
+#[inline(always)]
+fn sample_nibble_4bpp_half<const HAS_TEXWIN: bool>(
+    tex_half: &[u16],
+    tex: &TexParams,
+    u: i32,
+    v: i32,
+) -> usize {
+    let tu = if HAS_TEXWIN { ((u as u8) & tex.win_mask_x) | tex.win_off_x } else { u as u8 };
+    let tv = if HAS_TEXWIN { ((v as u8) & tex.win_mask_y) | tex.win_off_y } else { v as u8 };
+    let word = tex_half[(usize::from(tv) << 10) | (tex.page_x + usize::from(tu >> 2))];
     usize::from((word >> ((tu & 3) << 2)) & 0xF)
 }
 
@@ -604,13 +668,25 @@ impl Gpu {
             b20,
             a01,
             b01,
+            inv12: INV_EDGE_512[a12.unsigned_abs() as usize],
+            inv20: INV_EDGE_512[a20.unsigned_abs() as usize],
+            inv01: INV_EDGE_512[a01.unsigned_abs() as usize],
         };
 
         let set_mask = if self.set_mask_bit { 0x8000 } else { 0 };
         let check_mask = self.check_mask_bit;
 
-        // Fast path: flat untextured triangle (no Gouraud, no dither).
-        if !textured && !gouraud {
+        // Polygons are dithered only when DTD is set AND (Gouraud or modulated texture).
+        let dither = self.dither && (gouraud || (textured && !raw_tex));
+        let const_rgb = v0.r == v1.r
+            && v0.r == v2.r
+            && v0.g == v1.g
+            && v0.g == v2.g
+            && v0.b == v1.b
+            && v0.b == v2.b;
+
+        // Fast path: flat untextured triangle (or constant-color untextured Gouraud with dither off).
+        if !textured && (!gouraud || (const_rgb && !dither)) {
             let r5 = v0.r >> 3;
             let g5 = v0.g >> 3;
             let b5 = v0.b >> 3;
@@ -629,98 +705,77 @@ impl Gpu {
             return;
         }
 
-        // Polygons are dithered only when DTD is set AND (Gouraud or modulated texture).
-        let dither = self.dither && (gouraud || (textured && !raw_tex));
         let blend_mode = if textured { tex.blend_mode } else { self.semi_trans_mode };
 
-        // Precompute fixed-point attribute gradients (20.12 fixed point) in `i64` once per
-        // triangle so there is zero overflow or rounding difference from the reference math.
-        let area_64 = i64::from(area);
+        // Precompute fixed-point attribute gradients (20.12 fixed point) using a single
+        // exact 63-bit reciprocal of `area` (`1 <= area <= 1_045_506`), replacing up to
+        // 15 hardware 64-bit divisions with 1 division + single-cycle widening multiplies.
+        let inv_area = (1u64 << 63).div_ceil(area as u64);
         let a12_64 = i64::from(a12);
         let b12_64 = i64::from(b12);
         let a20_64 = i64::from(a20);
         let b20_64 = i64::from(b20);
-        let a01_64 = i64::from(a01);
-        let b01_64 = i64::from(b01);
         let w0_64 = i64::from(w0_init);
         let w1_64 = i64::from(w1_init);
         let w2_64 = i64::from(w2_init);
 
-        let needs_gouraud_rgb = gouraud && (!textured || !raw_tex);
+        let needs_gouraud_rgb = gouraud && !const_rgb && (!textured || !raw_tex);
         let (r_dx, r_dy, g_dx, g_dy, b_dx, b_dy, r_row, g_row, b_row) = if needs_gouraud_rgb {
-            let dr_dx =
-                (((i64::from(v0.r) * a12_64 + i64::from(v1.r) * a20_64 + i64::from(v2.r) * a01_64)
-                    << 12)
-                    / area_64) as i32;
-            let dr_dy =
-                (((i64::from(v0.r) * b12_64 + i64::from(v1.r) * b20_64 + i64::from(v2.r) * b01_64)
-                    << 12)
-                    / area_64) as i32;
-            let dg_dx =
-                (((i64::from(v0.g) * a12_64 + i64::from(v1.g) * a20_64 + i64::from(v2.g) * a01_64)
-                    << 12)
-                    / area_64) as i32;
-            let dg_dy =
-                (((i64::from(v0.g) * b12_64 + i64::from(v1.g) * b20_64 + i64::from(v2.g) * b01_64)
-                    << 12)
-                    / area_64) as i32;
-            let db_dx =
-                (((i64::from(v0.b) * a12_64 + i64::from(v1.b) * a20_64 + i64::from(v2.b) * a01_64)
-                    << 12)
-                    / area_64) as i32;
-            let db_dy =
-                (((i64::from(v0.b) * b12_64 + i64::from(v1.b) * b20_64 + i64::from(v2.b) * b01_64)
-                    << 12)
-                    / area_64) as i32;
+            let dr02 = i64::from(v0.r - v2.r);
+            let dr12 = i64::from(v1.r - v2.r);
+            let dg02 = i64::from(v0.g - v2.g);
+            let dg12 = i64::from(v1.g - v2.g);
+            let db02 = i64::from(v0.b - v2.b);
+            let db12 = i64::from(v1.b - v2.b);
 
-            let r0 =
-                ((((i64::from(v0.r) * w0_64 + i64::from(v1.r) * w1_64 + i64::from(v2.r) * w2_64)
-                    << 12)
-                    / area_64) as i32)
-                    .wrapping_add(0x800);
-            let g0 =
-                ((((i64::from(v0.g) * w0_64 + i64::from(v1.g) * w1_64 + i64::from(v2.g) * w2_64)
-                    << 12)
-                    / area_64) as i32)
-                    .wrapping_add(0x800);
-            let b0 =
-                ((((i64::from(v0.b) * w0_64 + i64::from(v1.b) * w1_64 + i64::from(v2.b) * w2_64)
-                    << 12)
-                    / area_64) as i32)
-                    .wrapping_add(0x800);
+            let dr_dx = div_by_area_exact((dr02 * a12_64 + dr12 * a20_64) << 12, inv_area);
+            let dr_dy = div_by_area_exact((dr02 * b12_64 + dr12 * b20_64) << 12, inv_area);
+            let dg_dx = div_by_area_exact((dg02 * a12_64 + dg12 * a20_64) << 12, inv_area);
+            let dg_dy = div_by_area_exact((dg02 * b12_64 + dg12 * b20_64) << 12, inv_area);
+            let db_dx = div_by_area_exact((db02 * a12_64 + db12 * a20_64) << 12, inv_area);
+            let db_dy = div_by_area_exact((db02 * b12_64 + db12 * b20_64) << 12, inv_area);
+
+            let r0 = div_by_area_exact(
+                (i64::from(v0.r) * w0_64 + i64::from(v1.r) * w1_64 + i64::from(v2.r) * w2_64) << 12,
+                inv_area,
+            )
+            .wrapping_add(0x800);
+            let g0 = div_by_area_exact(
+                (i64::from(v0.g) * w0_64 + i64::from(v1.g) * w1_64 + i64::from(v2.g) * w2_64) << 12,
+                inv_area,
+            )
+            .wrapping_add(0x800);
+            let b0 = div_by_area_exact(
+                (i64::from(v0.b) * w0_64 + i64::from(v1.b) * w1_64 + i64::from(v2.b) * w2_64) << 12,
+                inv_area,
+            )
+            .wrapping_add(0x800);
             (dr_dx, dr_dy, dg_dx, dg_dy, db_dx, db_dy, r0, g0, b0)
         } else {
-            (0, 0, 0, 0, 0, 0, v0.r << 12, v0.g << 12, v0.b << 12)
+            (0, 0, 0, 0, 0, 0, (v0.r << 12) + 0x800, (v0.g << 12) + 0x800, (v0.b << 12) + 0x800)
         };
 
         let (u_dx, u_dy, v_dx, v_dy, u_row, v_row) = if textured {
-            let du_dx =
-                (((i64::from(v0.u) * a12_64 + i64::from(v1.u) * a20_64 + i64::from(v2.u) * a01_64)
-                    << 12)
-                    / area_64) as i32;
-            let du_dy =
-                (((i64::from(v0.u) * b12_64 + i64::from(v1.u) * b20_64 + i64::from(v2.u) * b01_64)
-                    << 12)
-                    / area_64) as i32;
-            let dv_dx =
-                (((i64::from(v0.v) * a12_64 + i64::from(v1.v) * a20_64 + i64::from(v2.v) * a01_64)
-                    << 12)
-                    / area_64) as i32;
-            let dv_dy =
-                (((i64::from(v0.v) * b12_64 + i64::from(v1.v) * b20_64 + i64::from(v2.v) * b01_64)
-                    << 12)
-                    / area_64) as i32;
+            let du02 = i64::from(v0.u - v2.u);
+            let du12 = i64::from(v1.u - v2.u);
+            let dv02 = i64::from(v0.v - v2.v);
+            let dv12 = i64::from(v1.v - v2.v);
 
-            let u0 =
-                ((((i64::from(v0.u) * w0_64 + i64::from(v1.u) * w1_64 + i64::from(v2.u) * w2_64)
-                    << 12)
-                    / area_64) as i32)
-                    .wrapping_add(0x800);
-            let v0_val =
-                ((((i64::from(v0.v) * w0_64 + i64::from(v1.v) * w1_64 + i64::from(v2.v) * w2_64)
-                    << 12)
-                    / area_64) as i32)
-                    .wrapping_add(0x800);
+            let du_dx = div_by_area_exact((du02 * a12_64 + du12 * a20_64) << 12, inv_area);
+            let du_dy = div_by_area_exact((du02 * b12_64 + du12 * b20_64) << 12, inv_area);
+            let dv_dx = div_by_area_exact((dv02 * a12_64 + dv12 * a20_64) << 12, inv_area);
+            let dv_dy = div_by_area_exact((dv02 * b12_64 + dv12 * b20_64) << 12, inv_area);
+
+            let u0 = div_by_area_exact(
+                (i64::from(v0.u) * w0_64 + i64::from(v1.u) * w1_64 + i64::from(v2.u) * w2_64) << 12,
+                inv_area,
+            )
+            .wrapping_add(0x800);
+            let v0_val = div_by_area_exact(
+                (i64::from(v0.v) * w0_64 + i64::from(v1.v) * w1_64 + i64::from(v2.v) * w2_64) << 12,
+                inv_area,
+            )
+            .wrapping_add(0x800);
             (du_dx, du_dy, dv_dx, dv_dy, u0, v0_val)
         } else {
             (0, 0, 0, 0, 0, 0)
@@ -765,12 +820,15 @@ impl Gpu {
             return;
         }
 
-        // Textured triangle dispatch.
+        // Textured triangle dispatch. Constant-color Gouraud modulated triangles have
+        // `r_dx = .. = 0` and identical dithering to flat modulated triangles, so demoting
+        // `eff_gouraud = false` routes them into the pre-modulated 4bpp flat LUT path bit-exactly.
+        let eff_gouraud = gouraud && !const_rgb;
         let no_texwin = tex.win_mask_x == 0xFF
             && tex.win_mask_y == 0xFF
             && tex.win_off_x == 0
             && tex.win_off_y == 0;
-        let clut_overlaps = tex.depth == 0
+        let clut_overlaps = tex.depth <= 1
             && clut_overlaps_rect(
                 tex,
                 min_x as usize,
@@ -783,12 +841,12 @@ impl Gpu {
         if !check_mask && !clut_overlaps {
             if no_texwin {
                 self.draw_triangle_tex_unmasked::<false>(
-                    edges, grads, flat_rgb, gouraud, raw_tex, semi_trans, dither, blend_mode,
+                    edges, grads, flat_rgb, eff_gouraud, raw_tex, semi_trans, dither, blend_mode,
                     set_mask, tex,
                 );
             } else {
                 self.draw_triangle_tex_unmasked::<true>(
-                    edges, grads, flat_rgb, gouraud, raw_tex, semi_trans, dither, blend_mode,
+                    edges, grads, flat_rgb, eff_gouraud, raw_tex, semi_trans, dither, blend_mode,
                     set_mask, tex,
                 );
             }
@@ -836,8 +894,11 @@ impl Gpu {
         tex: &TexParams,
     ) {
         let clut16 = if tex.depth == 0 { load_clut16(&self.vram, tex) } else { [0u16; 16] };
+        // If a 4bpp semi-transparent triangle has no CLUT entry with STP (bit 15) set,
+        // no pixel can ever blend, so it is bit-identical to an opaque textured draw.
+        let eff_semi = semi_trans && !(tex.depth == 0 && clut16.iter().all(|&c| (c & 0x8000) == 0));
         if raw_tex {
-            match (tex.depth.min(2), semi_trans) {
+            match (tex.depth.min(2), eff_semi) {
                 (0, false) => self.draw_triangle_tex_raw::<0, false, HAS_TEXWIN>(
                     edges, grads, tex, &clut16, blend_mode, set_mask,
                 ),
@@ -857,7 +918,7 @@ impl Gpu {
                     edges, grads, tex, &clut16, blend_mode, set_mask,
                 ),
             }
-        } else if !semi_trans {
+        } else if !eff_semi {
             match (tex.depth.min(2), gouraud, dither) {
                 (0, false, false) => self
                     .draw_triangle_tex_mod_opaque_4bpp_flat::<false, HAS_TEXWIN>(
@@ -933,7 +994,7 @@ impl Gpu {
     fn draw_triangle_flat_opaque(&mut self, mut e: TriEdges, px: u16, check_mask: bool) {
         for y in e.min_y..=e.max_y {
             if let Some((d_start, d_end)) =
-                triangle_scanline_span(e.max_dx, e.w0_row, e.w1_row, e.w2_row, e.a12, e.a20, e.a01)
+                e.span()
             {
                 let row = (y as usize) * VRAM_WIDTH;
                 let x_start = (e.min_x + d_start) as usize;
@@ -966,7 +1027,7 @@ impl Gpu {
     ) {
         for y in e.min_y..=e.max_y {
             if let Some((d_start, d_end)) =
-                triangle_scanline_span(e.max_dx, e.w0_row, e.w1_row, e.w2_row, e.a12, e.a20, e.a01)
+                e.span()
             {
                 let row = (y as usize) * VRAM_WIDTH;
                 let x_start = (e.min_x + d_start) as usize;
@@ -995,7 +1056,7 @@ impl Gpu {
     ) {
         for y in e.min_y..=e.max_y {
             if let Some((d_start, d_end)) =
-                triangle_scanline_span(e.max_dx, e.w0_row, e.w1_row, e.w2_row, e.a12, e.a20, e.a01)
+                e.span()
             {
                 let mut r_cur = g.r_row.wrapping_add(d_start.wrapping_mul(g.r_dx));
                 let mut g_cur = g.g_row.wrapping_add(d_start.wrapping_mul(g.g_dx));
@@ -1011,41 +1072,55 @@ impl Gpu {
                 if !SEMI_TRANS {
                     if DITHER {
                         if rgb_in_range {
+                            let dither_signed = DITHER_TABLE[(y as usize) & 3];
                             let x_phase = x_start & 3;
-                            let d0 = dither_row[x_phase];
-                            let d1 = dither_row[(x_phase + 1) & 3];
-                            let d2 = dither_row[(x_phase + 2) & 3];
-                            let d3 = dither_row[(x_phase + 3) & 3];
+                            let d_vec = [
+                                dither_signed[x_phase],
+                                dither_signed[(x_phase + 1) & 3],
+                                dither_signed[(x_phase + 2) & 3],
+                                dither_signed[(x_phase + 3) & 3],
+                            ];
                             let (chunks, tail) = dst.as_chunks_mut::<4>();
-                            for chunk in chunks {
-                                chunk[0] = DITHER_CLAMP5_R[((r_cur >> 12) + d0) as usize & 0x1FF]
-                                    | DITHER_CLAMP5_G[((g_cur >> 12) + d0) as usize & 0x1FF]
-                                    | DITHER_CLAMP5_B[((b_cur >> 12) + d0) as usize & 0x1FF]
-                                    | set_mask;
-                                r_cur = r_cur.wrapping_add(g.r_dx);
-                                g_cur = g_cur.wrapping_add(g.g_dx);
-                                b_cur = b_cur.wrapping_add(g.b_dx);
-                                chunk[1] = DITHER_CLAMP5_R[((r_cur >> 12) + d1) as usize & 0x1FF]
-                                    | DITHER_CLAMP5_G[((g_cur >> 12) + d1) as usize & 0x1FF]
-                                    | DITHER_CLAMP5_B[((b_cur >> 12) + d1) as usize & 0x1FF]
-                                    | set_mask;
-                                r_cur = r_cur.wrapping_add(g.r_dx);
-                                g_cur = g_cur.wrapping_add(g.g_dx);
-                                b_cur = b_cur.wrapping_add(g.b_dx);
-                                chunk[2] = DITHER_CLAMP5_R[((r_cur >> 12) + d2) as usize & 0x1FF]
-                                    | DITHER_CLAMP5_G[((g_cur >> 12) + d2) as usize & 0x1FF]
-                                    | DITHER_CLAMP5_B[((b_cur >> 12) + d2) as usize & 0x1FF]
-                                    | set_mask;
-                                r_cur = r_cur.wrapping_add(g.r_dx);
-                                g_cur = g_cur.wrapping_add(g.g_dx);
-                                b_cur = b_cur.wrapping_add(g.b_dx);
-                                chunk[3] = DITHER_CLAMP5_R[((r_cur >> 12) + d3) as usize & 0x1FF]
-                                    | DITHER_CLAMP5_G[((g_cur >> 12) + d3) as usize & 0x1FF]
-                                    | DITHER_CLAMP5_B[((b_cur >> 12) + d3) as usize & 0x1FF]
-                                    | set_mask;
-                                r_cur = r_cur.wrapping_add(g.r_dx);
-                                g_cur = g_cur.wrapping_add(g.g_dx);
-                                b_cur = b_cur.wrapping_add(g.b_dx);
+                            if !chunks.is_empty() {
+                                let r_step4 = g.r_dx.wrapping_mul(4);
+                                let g_step4 = g.g_dx.wrapping_mul(4);
+                                let b_step4 = g.b_dx.wrapping_mul(4);
+                                let mut rv = [
+                                    r_cur,
+                                    r_cur.wrapping_add(g.r_dx),
+                                    r_cur.wrapping_add(g.r_dx.wrapping_mul(2)),
+                                    r_cur.wrapping_add(g.r_dx.wrapping_mul(3)),
+                                ];
+                                let mut gv = [
+                                    g_cur,
+                                    g_cur.wrapping_add(g.g_dx),
+                                    g_cur.wrapping_add(g.g_dx.wrapping_mul(2)),
+                                    g_cur.wrapping_add(g.g_dx.wrapping_mul(3)),
+                                ];
+                                let mut bv = [
+                                    b_cur,
+                                    b_cur.wrapping_add(g.b_dx),
+                                    b_cur.wrapping_add(g.b_dx.wrapping_mul(2)),
+                                    b_cur.wrapping_add(g.b_dx.wrapping_mul(3)),
+                                ];
+                                for chunk in chunks {
+                                    for lane in 0..4 {
+                                        let d = d_vec[lane];
+                                        let r5 = ((rv[lane] >> 12) + d).clamp(0, 255) >> 3;
+                                        let g5 = ((gv[lane] >> 12) + d).clamp(0, 255) >> 3;
+                                        let b5 = ((bv[lane] >> 12) + d).clamp(0, 255) >> 3;
+                                        chunk[lane] = (r5 as u16)
+                                            | ((g5 as u16) << 5)
+                                            | ((b5 as u16) << 10)
+                                            | set_mask;
+                                        rv[lane] = rv[lane].wrapping_add(r_step4);
+                                        gv[lane] = gv[lane].wrapping_add(g_step4);
+                                        bv[lane] = bv[lane].wrapping_add(b_step4);
+                                    }
+                                }
+                                r_cur = rv[0];
+                                g_cur = gv[0];
+                                b_cur = bv[0];
                             }
                             for (i, slot) in tail.iter_mut().enumerate() {
                                 let d4 = dither_row[(x_phase + i) & 3];
@@ -1073,7 +1148,45 @@ impl Gpu {
                             }
                         }
                     } else if rgb_in_range {
-                        for slot in dst {
+                        let (chunks, tail) = dst.as_chunks_mut::<4>();
+                        if !chunks.is_empty() {
+                            let r_step4 = g.r_dx.wrapping_mul(4);
+                            let g_step4 = g.g_dx.wrapping_mul(4);
+                            let b_step4 = g.b_dx.wrapping_mul(4);
+                            let mut rv = [
+                                r_cur,
+                                r_cur.wrapping_add(g.r_dx),
+                                r_cur.wrapping_add(g.r_dx.wrapping_mul(2)),
+                                r_cur.wrapping_add(g.r_dx.wrapping_mul(3)),
+                            ];
+                            let mut gv = [
+                                g_cur,
+                                g_cur.wrapping_add(g.g_dx),
+                                g_cur.wrapping_add(g.g_dx.wrapping_mul(2)),
+                                g_cur.wrapping_add(g.g_dx.wrapping_mul(3)),
+                            ];
+                            let mut bv = [
+                                b_cur,
+                                b_cur.wrapping_add(g.b_dx),
+                                b_cur.wrapping_add(g.b_dx.wrapping_mul(2)),
+                                b_cur.wrapping_add(g.b_dx.wrapping_mul(3)),
+                            ];
+                            for chunk in chunks {
+                                for lane in 0..4 {
+                                    chunk[lane] = ((rv[lane] >> 15) as u16)
+                                        | (((gv[lane] >> 15) as u16) << 5)
+                                        | (((bv[lane] >> 15) as u16) << 10)
+                                        | set_mask;
+                                    rv[lane] = rv[lane].wrapping_add(r_step4);
+                                    gv[lane] = gv[lane].wrapping_add(g_step4);
+                                    bv[lane] = bv[lane].wrapping_add(b_step4);
+                                }
+                            }
+                            r_cur = rv[0];
+                            g_cur = gv[0];
+                            b_cur = bv[0];
+                        }
+                        for slot in tail {
                             *slot = ((r_cur >> 15) as u16)
                                 | (((g_cur >> 15) as u16) << 5)
                                 | (((b_cur >> 15) as u16) << 10)
@@ -1154,7 +1267,7 @@ impl Gpu {
     ) {
         for y in e.min_y..=e.max_y {
             if let Some((d_start, d_end)) =
-                triangle_scanline_span(e.max_dx, e.w0_row, e.w1_row, e.w2_row, e.a12, e.a20, e.a01)
+                e.span()
             {
                 let mut r_cur = g.r_row.wrapping_add(d_start.wrapping_mul(g.r_dx));
                 let mut g_cur = g.g_row.wrapping_add(d_start.wrapping_mul(g.g_dx));
@@ -1221,7 +1334,7 @@ impl Gpu {
         let vram = &mut *self.vram;
         for y in e.min_y..=e.max_y {
             if let Some((d_start, d_end)) =
-                triangle_scanline_span(e.max_dx, e.w0_row, e.w1_row, e.w2_row, e.a12, e.a20, e.a01)
+                e.span()
             {
                 let mut u_cur = g.u_row.wrapping_add(d_start.wrapping_mul(g.u_dx));
                 let mut v_cur = g.v_row.wrapping_add(d_start.wrapping_mul(g.v_dx));
@@ -1296,9 +1409,7 @@ impl Gpu {
                 return;
             }
             for y in e.min_y..=e.max_y {
-                if let Some((d_start, d_end)) = triangle_scanline_span(
-                    e.max_dx, e.w0_row, e.w1_row, e.w2_row, e.a12, e.a20, e.a01,
-                ) {
+                if let Some((d_start, d_end)) = e.span() {
                     let mut u_cur = g.u_row.wrapping_add(d_start.wrapping_mul(g.u_dx));
                     let mut v_cur = g.v_row.wrapping_add(d_start.wrapping_mul(g.v_dx));
                     let row = ((y as usize) & (VRAM_HEIGHT - 1)) << 10;
@@ -1351,9 +1462,7 @@ impl Gpu {
                 return;
             }
             for y in e.min_y..=e.max_y {
-                if let Some((d_start, d_end)) = triangle_scanline_span(
-                    e.max_dx, e.w0_row, e.w1_row, e.w2_row, e.a12, e.a20, e.a01,
-                ) {
+                if let Some((d_start, d_end)) = e.span() {
                     let mut u_cur = g.u_row.wrapping_add(d_start.wrapping_mul(g.u_dx));
                     let mut v_cur = g.v_row.wrapping_add(d_start.wrapping_mul(g.v_dx));
                     let row = ((y as usize) & (VRAM_HEIGHT - 1)) << 10;
@@ -1398,9 +1507,7 @@ impl Gpu {
                 return;
             }
             for y in e.min_y..=e.max_y {
-                if let Some((d_start, d_end)) = triangle_scanline_span(
-                    e.max_dx, e.w0_row, e.w1_row, e.w2_row, e.a12, e.a20, e.a01,
-                ) {
+                if let Some((d_start, d_end)) = e.span() {
                     let mut u_cur = g.u_row.wrapping_add(d_start.wrapping_mul(g.u_dx));
                     let mut v_cur = g.v_row.wrapping_add(d_start.wrapping_mul(g.v_dx));
                     let row = ((y as usize) & (VRAM_HEIGHT - 1)) << 10;
@@ -1462,10 +1569,246 @@ impl Gpu {
         }
 
         let vram = &mut *self.vram;
+        let disjoint_halves =
+            (tex.page_y == 256 && e.max_y < 256) || (tex.page_y == 0 && e.min_y >= 256);
+
+        if disjoint_halves {
+            let (tex_half, dst_half, y_off): (&[u16], &mut [u16], usize) = if tex.page_y == 256 {
+                let (top, bot) = vram.split_at_mut(256 * VRAM_WIDTH);
+                (bot, top, 0)
+            } else {
+                let (top, bot) = vram.split_at_mut(256 * VRAM_WIDTH);
+                (top, bot, 256)
+            };
+            let all_opaque = opaque_mask == 0xFFFF;
+            for y in e.min_y..=e.max_y {
+                if let Some((d_start, d_end)) = e.span() {
+                    let mut u_cur = g.u_row.wrapping_add(d_start.wrapping_mul(g.u_dx));
+                    let mut v_cur = g.v_row.wrapping_add(d_start.wrapping_mul(g.v_dx));
+                    let mut r_cur = g.r_row.wrapping_add(d_start.wrapping_mul(g.r_dx));
+                    let mut g_cur = g.g_row.wrapping_add(d_start.wrapping_mul(g.g_dx));
+                    let mut b_cur = g.b_row.wrapping_add(d_start.wrapping_mul(g.b_dx));
+                    let row = ((y as usize) - y_off) << 10;
+                    let x_start = (e.min_x + d_start) as usize;
+                    let x_end = (e.min_x + d_end) as usize;
+                    let dither_row = DITHER_TABLE_BIAS4[(y as usize) & 3];
+                    let dst = &mut dst_half[row + x_start..=row + x_end];
+                    let rgb_in_range = span_rgb_in_range(
+                        r_cur,
+                        g_cur,
+                        b_cur,
+                        d_end - d_start,
+                        g.r_dx,
+                        g.g_dx,
+                        g.b_dx,
+                    );
+
+                    if rgb_in_range && all_opaque {
+                        if DITHER {
+                            let x_phase = x_start & 3;
+                            let d0 = dither_row[x_phase];
+                            let d1 = dither_row[(x_phase + 1) & 3];
+                            let d2 = dither_row[(x_phase + 2) & 3];
+                            let d3 = dither_row[(x_phase + 3) & 3];
+                            let (chunks, tail) = dst.as_chunks_mut::<4>();
+                            for chunk in chunks {
+                                let nib0 = sample_nibble_4bpp_half::<HAS_TEXWIN>(
+                                    tex_half, tex, u_cur >> 12, v_cur >> 12,
+                                );
+                                let c0 = unpacked[nib0];
+                                chunk[0] = DITHER_CLAMP5_R
+                                    [(((i32::from(c0.r) * (r_cur >> 12)) >> 4) + d0) as usize & 0x1FF]
+                                    | DITHER_CLAMP5_G[(((i32::from(c0.g) * (g_cur >> 12)) >> 4) + d0)
+                                        as usize
+                                        & 0x1FF]
+                                    | DITHER_CLAMP5_B[(((i32::from(c0.b) * (b_cur >> 12)) >> 4) + d0)
+                                        as usize
+                                        & 0x1FF]
+                                    | c0.mask;
+                                u_cur = u_cur.wrapping_add(g.u_dx);
+                                v_cur = v_cur.wrapping_add(g.v_dx);
+                                r_cur = r_cur.wrapping_add(g.r_dx);
+                                g_cur = g_cur.wrapping_add(g.g_dx);
+                                b_cur = b_cur.wrapping_add(g.b_dx);
+
+                                let nib1 = sample_nibble_4bpp_half::<HAS_TEXWIN>(
+                                    tex_half, tex, u_cur >> 12, v_cur >> 12,
+                                );
+                                let c1 = unpacked[nib1];
+                                chunk[1] = DITHER_CLAMP5_R
+                                    [(((i32::from(c1.r) * (r_cur >> 12)) >> 4) + d1) as usize & 0x1FF]
+                                    | DITHER_CLAMP5_G[(((i32::from(c1.g) * (g_cur >> 12)) >> 4) + d1)
+                                        as usize
+                                        & 0x1FF]
+                                    | DITHER_CLAMP5_B[(((i32::from(c1.b) * (b_cur >> 12)) >> 4) + d1)
+                                        as usize
+                                        & 0x1FF]
+                                    | c1.mask;
+                                u_cur = u_cur.wrapping_add(g.u_dx);
+                                v_cur = v_cur.wrapping_add(g.v_dx);
+                                r_cur = r_cur.wrapping_add(g.r_dx);
+                                g_cur = g_cur.wrapping_add(g.g_dx);
+                                b_cur = b_cur.wrapping_add(g.b_dx);
+
+                                let nib2 = sample_nibble_4bpp_half::<HAS_TEXWIN>(
+                                    tex_half, tex, u_cur >> 12, v_cur >> 12,
+                                );
+                                let c2 = unpacked[nib2];
+                                chunk[2] = DITHER_CLAMP5_R
+                                    [(((i32::from(c2.r) * (r_cur >> 12)) >> 4) + d2) as usize & 0x1FF]
+                                    | DITHER_CLAMP5_G[(((i32::from(c2.g) * (g_cur >> 12)) >> 4) + d2)
+                                        as usize
+                                        & 0x1FF]
+                                    | DITHER_CLAMP5_B[(((i32::from(c2.b) * (b_cur >> 12)) >> 4) + d2)
+                                        as usize
+                                        & 0x1FF]
+                                    | c2.mask;
+                                u_cur = u_cur.wrapping_add(g.u_dx);
+                                v_cur = v_cur.wrapping_add(g.v_dx);
+                                r_cur = r_cur.wrapping_add(g.r_dx);
+                                g_cur = g_cur.wrapping_add(g.g_dx);
+                                b_cur = b_cur.wrapping_add(g.b_dx);
+
+                                let nib3 = sample_nibble_4bpp_half::<HAS_TEXWIN>(
+                                    tex_half, tex, u_cur >> 12, v_cur >> 12,
+                                );
+                                let c3 = unpacked[nib3];
+                                chunk[3] = DITHER_CLAMP5_R
+                                    [(((i32::from(c3.r) * (r_cur >> 12)) >> 4) + d3) as usize & 0x1FF]
+                                    | DITHER_CLAMP5_G[(((i32::from(c3.g) * (g_cur >> 12)) >> 4) + d3)
+                                        as usize
+                                        & 0x1FF]
+                                    | DITHER_CLAMP5_B[(((i32::from(c3.b) * (b_cur >> 12)) >> 4) + d3)
+                                        as usize
+                                        & 0x1FF]
+                                    | c3.mask;
+                                u_cur = u_cur.wrapping_add(g.u_dx);
+                                v_cur = v_cur.wrapping_add(g.v_dx);
+                                r_cur = r_cur.wrapping_add(g.r_dx);
+                                g_cur = g_cur.wrapping_add(g.g_dx);
+                                b_cur = b_cur.wrapping_add(g.b_dx);
+                            }
+                            for (i, slot) in tail.iter_mut().enumerate() {
+                                let nib = sample_nibble_4bpp_half::<HAS_TEXWIN>(
+                                    tex_half, tex, u_cur >> 12, v_cur >> 12,
+                                );
+                                let c = unpacked[nib];
+                                let d4 = dither_row[(x_phase + i) & 3];
+                                *slot = DITHER_CLAMP5_R
+                                    [(((i32::from(c.r) * (r_cur >> 12)) >> 4) + d4) as usize & 0x1FF]
+                                    | DITHER_CLAMP5_G[(((i32::from(c.g) * (g_cur >> 12)) >> 4) + d4)
+                                        as usize
+                                        & 0x1FF]
+                                    | DITHER_CLAMP5_B[(((i32::from(c.b) * (b_cur >> 12)) >> 4) + d4)
+                                        as usize
+                                        & 0x1FF]
+                                    | c.mask;
+                                u_cur = u_cur.wrapping_add(g.u_dx);
+                                v_cur = v_cur.wrapping_add(g.v_dx);
+                                r_cur = r_cur.wrapping_add(g.r_dx);
+                                g_cur = g_cur.wrapping_add(g.g_dx);
+                                b_cur = b_cur.wrapping_add(g.b_dx);
+                            }
+                        } else {
+                            for slot in dst {
+                                let nib = sample_nibble_4bpp_half::<HAS_TEXWIN>(
+                                    tex_half, tex, u_cur >> 12, v_cur >> 12,
+                                );
+                                let c = unpacked[nib];
+                                *slot = MOD_CLAMP5_R
+                                    [((i32::from(c.r) * (r_cur >> 12)) >> 7) as usize & 0x3F]
+                                    | MOD_CLAMP5_G
+                                        [((i32::from(c.g) * (g_cur >> 12)) >> 7) as usize & 0x3F]
+                                    | MOD_CLAMP5_B
+                                        [((i32::from(c.b) * (b_cur >> 12)) >> 7) as usize & 0x3F]
+                                    | c.mask;
+                                u_cur = u_cur.wrapping_add(g.u_dx);
+                                v_cur = v_cur.wrapping_add(g.v_dx);
+                                r_cur = r_cur.wrapping_add(g.r_dx);
+                                g_cur = g_cur.wrapping_add(g.g_dx);
+                                b_cur = b_cur.wrapping_add(g.b_dx);
+                            }
+                        }
+                    } else if rgb_in_range {
+                        for (i, slot) in dst.iter_mut().enumerate() {
+                            let nib = sample_nibble_4bpp_half::<HAS_TEXWIN>(
+                                tex_half, tex, u_cur >> 12, v_cur >> 12,
+                            );
+                            if (opaque_mask & (1u16 << nib)) != 0 {
+                                let c = unpacked[nib];
+                                let sr = r_cur >> 12;
+                                let sg = g_cur >> 12;
+                                let sb = b_cur >> 12;
+                                *slot = if DITHER {
+                                    let d4 = dither_row[(x_start + i) & 3];
+                                    DITHER_CLAMP5_R
+                                        [(((i32::from(c.r) * sr) >> 4) + d4) as usize & 0x1FF]
+                                        | DITHER_CLAMP5_G
+                                            [(((i32::from(c.g) * sg) >> 4) + d4) as usize & 0x1FF]
+                                        | DITHER_CLAMP5_B
+                                            [(((i32::from(c.b) * sb) >> 4) + d4) as usize & 0x1FF]
+                                        | c.mask
+                                } else {
+                                    MOD_CLAMP5_R[((i32::from(c.r) * sr) >> 7) as usize & 0x3F]
+                                        | MOD_CLAMP5_G[((i32::from(c.g) * sg) >> 7) as usize & 0x3F]
+                                        | MOD_CLAMP5_B[((i32::from(c.b) * sb) >> 7) as usize & 0x3F]
+                                        | c.mask
+                                };
+                            }
+                            u_cur = u_cur.wrapping_add(g.u_dx);
+                            v_cur = v_cur.wrapping_add(g.v_dx);
+                            r_cur = r_cur.wrapping_add(g.r_dx);
+                            g_cur = g_cur.wrapping_add(g.g_dx);
+                            b_cur = b_cur.wrapping_add(g.b_dx);
+                        }
+                    } else {
+                        for (i, slot) in dst.iter_mut().enumerate() {
+                            let nib = sample_nibble_4bpp_half::<HAS_TEXWIN>(
+                                tex_half, tex, u_cur >> 12, v_cur >> 12,
+                            );
+                            if (opaque_mask & (1u16 << nib)) != 0 {
+                                let c = unpacked[nib];
+                                let sr = (r_cur >> 12).clamp(0, 255);
+                                let sg = (g_cur >> 12).clamp(0, 255);
+                                let sb = (b_cur >> 12).clamp(0, 255);
+                                *slot = if DITHER {
+                                    let d4 = dither_row[(x_start + i) & 3];
+                                    DITHER_CLAMP5_R
+                                        [(((i32::from(c.r) * sr) >> 4) + d4) as usize & 0x1FF]
+                                        | DITHER_CLAMP5_G
+                                            [(((i32::from(c.g) * sg) >> 4) + d4) as usize & 0x1FF]
+                                        | DITHER_CLAMP5_B
+                                            [(((i32::from(c.b) * sb) >> 4) + d4) as usize & 0x1FF]
+                                        | c.mask
+                                } else {
+                                    MOD_CLAMP5_R[((i32::from(c.r) * sr) >> 7) as usize & 0x3F]
+                                        | MOD_CLAMP5_G[((i32::from(c.g) * sg) >> 7) as usize & 0x3F]
+                                        | MOD_CLAMP5_B[((i32::from(c.b) * sb) >> 7) as usize & 0x3F]
+                                        | c.mask
+                                };
+                            }
+                            u_cur = u_cur.wrapping_add(g.u_dx);
+                            v_cur = v_cur.wrapping_add(g.v_dx);
+                            r_cur = r_cur.wrapping_add(g.r_dx);
+                            g_cur = g_cur.wrapping_add(g.g_dx);
+                            b_cur = b_cur.wrapping_add(g.b_dx);
+                        }
+                    }
+                }
+                e.w0_row += e.b12;
+                e.w1_row += e.b20;
+                e.w2_row += e.b01;
+                g.u_row = g.u_row.wrapping_add(g.u_dy);
+                g.v_row = g.v_row.wrapping_add(g.v_dy);
+                g.r_row = g.r_row.wrapping_add(g.r_dy);
+                g.g_row = g.g_row.wrapping_add(g.g_dy);
+                g.b_row = g.b_row.wrapping_add(g.b_dy);
+            }
+            return;
+        }
+
         for y in e.min_y..=e.max_y {
-            if let Some((d_start, d_end)) =
-                triangle_scanline_span(e.max_dx, e.w0_row, e.w1_row, e.w2_row, e.a12, e.a20, e.a01)
-            {
+            if let Some((d_start, d_end)) = e.span() {
                 let mut u_cur = g.u_row.wrapping_add(d_start.wrapping_mul(g.u_dx));
                 let mut v_cur = g.v_row.wrapping_add(d_start.wrapping_mul(g.v_dx));
                 let mut r_cur = g.r_row.wrapping_add(d_start.wrapping_mul(g.r_dx));
@@ -1571,10 +1914,10 @@ impl Gpu {
         set_mask: u16,
     ) {
         let vram = &mut *self.vram;
+        let use_clut256 = DEPTH == 1 && (e.max_y - e.min_y + 1) * (e.max_dx + 1) >= 96;
+        let clut256 = if use_clut256 { load_clut256(vram, tex) } else { [0u16; 256] };
         for y in e.min_y..=e.max_y {
-            if let Some((d_start, d_end)) =
-                triangle_scanline_span(e.max_dx, e.w0_row, e.w1_row, e.w2_row, e.a12, e.a20, e.a01)
-            {
+            if let Some((d_start, d_end)) = e.span() {
                 let mut u_cur = g.u_row.wrapping_add(d_start.wrapping_mul(g.u_dx));
                 let mut v_cur = g.v_row.wrapping_add(d_start.wrapping_mul(g.v_dx));
                 let mut r_cur =
@@ -1600,13 +1943,32 @@ impl Gpu {
 
                 if rgb_in_range {
                     for x in x_start..=x_end {
-                        let texel = sample_texel_fast::<DEPTH, HAS_TEXWIN, true>(
-                            vram,
-                            tex,
-                            clut16,
-                            u_cur >> 12,
-                            v_cur >> 12,
-                        );
+                        let texel = if DEPTH == 1 && use_clut256 {
+                            let u8v = u_cur >> 12;
+                            let v8v = v_cur >> 12;
+                            let tu = if HAS_TEXWIN {
+                                ((u8v as u8) & tex.win_mask_x) | tex.win_off_x
+                            } else {
+                                u8v as u8
+                            };
+                            let tv = if HAS_TEXWIN {
+                                ((v8v as u8) & tex.win_mask_y) | tex.win_off_y
+                            } else {
+                                v8v as u8
+                            };
+                            let vx = (tex.page_x + usize::from(tu >> 1)) & (VRAM_WIDTH - 1);
+                            let word = vram[((tex.page_y + usize::from(tv)) << 10) | vx];
+                            let idx = usize::from((word >> ((tu & 1) << 3)) & 0xFF);
+                            clut256[idx]
+                        } else {
+                            sample_texel_fast::<DEPTH, HAS_TEXWIN, true>(
+                                vram,
+                                tex,
+                                clut16,
+                                u_cur >> 12,
+                                v_cur >> 12,
+                            )
+                        };
                         if texel != 0 {
                             let (sr, sg, sb) = if GOURAUD {
                                 (r_cur >> 12, g_cur >> 12, b_cur >> 12)
@@ -1724,7 +2086,7 @@ impl Gpu {
         let vram = &mut *self.vram;
         for y in e.min_y..=e.max_y {
             if let Some((d_start, d_end)) =
-                triangle_scanline_span(e.max_dx, e.w0_row, e.w1_row, e.w2_row, e.a12, e.a20, e.a01)
+                e.span()
             {
                 let mut u_cur = g.u_row.wrapping_add(d_start.wrapping_mul(g.u_dx));
                 let mut v_cur = g.v_row.wrapping_add(d_start.wrapping_mul(g.v_dx));
@@ -1881,7 +2243,7 @@ impl Gpu {
         let vram = &mut *self.vram;
         for y in e.min_y..=e.max_y {
             if let Some((d_start, d_end)) =
-                triangle_scanline_span(e.max_dx, e.w0_row, e.w1_row, e.w2_row, e.a12, e.a20, e.a01)
+                e.span()
             {
                 let mut u_cur = g.u_row.wrapping_add(d_start.wrapping_mul(g.u_dx));
                 let mut v_cur = g.v_row.wrapping_add(d_start.wrapping_mul(g.v_dx));
@@ -2952,7 +3314,7 @@ fn write_rect_lut_semi_px<const MODE: u8>(dst_px: &mut u16, entry: u32) {
 #[allow(clippy::too_many_arguments)]
 fn draw_rect_4bpp_semi_span<const MODE: u8>(
     tex_page: &[u16; 64],
-    dst: &mut [u16],
+    mut dst: &mut [u16],
     lut: &[u32; 16],
     mut tu: u8,
     du_u8: u8,
@@ -2960,12 +3322,50 @@ fn draw_rect_4bpp_semi_span<const MODE: u8>(
     win_mask_x: u8,
     win_off_x: u8,
 ) {
-    for dst_px in dst {
-        let eff_u = if no_texwin_x { tu } else { (tu & win_mask_x) | win_off_x };
-        let word = tex_page[usize::from(eff_u >> 2)];
-        let entry = lut[usize::from((word >> ((eff_u & 3) * 4)) & 0xF)];
-        write_rect_lut_semi_px::<MODE>(dst_px, entry);
-        tu = tu.wrapping_add(du_u8);
+    if no_texwin_x && du_u8 == 1 {
+        let skip_zero_word = lut[0] == 0;
+        while !dst.is_empty() && (tu & 3) != 0 {
+            let word = tex_page[usize::from(tu >> 2)];
+            let entry = lut[usize::from((word >> ((tu & 3) * 4)) & 0xF)];
+            write_rect_lut_semi_px::<MODE>(&mut dst[0], entry);
+            dst = &mut dst[1..];
+            tu = tu.wrapping_add(1);
+        }
+        let (chunks, tail) = dst.as_chunks_mut::<4>();
+        for chunk in chunks {
+            let word = tex_page[usize::from(tu >> 2)];
+            if !(skip_zero_word && word == 0) {
+                write_rect_lut_semi_px::<MODE>(&mut chunk[0], lut[usize::from(word & 0xF)]);
+                write_rect_lut_semi_px::<MODE>(&mut chunk[1], lut[usize::from((word >> 4) & 0xF)]);
+                write_rect_lut_semi_px::<MODE>(&mut chunk[2], lut[usize::from((word >> 8) & 0xF)]);
+                write_rect_lut_semi_px::<MODE>(&mut chunk[3], lut[usize::from((word >> 12) & 0xF)]);
+            }
+            tu = tu.wrapping_add(4);
+        }
+        if !tail.is_empty() {
+            let word = tex_page[usize::from(tu >> 2)];
+            for (i, dst_px) in tail.iter_mut().enumerate() {
+                let entry = lut[usize::from((word >> (i * 4)) & 0xF)];
+                write_rect_lut_semi_px::<MODE>(dst_px, entry);
+            }
+        }
+        return;
+    }
+    if no_texwin_x {
+        for dst_px in dst {
+            let word = tex_page[usize::from(tu >> 2)];
+            let entry = lut[usize::from((word >> ((tu & 3) * 4)) & 0xF)];
+            write_rect_lut_semi_px::<MODE>(dst_px, entry);
+            tu = tu.wrapping_add(du_u8);
+        }
+    } else {
+        for dst_px in dst {
+            let eff_u = (tu & win_mask_x) | win_off_x;
+            let word = tex_page[usize::from(eff_u >> 2)];
+            let entry = lut[usize::from((word >> ((eff_u & 3) * 4)) & 0xF)];
+            write_rect_lut_semi_px::<MODE>(dst_px, entry);
+            tu = tu.wrapping_add(du_u8);
+        }
     }
 }
 
