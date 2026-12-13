@@ -223,6 +223,7 @@ mod tests {
         i_mask: u16,
         mc_present: [bool; 2],
         mc_fresh: [bool; 2],
+        mc_data: [Vec<u8>; 2],
         tty: Vec<u8>,
     }
 
@@ -241,6 +242,7 @@ mod tests {
                 i_mask: 0,
                 mc_present: [false, false],
                 mc_fresh: [true, true],
+                mc_data: [vec![0u8; 128 * 1024], vec![0u8; 128 * 1024]],
                 tty: Vec::new(),
             }
         }
@@ -328,16 +330,19 @@ mod tests {
                 *f = false;
             }
         }
-        fn memcard_read_frame(&self, port: usize, _frame: usize, dst: &mut [u8; 128]) -> bool {
-            if self.memcard_present(port) {
-                dst.fill(0);
+        fn memcard_read_frame(&self, port: usize, frame: usize, dst: &mut [u8; 128]) -> bool {
+            let off = frame * 128;
+            if self.memcard_present(port) && off + 128 <= self.mc_data[port].len() {
+                dst.copy_from_slice(&self.mc_data[port][off..off + 128]);
                 true
             } else {
                 false
             }
         }
-        fn memcard_write_frame(&mut self, port: usize, _frame: usize, _src: &[u8; 128]) -> bool {
-            if self.memcard_present(port) {
+        fn memcard_write_frame(&mut self, port: usize, frame: usize, src: &[u8; 128]) -> bool {
+            let off = frame * 128;
+            if self.memcard_present(port) && off + 128 <= self.mc_data[port].len() {
+                self.mc_data[port][off..off + 128].copy_from_slice(src);
                 self.mc_fresh[port] = false;
                 true
             } else {
@@ -704,5 +709,108 @@ mod tests {
         assert_eq!(host.regs[4], rom::RAM_SCRATCH_FCB);
         assert_eq!(host.regs[5], 0x8001_0000);
         assert_eq!(host.regs[6], 0x8001_0100);
+    }
+
+    #[test]
+    fn memcard_format_create_fragmented_write_read_erase_and_wildcards() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        host.mc_present[0] = true;
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        let write_cstr = |ram: &mut [u8], addr: u32, s: &str| {
+            let off = (addr & 0x1F_FFFF) as usize;
+            ram[off..off + s.len()].copy_from_slice(s.as_bytes());
+            ram[off + s.len()] = 0;
+        };
+
+        // 1. Format bu00: via B(41h).
+        write_cstr(&mut host.ram, 0x8001_0000, "bu00:");
+        host.regs[4] = 0x8001_0000;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x41));
+        assert_eq!(host.regs[2], 1);
+        assert_eq!(&host.mc_data[0][0..2], b"MC");
+
+        // 2. Create 1-block SAVE1 (slot 1) and 1-block SAVE2 (slot 2), then erase SAVE1.
+        write_cstr(&mut host.ram, 0x8001_0000, "bu00:SAVE1");
+        host.regs[4] = 0x8001_0000;
+        host.regs[5] = 0x0200 | (1 << 16); // O_CREAT | 1 block
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x32));
+        let fd1 = host.regs[2];
+        assert!((2..16).contains(&fd1));
+        host.regs[4] = fd1;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x36));
+
+        write_cstr(&mut host.ram, 0x8001_0000, "bu00:SAVE2");
+        host.regs[4] = 0x8001_0000;
+        host.regs[5] = 0x0200 | (1 << 16);
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x32));
+        let fd2 = host.regs[2];
+        host.regs[4] = fd2;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x36));
+
+        write_cstr(&mut host.ram, 0x8001_0000, "bu00:SAVE1");
+        host.regs[4] = 0x8001_0000;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x45)); // erase
+        assert_eq!(host.regs[2], 1);
+
+        // 3. Create 2-block SAVE3 -> must fragment across slots 1 and 3!
+        write_cstr(&mut host.ram, 0x8001_0000, "bu00:SAVE3");
+        host.regs[4] = 0x8001_0000;
+        host.regs[5] = 0x0200 | (2 << 16);
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x32));
+        let fd3 = host.regs[2];
+        assert!((2..16).contains(&fd3));
+
+        // Seek across the 8 KiB boundary (offset 8100, spanning block 1 -> block 3) and write 256 bytes.
+        host.regs[4] = fd3;
+        host.regs[5] = 8100;
+        host.regs[6] = 0; // SEEK_SET
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x33));
+        assert_eq!(host.regs[2], 8100);
+
+        for i in 0..256usize {
+            host.ram[0x2_0000 + i] = (i as u8).wrapping_mul(3).wrapping_add(7);
+        }
+        host.regs[4] = fd3;
+        host.regs[5] = 0x8002_0000;
+        host.regs[6] = 256;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x35)); // write
+        assert_eq!(host.regs[2], 256);
+
+        host.regs[4] = fd3;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x36)); // close
+
+        // Re-open SAVE3 and verify fragmented read across the 8 KiB boundary matches byte-for-byte.
+        write_cstr(&mut host.ram, 0x8001_0000, "bu00:SAVE3");
+        host.regs[4] = 0x8001_0000;
+        host.regs[5] = 1; // O_RDONLY
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x32));
+        let fd_rd = host.regs[2];
+        host.regs[4] = fd_rd;
+        host.regs[5] = 8100;
+        host.regs[6] = 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x33));
+        host.regs[4] = fd_rd;
+        host.regs[5] = 0x8002_1000;
+        host.regs[6] = 256;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x34)); // read
+        assert_eq!(host.regs[2], 256);
+        assert_eq!(&host.ram[0x2_1000..0x2_1100], &host.ram[0x2_0000..0x2_0100]);
+
+        // 4. Wildcard firstfile/nextfile ("bu00:SAVE?") finds SAVE3 (slot 1 -> head=0) and SAVE2 (slot 2 -> head=1).
+        write_cstr(&mut host.ram, 0x8001_0000, "bu00:SAVE?");
+        host.regs[4] = 0x8001_0000;
+        host.regs[5] = 0x8001_0200;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x42));
+        assert_eq!(host.regs[2], 0x8001_0200);
+        assert_eq!(&host.ram[0x1_0200..0x1_0206], b"SAVE3\0");
+        host.regs[4] = 0x8001_0200;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x43));
+        assert_eq!(host.regs[2], 0x8001_0200);
+        assert_eq!(&host.ram[0x1_0200..0x1_0206], b"SAVE2\0");
+        host.regs[4] = 0x8001_0200;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x43));
+        assert_eq!(host.regs[2], 0);
     }
 }

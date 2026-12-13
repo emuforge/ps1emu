@@ -48,6 +48,7 @@ const EV_CLASS_HW_CARD: u32 = 0xF000_0011;
 /// Standard event specs.
 const EV_SPEC_IRQ: u32 = 0x0002;
 const EV_SPEC_IOE: u32 = 0x0004;
+const EV_SPEC_ERROR: u32 = 0x0100;
 const EV_SPEC_TIMEOUT: u32 = 0x8000;
 const EV_SPEC_NEW: u32 = 0x2000;
 
@@ -79,9 +80,10 @@ enum OpenFile {
     },
     MemCard {
         port: usize,
-        start_block: usize,
+        blocks: Vec<u8>,
         size: u32,
         pos: u32,
+        async_io: bool,
     },
 }
 
@@ -141,7 +143,9 @@ impl forge_state::Stateful for OpenFile {
                 0 => Self::Closed,
                 1 => Self::Tty,
                 2 => Self::Cdrom { lba: 0, size: 0, pos: 0 },
-                3 => Self::MemCard { port: 0, start_block: 0, size: 0, pos: 0 },
+                3 => {
+                    Self::MemCard { port: 0, blocks: Vec::new(), size: 0, pos: 0, async_io: false }
+                }
                 _ => {
                     io.fail("invalid BIOS open file descriptor");
                     return;
@@ -155,11 +159,12 @@ impl forge_state::Stateful for OpenFile {
                 io.io(size);
                 io.io(pos);
             }
-            Self::MemCard { port, start_block, size, pos } => {
+            Self::MemCard { port, blocks, size, pos, async_io } => {
                 io.io(port);
-                io.io(start_block);
+                io.io(blocks);
                 io.io(size);
                 io.io(pos);
+                io.io(async_io);
             }
         }
     }
@@ -2043,7 +2048,7 @@ impl KernelState {
                 host.regs_mut()[2] = 1;
             }
             // format(devicename)
-            0x41 => host.regs_mut()[2] = 1,
+            0x41 => self.svc_format(host, a0),
             // firstfile(filename, direntry)
             0x42 => {
                 let pattern = read_cstr(host.ram(), a0);
@@ -2080,8 +2085,14 @@ impl KernelState {
                     host.regs_mut()[2] = 0;
                 }
             }
-            // rename / erase / undelete / AddDrv / DelDrv / PrintInstalledDevices
-            0x44..=0x49 => host.regs_mut()[2] = 1,
+            // rename(oldname, newname)
+            0x44 => self.svc_rename(host, a0, a1),
+            // erase(filename)
+            0x45 => self.svc_erase(host, a0),
+            // undelete(filename)
+            0x46 => self.svc_undelete(host, a0),
+            // AddDrv / DelDrv / PrintInstalledDevices
+            0x47..=0x49 => host.regs_mut()[2] = 1,
             // InitCard / StartCard / StopCard
             0x4A => {
                 self.card_started = false;
@@ -2332,20 +2343,44 @@ impl KernelState {
         ptr
     }
 
-    fn svc_open<H: BiosHost>(&mut self, host: &mut H, path_ptr: u32, _mode: u32) {
+    fn svc_open<H: BiosHost>(&mut self, host: &mut H, path_ptr: u32, mode: u32) {
+        self.last_error = 0;
         let path = read_cstr(host.ram(), path_ptr);
         let lower = path.to_ascii_lowercase();
+        let mut is_async_card = false;
         let entry = if lower.starts_with("tty") {
             Some(OpenFile::Tty)
-        } else if lower.starts_with("bu00:") || lower.starts_with("bu10:") {
-            let port = usize::from(lower.starts_with("bu10:"));
-            let fname = &path[5..];
-            find_memcard_file(host, port, fname).map(|(blk, size)| OpenFile::MemCard {
-                port,
-                start_block: blk,
-                size,
-                pos: 0,
-            })
+        } else if let Some((port, fname)) = parse_memcard_path(&path) {
+            is_async_card = (mode & 0x8000) != 0;
+            if !host.memcard_present(port) || !memcard_is_formatted(host, port) {
+                None
+            } else if (mode & 0x0200) != 0 {
+                // O_CREAT: allocate `(mode >> 16) & 0xFFFF` blocks (default 1, max 15).
+                let req_blocks = (((mode >> 16) & 0xFFFF) as usize).max(1);
+                if fname.is_empty()
+                    || req_blocks > 15
+                    || find_memcard_file(host, port, fname).is_some()
+                {
+                    self.last_error = 17; // EEXIST / EINVAL
+                    None
+                } else if let Some(blocks) = create_memcard_file(host, port, fname, req_blocks) {
+                    Some(OpenFile::MemCard {
+                        port,
+                        blocks,
+                        size: (req_blocks as u32) * 8192,
+                        pos: 0,
+                        async_io: is_async_card,
+                    })
+                } else {
+                    self.last_error = 28; // ENOSPC
+                    None
+                }
+            } else {
+                find_memcard_file(host, port, fname).map(|(blk, size)| {
+                    let blocks = collect_memcard_blocks(host, port, blk);
+                    OpenFile::MemCard { port, blocks, size, pos: 0, async_io: is_async_card }
+                })
+            }
         } else {
             let clean = strip_cdrom_prefix(&path);
             find_iso_entry(host, clean).map(|e| OpenFile::Cdrom {
@@ -2356,7 +2391,12 @@ impl KernelState {
         };
 
         let Some(open_file) = entry else {
-            self.last_error = 2; // ENOENT
+            if self.last_error == 0 {
+                self.last_error = 2; // ENOENT
+            }
+            if is_async_card {
+                self.queue_card_event(EV_CLASS_SW_CARD, EV_SPEC_ERROR);
+            }
             host.regs_mut()[2] = 0xFFFF_FFFF;
             return;
         };
@@ -2364,6 +2404,10 @@ impl KernelState {
         for (fd, slot) in self.files.iter_mut().enumerate().skip(2) {
             if matches!(slot, OpenFile::Closed) {
                 *slot = open_file;
+                self.last_error = 0;
+                if is_async_card {
+                    self.queue_card_event(EV_CLASS_SW_CARD, EV_SPEC_IOE);
+                }
                 host.regs_mut()[2] = fd as u32;
                 return;
             }
@@ -2382,7 +2426,10 @@ impl KernelState {
                     0 => 0i64,
                     1 => i64::from(*pos),
                     2 => i64::from(*size),
-                    _ => return,
+                    _ => {
+                        host.regs_mut()[2] = 0xFFFF_FFFF;
+                        return;
+                    }
                 };
                 let target = (base + i64::from(offset)).clamp(0, i64::from(*size)) as u32;
                 *pos = target;
@@ -2427,13 +2474,19 @@ impl KernelState {
                 }
                 host.regs_mut()[2] = done;
             }
-            OpenFile::MemCard { port, start_block, size, mut pos } => {
-                let to_read = len.min(size.saturating_sub(pos));
+            OpenFile::MemCard { port, blocks, size, mut pos, async_io } => {
+                let max_bytes = size.min((blocks.len() as u32) * 8192);
+                let to_read = len.min(max_bytes.saturating_sub(pos));
                 let mut frame_buf = [0u8; 128];
                 let mut done = 0u32;
                 while done < to_read {
-                    let frame = start_block * 64 + (pos / 128) as usize;
-                    let off = (pos % 128) as usize;
+                    let blk_idx = (pos / 8192) as usize;
+                    let Some(&slot) = blocks.get(blk_idx) else {
+                        break;
+                    };
+                    let blk_off = (pos % 8192) as usize;
+                    let frame = usize::from(slot) * 64 + blk_off / 128;
+                    let off = blk_off % 128;
                     let chunk = (128 - off).min((to_read - done) as usize);
                     if !host.memcard_read_frame(port, frame, &mut frame_buf) {
                         break;
@@ -2447,6 +2500,9 @@ impl KernelState {
                 }
                 if let Some(OpenFile::MemCard { pos: p, .. }) = self.files.get_mut(fd as usize) {
                     *p = pos;
+                }
+                if async_io {
+                    self.queue_card_event(EV_CLASS_SW_CARD, EV_SPEC_IOE);
                 }
                 host.regs_mut()[2] = done;
             }
@@ -2467,8 +2523,92 @@ impl KernelState {
                 }
                 host.regs_mut()[2] = len;
             }
+            OpenFile::MemCard { port, blocks, size, mut pos, async_io } => {
+                let max_bytes = size.min((blocks.len() as u32) * 8192);
+                let to_write = len.min(max_bytes.saturating_sub(pos));
+                let mut frame_buf = [0u8; 128];
+                let mut done = 0u32;
+                while done < to_write {
+                    let blk_idx = (pos / 8192) as usize;
+                    let Some(&slot) = blocks.get(blk_idx) else {
+                        break;
+                    };
+                    let blk_off = (pos % 8192) as usize;
+                    let frame = usize::from(slot) * 64 + blk_off / 128;
+                    let off = blk_off % 128;
+                    let chunk = (128 - off).min((to_write - done) as usize);
+                    if (off != 0 || chunk < 128)
+                        && !host.memcard_read_frame(port, frame, &mut frame_buf)
+                    {
+                        break;
+                    }
+                    let ram = host.ram();
+                    for i in 0..chunk {
+                        frame_buf[off + i] = read_ram8(ram, src.wrapping_add(done + i as u32));
+                    }
+                    if !host.memcard_write_frame(port, frame, &frame_buf) {
+                        break;
+                    }
+                    pos += chunk as u32;
+                    done += chunk as u32;
+                }
+                if let Some(OpenFile::MemCard { pos: p, .. }) = self.files.get_mut(fd as usize) {
+                    *p = pos;
+                }
+                if async_io {
+                    self.queue_card_event(EV_CLASS_SW_CARD, EV_SPEC_IOE);
+                }
+                host.regs_mut()[2] = done;
+            }
             _ => host.regs_mut()[2] = 0xFFFF_FFFF,
         }
+    }
+
+    fn svc_format<H: BiosHost>(&mut self, host: &mut H, dev_ptr: u32) {
+        let dev = read_cstr(host.ram(), dev_ptr);
+        let lower = dev.to_ascii_lowercase();
+        let port = if lower.starts_with("bu00") {
+            0
+        } else if lower.starts_with("bu10") {
+            1
+        } else {
+            host.regs_mut()[2] = 0;
+            return;
+        };
+        if !host.memcard_present(port) {
+            host.regs_mut()[2] = 0;
+            return;
+        }
+        host.regs_mut()[2] = u32::from(format_memcard(host, port));
+    }
+
+    fn svc_erase<H: BiosHost>(&mut self, host: &mut H, path_ptr: u32) {
+        let path = read_cstr(host.ram(), path_ptr);
+        let Some((port, fname)) = parse_memcard_path(&path) else {
+            host.regs_mut()[2] = 0;
+            return;
+        };
+        host.regs_mut()[2] = u32::from(erase_memcard_file(host, port, fname));
+    }
+
+    fn svc_rename<H: BiosHost>(&mut self, host: &mut H, old_ptr: u32, new_ptr: u32) {
+        let old_path = read_cstr(host.ram(), old_ptr);
+        let new_path = read_cstr(host.ram(), new_ptr);
+        let Some((port, old_name)) = parse_memcard_path(&old_path) else {
+            host.regs_mut()[2] = 0;
+            return;
+        };
+        let new_name = parse_memcard_path(&new_path).map_or(new_path.as_str(), |(_, n)| n);
+        host.regs_mut()[2] = u32::from(rename_memcard_file(host, port, old_name, new_name));
+    }
+
+    fn svc_undelete<H: BiosHost>(&mut self, host: &mut H, path_ptr: u32) {
+        let path = read_cstr(host.ram(), path_ptr);
+        let Some((port, fname)) = parse_memcard_path(&path) else {
+            host.regs_mut()[2] = 0;
+            return;
+        };
+        host.regs_mut()[2] = u32::from(undelete_memcard_file(host, port, fname));
     }
 
     fn svc_close<H: BiosHost>(&mut self, host: &mut H, fd: u32) {
@@ -2790,14 +2930,253 @@ fn read_iso_file<H: BiosHost>(host: &mut H, path: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn find_memcard_file<H: BiosHost>(host: &H, port: usize, name: &str) -> Option<(usize, u32)> {
+fn parse_memcard_path(path: &str) -> Option<(usize, &str)> {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 5
+        && bytes[0].eq_ignore_ascii_case(&b'b')
+        && bytes[1].eq_ignore_ascii_case(&b'u')
+        && (bytes[2] == b'0' || bytes[2] == b'1')
+        && bytes[3] == b'0'
+        && bytes[4] == b':'
+    {
+        let port = usize::from(bytes[2] == b'1');
+        let name = path[5..].trim_start_matches(['\\', '/']);
+        return Some((port, name));
+    }
+    None
+}
+
+fn memcard_frame_xor(frame: &[u8; 128]) -> u8 {
+    frame[..127].iter().fold(0u8, |acc, &b| acc ^ b)
+}
+
+fn memcard_is_formatted<H: BiosHost>(host: &H, port: usize) -> bool {
+    let mut frame = [0u8; 128];
+    host.memcard_read_frame(port, 0, &mut frame)
+        && frame[0] == b'M'
+        && frame[1] == b'C'
+        && memcard_frame_xor(&frame) == frame[127]
+}
+
+fn format_memcard<H: BiosHost>(host: &mut H, port: usize) -> bool {
+    let mut header = [0u8; 128];
+    header[0] = b'M';
+    header[1] = b'C';
+    header[127] = memcard_frame_xor(&header);
+    if !host.memcard_write_frame(port, 0, &header) {
+        return false;
+    }
+
+    let mut free_dir = [0u8; 128];
+    free_dir[0] = 0xA0;
+    free_dir[8] = 0xFF;
+    free_dir[9] = 0xFF;
+    free_dir[127] = memcard_frame_xor(&free_dir);
+    for slot in 1..=15 {
+        if !host.memcard_write_frame(port, slot, &free_dir) {
+            return false;
+        }
+    }
+
+    let mut broken = [0u8; 128];
+    broken[0..4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    broken[8] = 0xFF;
+    broken[9] = 0xFF;
+    broken[127] = memcard_frame_xor(&broken);
+    for slot in 16..=35 {
+        if !host.memcard_write_frame(port, slot, &broken) {
+            return false;
+        }
+    }
+
+    let zero = [0u8; 128];
+    for slot in 36..=62 {
+        if !host.memcard_write_frame(port, slot, &zero) {
+            return false;
+        }
+    }
+    host.memcard_write_frame(port, 63, &header)
+}
+
+fn collect_memcard_blocks<H: BiosHost>(host: &H, port: usize, first_slot: usize) -> Vec<u8> {
+    let mut blocks = Vec::new();
+    let mut frame = [0u8; 128];
+    let mut cur = first_slot;
+    while (1..=15).contains(&cur) && blocks.len() < 15 && !blocks.contains(&(cur as u8)) {
+        blocks.push(cur as u8);
+        if !host.memcard_read_frame(port, cur, &mut frame) {
+            break;
+        }
+        let next = u16::from_le_bytes([frame[8], frame[9]]);
+        if next == 0xFFFF {
+            break;
+        }
+        cur = usize::from(next) + 1;
+    }
+    blocks
+}
+
+fn create_memcard_file<H: BiosHost>(
+    host: &mut H,
+    port: usize,
+    name: &str,
+    req_blocks: usize,
+) -> Option<Vec<u8>> {
+    let mut free_slots = Vec::with_capacity(req_blocks);
     let mut frame = [0u8; 128];
     for slot in 1..=15usize {
         if !host.memcard_read_frame(port, slot, &mut frame) {
             return None;
         }
         let state = u32::from_le_bytes(frame[0..4].try_into().unwrap());
-        if state == 0x51 {
+        if (state & 0xF0) == 0xA0 || state == 0 {
+            free_slots.push(slot as u8);
+            if free_slots.len() == req_blocks {
+                break;
+            }
+        }
+    }
+    if free_slots.len() < req_blocks {
+        return None;
+    }
+
+    let total_size = (req_blocks as u32) * 8192;
+    for (idx, &slot) in free_slots.iter().enumerate() {
+        let mut dir = [0u8; 128];
+        let state: u32 = if idx == 0 {
+            0x51
+        } else if idx + 1 == free_slots.len() {
+            0x53
+        } else {
+            0x52
+        };
+        dir[0..4].copy_from_slice(&state.to_le_bytes());
+        if idx == 0 {
+            dir[4..8].copy_from_slice(&total_size.to_le_bytes());
+            for (i, &b) in name.as_bytes().iter().take(20).enumerate() {
+                dir[10 + i] = b;
+            }
+        }
+        let next: u16 =
+            free_slots.get(idx + 1).map_or(0xFFFF, |&next_slot| u16::from(next_slot - 1));
+        dir[8..10].copy_from_slice(&next.to_le_bytes());
+        dir[127] = memcard_frame_xor(&dir);
+        if !host.memcard_write_frame(port, usize::from(slot), &dir) {
+            return None;
+        }
+    }
+    Some(free_slots)
+}
+
+fn erase_memcard_file<H: BiosHost>(host: &mut H, port: usize, name: &str) -> bool {
+    let Some((first_slot, _)) = find_memcard_file(host, port, name) else {
+        return false;
+    };
+    let blocks = collect_memcard_blocks(host, port, first_slot);
+    let mut frame = [0u8; 128];
+    for slot in blocks {
+        if !host.memcard_read_frame(port, usize::from(slot), &mut frame) {
+            return false;
+        }
+        frame[0] = (frame[0] & 0x0F) | 0xA0;
+        frame[127] = memcard_frame_xor(&frame);
+        if !host.memcard_write_frame(port, usize::from(slot), &frame) {
+            return false;
+        }
+    }
+    true
+}
+
+fn rename_memcard_file<H: BiosHost>(
+    host: &mut H,
+    port: usize,
+    old_name: &str,
+    new_name: &str,
+) -> bool {
+    if new_name.is_empty() || find_memcard_file(host, port, new_name).is_some() {
+        return false;
+    }
+    let Some((slot, _)) = find_memcard_file(host, port, old_name) else {
+        return false;
+    };
+    let mut frame = [0u8; 128];
+    if !host.memcard_read_frame(port, slot, &mut frame) {
+        return false;
+    }
+    frame[10..31].fill(0);
+    for (i, &b) in new_name.as_bytes().iter().take(20).enumerate() {
+        frame[10 + i] = b;
+    }
+    frame[127] = memcard_frame_xor(&frame);
+    host.memcard_write_frame(port, slot, &frame)
+}
+
+fn undelete_memcard_file<H: BiosHost>(host: &mut H, port: usize, name: &str) -> bool {
+    if !memcard_is_formatted(host, port) {
+        return false;
+    }
+    let mut frame = [0u8; 128];
+    for slot in 1..=15usize {
+        if !host.memcard_read_frame(port, slot, &mut frame) {
+            return false;
+        }
+        let state = u32::from_le_bytes(frame[0..4].try_into().unwrap());
+        if state == 0xA1 && memcard_frame_xor(&frame) == frame[127] {
+            let end = frame[10..31].iter().position(|&b| b == 0).unwrap_or(21);
+            let fname = String::from_utf8_lossy(&frame[10..10 + end]);
+            if fname.eq_ignore_ascii_case(name) {
+                let blocks = collect_memcard_blocks(host, port, slot);
+                for bslot in blocks {
+                    if !host.memcard_read_frame(port, usize::from(bslot), &mut frame) {
+                        return false;
+                    }
+                    frame[0] = (frame[0] & 0x0F) | 0x50;
+                    frame[127] = memcard_frame_xor(&frame);
+                    if !host.memcard_write_frame(port, usize::from(bslot), &frame) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn ps1_wildcard_match(pattern: &str, name: &str) -> bool {
+    if pattern.is_empty() || pattern == "*" {
+        return true;
+    }
+    let pat = pattern.as_bytes();
+    let txt = name.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    while pi < pat.len() {
+        if pat[pi] == b'*' {
+            return true;
+        }
+        if ti >= txt.len() {
+            return false;
+        }
+        if pat[pi] != b'?' && !pat[pi].eq_ignore_ascii_case(&txt[ti]) {
+            return false;
+        }
+        pi += 1;
+        ti += 1;
+    }
+    ti == txt.len()
+}
+
+fn find_memcard_file<H: BiosHost>(host: &H, port: usize, name: &str) -> Option<(usize, u32)> {
+    if !memcard_is_formatted(host, port) {
+        return None;
+    }
+    let mut frame = [0u8; 128];
+    for slot in 1..=15usize {
+        if !host.memcard_read_frame(port, slot, &mut frame) {
+            return None;
+        }
+        let state = u32::from_le_bytes(frame[0..4].try_into().unwrap());
+        if state == 0x51 && memcard_frame_xor(&frame) == frame[127] {
             let end = frame[10..31].iter().position(|&b| b == 0).unwrap_or(21);
             let fname = String::from_utf8_lossy(&frame[10..10 + end]);
             if fname.eq_ignore_ascii_case(name) {
@@ -2810,9 +3189,10 @@ fn find_memcard_file<H: BiosHost>(host: &H, port: usize, name: &str) -> Option<(
 }
 
 fn enumerate_files<H: BiosHost>(host: &mut H, pattern: &str) -> Vec<DirEntry> {
-    let lower = pattern.to_ascii_lowercase();
-    if lower.starts_with("bu00:") || lower.starts_with("bu10:") {
-        let port = usize::from(lower.starts_with("bu10:"));
+    if let Some((port, wild)) = parse_memcard_path(pattern) {
+        if !memcard_is_formatted(host, port) {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         let mut frame = [0u8; 128];
         for slot in 1..=15usize {
@@ -2820,11 +3200,13 @@ fn enumerate_files<H: BiosHost>(host: &mut H, pattern: &str) -> Vec<DirEntry> {
                 break;
             }
             let state = u32::from_le_bytes(frame[0..4].try_into().unwrap());
-            if state == 0x51 {
+            if state == 0x51 && memcard_frame_xor(&frame) == frame[127] {
                 let end = frame[10..31].iter().position(|&b| b == 0).unwrap_or(21);
                 let name = String::from_utf8_lossy(&frame[10..10 + end]).into_owned();
-                let size = u32::from_le_bytes(frame[4..8].try_into().unwrap());
-                out.push(DirEntry { name, lba: slot as u32, size, is_dir: false });
+                if ps1_wildcard_match(wild, &name) {
+                    let size = u32::from_le_bytes(frame[4..8].try_into().unwrap());
+                    out.push(DirEntry { name, lba: (slot - 1) as u32, size, is_dir: false });
+                }
             }
         }
         return out;
@@ -2838,12 +3220,12 @@ fn enumerate_files<H: BiosHost>(host: &mut H, pattern: &str) -> Vec<DirEntry> {
 }
 
 fn write_direntry(ram: &mut [u8], addr: u32, entry: &DirEntry) {
-    // PS1 DIRENTRY: 0x00..0x14 name (20 bytes NUL-terminated), 0x14 attr, 0x18 size, 0x1C next, 0x20 head.
+    // PS1 DIRENTRY: 0x00..0x14 name (20 bytes), 0x14 attr, 0x18 size, 0x1C next, 0x20 head.
     for i in 0..40u32 {
         write_ram8(ram, addr.wrapping_add(i), 0);
     }
     let clean = entry.name.split(';').next().unwrap_or(&entry.name);
-    for (i, &b) in clean.as_bytes().iter().take(19).enumerate() {
+    for (i, &b) in clean.as_bytes().iter().take(20).enumerate() {
         write_ram8(ram, addr.wrapping_add(i as u32), b);
     }
     write_ram32(ram, addr + 0x14, if entry.is_dir { 0x10 } else { 0x00 });
