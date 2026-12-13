@@ -147,6 +147,7 @@ impl DiscImage {
 struct QueuedResponse {
     irq: u8,
     bytes: Vec<u8>,
+    sector: Option<Vec<u8>>,
 }
 
 /// Delayed second-stage command action scheduled to fire after `INT3`.
@@ -173,7 +174,7 @@ enum DriveMode {
 }
 
 forge_state::state_enum!(CdRegion { NtscU, Pal, NtscJ });
-forge_state::state_struct!(QueuedResponse { irq, bytes });
+forge_state::state_struct!(QueuedResponse { irq, bytes, sector });
 
 impl forge_state::Stateful for SecondStage {
     fn state(&mut self, io: &mut forge_state::StateIo) {
@@ -560,15 +561,36 @@ impl Cdrom {
 
     /// Push a response onto the delivery queue, activating it immediately if no INT is pending.
     fn enqueue_response(&mut self, irq: u8, bytes: Vec<u8>) {
+        self.enqueue_response_with_sector(irq, bytes, None);
+    }
+
+    /// Push a response with an optional paired raw sector (for `INT1`), capping queued `INT1`
+    /// sectors at the CXD1815Q 8-sector hardware buffer depth.
+    fn enqueue_response_with_sector(&mut self, irq: u8, bytes: Vec<u8>, sector: Option<Vec<u8>>) {
+        let resp = QueuedResponse { irq, bytes, sector };
         if (self.hintsts & 0x07) == 0 && self.response_queue.is_empty() {
-            self.deliver_response(QueuedResponse { irq, bytes });
+            self.deliver_response(resp);
         } else {
-            self.response_queue.push_back(QueuedResponse { irq, bytes });
+            if irq == 1 {
+                let queued_int1 = self.response_queue.iter().filter(|r| r.irq == 1).count();
+                if queued_int1 >= 8
+                    && let Some(pos) = self.response_queue.iter().position(|r| r.irq == 1)
+                {
+                    self.response_queue.remove(pos);
+                }
+            }
+            self.response_queue.push_back(resp);
         }
     }
 
     /// Load a response into the result FIFO and assert `HINTSTS[2:0]`.
     fn deliver_response(&mut self, resp: QueuedResponse) {
+        if let Some(sec) = resp.sector
+            && sec.len() == SECTOR
+        {
+            self.pending_sector.copy_from_slice(&sec);
+            self.has_pending_sector = true;
+        }
         self.result_fifo.fill(0);
         let len = resp.bytes.len().min(16);
         self.result_fifo[..len].copy_from_slice(&resp.bytes[..len]);
@@ -682,13 +704,12 @@ impl Cdrom {
             }
             (0, 3) => {
                 // HCHPCTL
-                let old_bfrd = (self.hchpctl & 0x80) != 0;
                 let new_bfrd = (value & 0x80) != 0;
                 self.hchpctl = value;
                 if !new_bfrd {
                     self.data_len = 0;
                     self.data_pos = 0;
-                } else if (!old_bfrd || self.data_pos >= self.data_len) && self.has_pending_sector {
+                } else if self.has_pending_sector {
                     self.load_data_fifo();
                 }
                 if (value & 0x40) != 0 {
@@ -1378,22 +1399,22 @@ impl Cdrom {
                         );
                         return;
                     }
-                    self.xa_playing = false;
-                    // Reject non-matching XA-ADPCM sectors from CPU delivery when XA-Filter is on.
-                    if filter_enabled && is_adpcm_sector {
+                    if (self.mode & 0x40) == 0 {
+                        self.xa_playing = false;
+                    }
+                    // Reject non-matching XA-ADPCM sectors from CPU delivery when XA-ADPCM + XA-Filter are both on.
+                    if (self.mode & 0x40) != 0 && filter_enabled && is_adpcm_sector {
                         return;
                     }
                 } else {
                     self.xa_playing = false;
                 }
 
-                self.pending_sector.copy_from_slice(&raw);
-                self.has_pending_sector = true;
                 let mut stat = self.stat_byte();
                 if (self.mode & 0x10) != 0 {
                     stat |= 1 << 3; // IdError when Ignore Bit is set
                 }
-                self.enqueue_response(1, vec![stat]);
+                self.enqueue_response_with_sector(1, vec![stat], Some(raw.to_vec()));
             }
             DriveMode::Playing { speed_step } => {
                 if self.current_lba >= total_sectors {
@@ -1825,5 +1846,50 @@ mod tests {
         cd.write8(1, 0x19);
         cd.step_to(60_000);
         assert_eq!(ack_int(&mut cd), (3, vec![0, 0]));
+    }
+
+    #[test]
+    fn int1_pairs_each_sector_and_bfrd_reloads_after_partial_read() {
+        let mut cd = Cdrom::new();
+        cd.insert_memory_disc(
+            vec![Track { number: 1, kind: TrackKind::Data, pause: 0, start: 0, end: 3 }],
+            vec![
+                make_mode2_sector(0, 0x11),
+                make_mode2_sector(1, 0x22),
+                make_mode2_sector(2, 0x33),
+            ],
+        );
+
+        // Setmode = 0x80 (2x speed) + ReadN.
+        cd.write8(0, 0);
+        cd.write8(2, 0x80);
+        cd.write8(1, 0x0E);
+        cd.step_to(30_000);
+        assert_eq!(ack_int(&mut cd).0, 3);
+
+        cd.write8(0, 0);
+        cd.write8(1, 0x06);
+        cd.step_to(60_000);
+        assert_eq!(ack_int(&mut cd).0, 3);
+
+        // Let TWO sectors arrive before acknowledging the first INT1.
+        cd.step_to(60_000 + CYCLES_PER_SECTOR_2X * 2 + 1_000);
+        assert_eq!(ack_int(&mut cd).0, 1);
+
+        // Load sector 0 with BFRD=1 and read only 4 bytes (partial read, never clearing BFRD=0).
+        cd.write8(0, 0);
+        cd.write8(3, 0x80);
+        assert_eq!(cd.read8(2), 0x11);
+        assert_eq!(cd.read8(2), 0x12);
+        // Writing BFRD=1 again on the SAME sector must NOT reset data_pos.
+        cd.write8(3, 0x80);
+        assert_eq!(cd.read8(2), 0x13);
+
+        // Promote queued INT1 for sector 1; writing BFRD=1 MUST load sector 1 even though BFRD was still 1.
+        cd.step_to(60_000 + CYCLES_PER_SECTOR_2X * 2 + 5_000);
+        assert_eq!(ack_int(&mut cd).0, 1);
+        cd.write8(0, 0);
+        cd.write8(3, 0x80);
+        assert_eq!(cd.read8(2), 0x22);
     }
 }
