@@ -61,8 +61,25 @@ fn print_usage() {
         "  boot-disc [disc] [options]              Boot a disc from reset (built-in BIOS by default)"
     );
     println!("    --frames N                            Number of frames to run (default 300)");
+    println!("    --state <file.state>                  Load a savestate before stepping");
+    println!(
+        "    --press <start:dur:btn1+btn2>         Schedule button hold (repeatable; e.g. 60:10:cross)"
+    );
     println!("    --dump-vram <out.ppm>                 Write 1024x512 RGB PPM of VRAM at end");
     println!("    --dump-screen <out.ppm>               Write active display RGB PPM at end");
+    println!("    --dump-wav <out.wav>                  Write 44.1 kHz stereo PCM audio WAV");
+    println!(
+        "    --trace-bios                          Print BIOS call summary, exceptions, and PC dump"
+    );
+    println!(
+        "    --trace-hw                            Print periodic CD-ROM, timer, and SPU state"
+    );
+    println!(
+        "    --trace-frames                        Print per-frame hash, resolution, LBA, and PC"
+    );
+    println!(
+        "    --dump-addr <0xADDR>                  Dump 24 words around address (with --trace-bios)"
+    );
     #[cfg(feature = "firmware")]
     println!(
         "    --firmware <bios.bin>                 Local dev only: run developer's own 512 KiB BIOS dump"
@@ -71,10 +88,22 @@ fn print_usage() {
         "  sweep-compare <dir> [options]           Multi-threaded telemetry sweep with scripted inputs"
     );
     println!("    --threads N                           Worker thread count (default 12)");
-    println!("    --frames N                            Game frames per disc (default 1800)");
+    println!("    --frames N                            Game frames per disc (default 3600)");
+    println!("    --region <usa|eur|jpn|all>            Filter discs by filename territory tag");
+    println!(
+        "    --filter <a,b,...>                    Case-insensitive substring filter on filenames"
+    );
     #[cfg(feature = "firmware")]
     println!(
-        "    --firmware <bios.bin>                 Local dev only: compare side-by-side against BIOS dump"
+        "    --firmware <bios.bin>                 Local dev only: compare USA discs against own dump"
+    );
+    #[cfg(feature = "firmware")]
+    println!(
+        "    --firmware-pal <bios.bin>             Local dev only: compare EUR discs against own dump"
+    );
+    #[cfg(feature = "firmware")]
+    println!(
+        "    --firmware-jpn <bios.bin>             Local dev only: compare JPN discs against own dump"
     );
     #[cfg(feature = "firmware")]
     println!(

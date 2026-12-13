@@ -9,17 +9,23 @@ on ps1emu belongs in its compatibility database on emuforge.org, and never here.
 |---|---|---|
 | MIPS R3000A CPU, COP0, I-cache | `crates/ps1-r3000` | Implemented; passes all 55,000 `SingleStepTests/r3000` cases and unit tests |
 | Geometry Transformation Engine (COP2) | `crates/ps1-gte` | Implemented; passes 1150/1150 `ps1-tests/gte/test-all` tests |
-| Bus, RAM, IRQ, Timers, DMA, SIO0 | `crates/ps1emu-core` | Implemented; passes 15/15 `ps1-tests/dma/otc-test`, Digital/DualShock + Memory Card SIO0 tests, and PS-X EXE sideloading |
-| GPU (exact 1x software rasterizer) | `crates/ps1-gpu` | Implemented; 100% pixel-exact on 7 `ps1-tests/gpu` suites, 10/10 `gp0-e1`, 5/5 `mask-bit` |
-| SPU (24 voices, ADPCM, reverb) | `crates/ps1-spu` | Implemented; passes 9/9 `ps1-tests/spu/memory-transfer` tests and DMA4/IRQ9 unit tests |
+| Bus, RAM, IRQ, Timers, DMA, SIO0 | `crates/ps1emu-core` | Implemented; passes 15/15 `ps1-tests/dma/otc-test`, Digital/DualShock + 128 KiB Memory Card SIO0, DMA4/SPU mid-frame IRQ9 catch-up, and PS-X EXE sideloading |
+| GPU (exact 1x software rasterizer) | `crates/ps1-gpu` | Implemented; 100% pixel-exact on 7 `ps1-tests/gpu` suites, 10/10 `gp0-e1`, 5/5 `mask-bit`; supports `GP1(07h)` vertical display range and 480i VBlank field toggling |
+| SPU (24 voices, ADPCM, reverb) | `crates/ps1-spu` | Implemented; passes 9/9 `ps1-tests/spu/memory-transfer` tests, Gaussian interpolation, noise, pitch modulation, reverb, CD/XA mixing, and mid-frame IRQ9 |
 | MDEC (macroblock decoder) | `crates/ps1-mdec` | Implemented; 99.99% exact on `ps1-tests/mdec/{4bit,8bit}`, 100% within 1 LSB on `frame-15bit-dma` |
-| CD-ROM (CXD1815Q) | `crates/ps1-cdrom` | Implemented on `forge-disc`; passes unit tests and reads real `.chd`/`.disk1` ISO-9660 `SYSTEM.CNF` |
-| Built-in BIOS (`ps1-bios`) | `crates/ps1-bios` | Implemented; emitted 512 KiB ROM + RAM kernel tables (`A0`/`B0`/`C0`/`SYSCALL`/`SysIntRP`/`HookEntryInt`/Threads/Events/ISO-9660), boots 11/12 sampled NTSC commercial games without any proprietary BIOS |
-| Savestates (`forge-state`) | `crates/ps1emu-core` | Not started |
+| CD-ROM (CXD1815Q) | `crates/ps1-cdrom` | Implemented on `forge-disc`; Mode 2 Form 1/2 data, XA-ADPCM, CD-DA with AutoPause/Report, `INT1` sector pairing, and `.chd`/`.cue`/`.zip`/`.disk1` loading |
+| Built-in BIOS (`ps1-bios`) | `crates/ps1-bios` | Implemented; clean-room 512 KiB ROM + RAM kernel (`A0`/`B0`/`C0`, Priority-0 `SysIntRP`, `SYSCALL`, `HookEntryInt`, Threads, Events, ISO-9660 `cdrom:`, full `bu00:`/`bu10:` memory card filesystem, `Krom2RawAdd` font, PAD/CARD drivers) |
+| Savestates (`forge-state`) | `crates/ps1emu-core` | Implemented; full bit-exact hardware and BIOS kernel state serialization without overwriting memory cards |
 
-## The app
+## The apps
 
-Only `apps/ps1emu-dev` (basic CLI scaffold) exists so far. Standalone (`apps/ps1emu`), libretro (`apps/ps1emu-libretro`), WebAssembly (`apps/ps1emu-wasm`), and lab (`apps/ps1emu-lab`) will be wired once the hardware core runs test programs and games.
+| App | Crate | State |
+|---|---|---|
+| Standalone desktop app | `apps/ps1emu` | Implemented on `forge-app`: window/fullscreen, menu overlay, DualShock/Digital controls, 10 savestate slots, two 128 KiB memory card slots, default-built extras (autofire, overscan, NTSC blend) |
+| Libretro & C API core | `apps/ps1emu-libretro` | Implemented on `forge-libretro` and `forge-c` |
+| Compatibility lab | `apps/ps1emu-lab` | Implemented on `forge-sweep` |
+| Developer CLI | `apps/ps1emu-dev` | Implemented: `info`, `disc-info`, `run-exe`, `boot-disc` (traces, dumps, savestate replay), `sweep-compare`, and opt-in `--features firmware` boundary tools |
+| WebAssembly build | `apps/ps1emu-wasm` | Planned |
 
 ## Commandments not kept yet
 
@@ -28,9 +34,16 @@ and what is missing here. Take a row out when a test shows that it is kept.
 
 | | Missing |
 |---|---|
-| 1 to 9 | Front-end core interface, one binary / four modes, built-in BIOS, button mapping, settings, savestates, remaining hardware subsystems, lab, speed standard |
-| 10 | Complete crate attribution table as external dependencies are added |
+| 2 | WebAssembly mode (`apps/ps1emu-wasm`) |
+| 6 | Rewind and fast forward (shared in forge) |
+| 7 | Hardware render scale (2x/4x), antialiasing, anisotropic filtering, and optional PGXP / true-color extras (planned after the exact 1x software release) |
+| 8 | Multi-disc `.m3u` live disc swap and `.sbi` subchannel Q support (shared work in `forge-disc`) |
+| 9 | Automated speed-standard benchmark wiring |
+| 10 | Complete crate attribution audit before first tagged release |
 
 ## Known gaps and guesses
 
 - **CPU timing (`docs/hw/cpu.md`):** Simplified cache-miss/uncached wait-states (no full DRAM wait-state or write-queue stall model yet); COP0 debug breakpoint trapping (`DCIC`) not yet wired; COP2 store delay is immediate.
+- **PAL subchannel protection (LibCrypt):** Discs that validate modified Subchannel Q sectors via `.sbi` sidecar files need shared `.sbi` subchannel support in `forge-disc`.
+- **480i deinterlacing:** Currently displays raw interlaced fields; configurable bob/weave deinterlacing is planned.
+- **Peripherals:** Digital Pad and DualShock Analog Controller (including rumble hookup) are implemented; PlayStation Mouse, light gun, and Multitap are planned.
