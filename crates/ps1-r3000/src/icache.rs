@@ -109,11 +109,11 @@ impl ICache {
         let line = &mut self.lines[line_idx];
 
         if (self.control & CACHE_CTRL_TAG_TEST) != 0 {
-            line.tag = value & 0xFFFF_F000;
-            line.valid = 0;
+            line.tag = phys_addr & 0xFFFF_F000;
+            line.valid = (value & 0x0F) as u8;
         } else {
+            // Data-only isolated write updates the cache word without altering valid bits.
             line.words[word_idx] = value;
-            line.valid |= 1 << word_idx;
         }
     }
 

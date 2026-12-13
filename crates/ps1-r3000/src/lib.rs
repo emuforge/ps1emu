@@ -345,12 +345,13 @@ mod tests {
         // Stale I-cache line must still execute `ori $2, $0, 1`!
         assert_eq!(cpu.regs[2], 1);
 
-        // Flush via SR.IsC + TAG bit in cache control.
+        // Flush via SR.IsC + TAG bit, followed by data-only zeroing (which must keep valid=0).
         cpu.cop0.sr |= cop0::SR_ISC;
         cpu.icache.control = (1 << 11) | (1 << 2);
         cpu.icache.isolated_write(0x000, 0);
-        cpu.cop0.sr &= !cop0::SR_ISC;
         cpu.icache.control = 1 << 11;
+        cpu.icache.isolated_write(0x000, 0);
+        cpu.cop0.sr &= !cop0::SR_ISC;
 
         cpu.set_pc(0x8000_0000);
         cpu.step(&mut bus);
