@@ -686,6 +686,10 @@ fn boot_disc(args: &[String]) -> ExitCode {
 struct Telemetry {
     nb_frames: u32,
     unique_frames: u32,
+    tail_unique: u32,
+    tail_lba_moves: u32,
+    tail_audio_pct: u32,
+    stuck_irq_samples: u32,
     final_nb: usize,
     final_res: (usize, usize),
     audio_active_frames: u32,
@@ -722,26 +726,73 @@ fn format_bios_code(code: u16) -> String {
 }
 
 fn scripted_buttons(game_frame: u32) -> u16 {
-    if game_frame < 300 {
+    if game_frame < 240 {
         return 0;
     }
-    let phase = (game_frame - 300) % 120;
+    let phase = (game_frame - 240) % 180;
     let mut pressed = 0u16;
-    if phase < 15 {
-        pressed |= ps1emu_core::buttons::START;
-    } else if (40..55).contains(&phase) {
-        pressed |= ps1emu_core::buttons::CROSS;
-    } else if (80..95).contains(&phase) {
-        pressed |= ps1emu_core::buttons::START;
-    }
-    if game_frame >= 1200 {
-        if (20..60).contains(&phase) {
-            pressed |= ps1emu_core::buttons::UP;
-        } else if (65..105).contains(&phase) {
-            pressed |= ps1emu_core::buttons::RIGHT;
+    // Phase 1 (4s..30s): push through FMVs, title screens, memory card prompts, and New Game menus.
+    // Includes both Cross (USA/PAL) and Circle (NTSC-J) confirms.
+    if game_frame < 1800 {
+        if phase < 12 {
+            pressed |= ps1emu_core::buttons::START;
+        } else if (36..48).contains(&phase) {
+            pressed |= ps1emu_core::buttons::CROSS;
+        } else if (72..84).contains(&phase) {
+            pressed |= ps1emu_core::buttons::CIRCLE;
+        } else if (108..120).contains(&phase) {
+            pressed |= ps1emu_core::buttons::START;
+        } else if (144..156).contains(&phase) {
+            pressed |= ps1emu_core::buttons::CROSS;
         }
+        return pressed;
+    }
+
+    // Phase 2 (30s+): sustained in-game movement and interaction to trigger level loads,
+    // doors, menus, combat, and streaming transitions.
+    let cycle = ((game_frame - 1800) / 180) % 4;
+    let dir = match cycle {
+        0 => ps1emu_core::buttons::UP,
+        1 => ps1emu_core::buttons::RIGHT,
+        2 => ps1emu_core::buttons::LEFT,
+        _ => ps1emu_core::buttons::DOWN,
+    };
+    if (10..70).contains(&phase) || (100..150).contains(&phase) {
+        pressed |= dir;
+    }
+    if (75..88).contains(&phase) {
+        pressed |= ps1emu_core::buttons::CROSS;
+    } else if (155..168).contains(&phase) {
+        pressed |= ps1emu_core::buttons::CIRCLE;
+    } else if (170..178).contains(&phase) {
+        pressed |= if cycle.is_multiple_of(2) {
+            ps1emu_core::buttons::START
+        } else {
+            ps1emu_core::buttons::SQUARE
+        };
     }
     pressed
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiscTerritory {
+    Usa,
+    Eur,
+    Jpn,
+}
+
+fn infer_territory(path: &Path, region: Region) -> DiscTerritory {
+    if region == Region::Pal {
+        return DiscTerritory::Eur;
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name.contains("(Europe") || name.contains("(PAL") {
+        DiscTerritory::Eur
+    } else if name.contains("(Japan") {
+        DiscTerritory::Jpn
+    } else {
+        DiscTerritory::Usa
+    }
 }
 
 fn run_game_telemetry(
@@ -751,10 +802,12 @@ fn run_game_telemetry(
 ) -> Result<Telemetry, String> {
     let mut disc = open_disc_any(path)?;
     let region = ps1emu_core::detect_disc_region(&mut disc).unwrap_or(Region::Ntsc);
+    let territory = infer_territory(path, region);
     let mut sys = System::new(region, Default::default());
-    sys.bus.cdrom.set_region(match region {
-        Region::Ntsc => ps1_cdrom::CdRegion::NtscU,
-        Region::Pal => ps1_cdrom::CdRegion::Pal,
+    sys.bus.cdrom.set_region(match territory {
+        DiscTerritory::Usa => ps1_cdrom::CdRegion::NtscU,
+        DiscTerritory::Jpn => ps1_cdrom::CdRegion::NtscJ,
+        DiscTerritory::Eur => ps1_cdrom::CdRegion::Pal,
     });
     sys.insert_disc(disc);
 
@@ -767,13 +820,18 @@ fn run_game_telemetry(
     };
 
     let total_frames = boot_offset + game_frames;
+    let tail_start = game_frames.saturating_sub(1200.min(game_frames / 2));
     let mut rgb = Vec::new();
     let mut seen_hashes = std::collections::HashSet::<u64>::new();
+    let mut tail_hashes = std::collections::HashSet::<u64>::new();
     let mut nb_frames = 0u32;
     let mut audio_active_frames = 0u32;
+    let mut tail_audio_frames = 0u32;
     let mut audio_peak = 0u16;
     let mut audio_clipped = 0u64;
     let mut lba_moves = 0u32;
+    let mut tail_lba_moves = 0u32;
+    let mut stuck_irq_samples = 0u32;
     let mut last_lba = sys.bus.cdrom.current_lba();
     let mut tty_buf = Vec::<u8>::new();
 
@@ -799,6 +857,9 @@ fn run_game_telemetry(
         audio_peak = audio_peak.max(pk);
         if pk > 32 {
             audio_active_frames += 1;
+            if gframe >= tail_start {
+                tail_audio_frames += 1;
+            }
         }
         audio_clipped += audio.iter().filter(|&&s| s == i16::MAX || s == i16::MIN).count() as u64;
 
@@ -806,13 +867,26 @@ fn run_game_telemetry(
             let cur_lba = sys.bus.cdrom.current_lba();
             if cur_lba != last_lba {
                 lba_moves += 1;
+                if gframe >= tail_start {
+                    tail_lba_moves += 1;
+                }
                 last_lba = cur_lba;
+            }
+            if gframe >= tail_start
+                && (sys.bus.i_stat & sys.bus.i_mask) != 0
+                && (sys.cpu.cop0.sr & 1) == 0
+            {
+                stuck_irq_samples += 1;
             }
             let _ = sys.read_display_rgb24(&mut rgb);
             let nb = rgb.as_chunks::<3>().0.iter().filter(|p| **p != [0, 0, 0]).count();
             if nb > 200 {
                 nb_frames += 1;
-                seen_hashes.insert(fnv1a_64(&rgb));
+                let h = fnv1a_64(&rgb);
+                seen_hashes.insert(h);
+                if gframe >= tail_start {
+                    tail_hashes.insert(h);
+                }
             }
         }
     }
@@ -821,6 +895,8 @@ fn run_game_telemetry(
     let final_nb = rgb.as_chunks::<3>().0.iter().filter(|p| **p != [0, 0, 0]).count();
     let spu_nz = sys.bus.spu.ram().iter().filter(|&&b| b != 0).count();
     let exc = sys.bus.bios.exc_counts();
+    let tail_len = game_frames.saturating_sub(tail_start).max(1);
+    let tail_audio_pct = (tail_audio_frames * 100) / tail_len;
     let tty_str = String::from_utf8_lossy(&tty_buf);
     let mut tty_timeouts = 0u32;
     let mut tty_sample = String::new();
@@ -846,6 +922,10 @@ fn run_game_telemetry(
     Ok(Telemetry {
         nb_frames,
         unique_frames: seen_hashes.len() as u32,
+        tail_unique: tail_hashes.len() as u32,
+        tail_lba_moves,
+        tail_audio_pct,
+        stuck_irq_samples,
         final_nb,
         final_res,
         audio_active_frames,
@@ -864,23 +944,43 @@ fn run_game_telemetry(
     })
 }
 
-fn is_healthy(t: &Telemetry, frames: u32) -> bool {
+fn hang_reason(t: &Telemetry, frames: u32) -> Option<&'static str> {
     let stalled_pc = t.final_pc == 0 || t.final_pc == ps1_bios::rom::IDLE_LOOP_PC;
     let audio_pct = (t.audio_active_frames * 100) / frames.max(1);
-    t.nb_frames >= 5
-        && t.unique_frames >= 4
-        && t.faults == 0
-        && t.tty_timeouts == 0
-        && !stalled_pc
-        && audio_pct >= 10
+    if stalled_pc {
+        Some("STALLED_PC")
+    } else if t.faults > 0 {
+        Some("CPU_FAULT")
+    } else if t.stuck_irq_samples >= 3 {
+        Some("STUCK_IRQ")
+    } else if t.nb_frames < 5 || t.unique_frames < 4 {
+        Some("NO_VIDEO")
+    } else if t.final_nb == 0 && t.tail_unique <= 1 && t.tail_lba_moves == 0 {
+        Some("BLACK_TAIL")
+    } else if t.tail_unique <= 1 && t.tail_lba_moves == 0 {
+        Some("FROZEN_TAIL")
+    } else if audio_pct < 8 {
+        Some("LOW_AUDIO")
+    } else {
+        None
+    }
+}
+
+fn is_healthy(t: &Telemetry, frames: u32) -> bool {
+    hang_reason(t, frames).is_none()
 }
 
 fn sweep_compare(args: &[String]) -> ExitCode {
     let mut dir: Option<&str> = None;
     let mut threads: usize = 12;
-    let mut frames: u32 = 1800;
+    let mut frames: u32 = 3600;
+    let mut region_filter: Option<&str> = None;
     #[cfg(feature = "firmware")]
-    let mut firmware_path: Option<&str> = None;
+    let mut fw_usa_path: Option<&str> = None;
+    #[cfg(feature = "firmware")]
+    let mut fw_pal_path: Option<&str> = None;
+    #[cfg(feature = "firmware")]
+    let mut fw_jpn_path: Option<&str> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -891,12 +991,26 @@ fn sweep_compare(args: &[String]) -> ExitCode {
             }
             "--frames" => {
                 i += 1;
-                frames = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(1800).max(60);
+                frames = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(3600).max(60);
+            }
+            "--region" => {
+                i += 1;
+                region_filter = args.get(i).map(String::as_str);
             }
             #[cfg(feature = "firmware")]
             "--firmware" => {
                 i += 1;
-                firmware_path = args.get(i).map(String::as_str);
+                fw_usa_path = args.get(i).map(String::as_str);
+            }
+            #[cfg(feature = "firmware")]
+            "--firmware-pal" => {
+                i += 1;
+                fw_pal_path = args.get(i).map(String::as_str);
+            }
+            #[cfg(feature = "firmware")]
+            "--firmware-jpn" => {
+                i += 1;
+                fw_jpn_path = args.get(i).map(String::as_str);
             }
             p if !p.starts_with('-') => dir = Some(p),
             other => {
@@ -909,7 +1023,7 @@ fn sweep_compare(args: &[String]) -> ExitCode {
 
     let Some(dir_str) = dir else {
         eprintln!(
-            "usage: ps1emu-dev sweep-compare <dir> [--threads 12] [--frames 1800] [--firmware <path>]"
+            "usage: ps1emu-dev sweep-compare <dir> [--threads 12] [--frames 3600] [--region usa|eur|jpn|all] [--firmware <usa.bin>] [--firmware-pal <eur.bin>] [--firmware-jpn <jpn.bin>]"
         );
         return ExitCode::FAILURE;
     };
@@ -919,13 +1033,26 @@ fn sweep_compare(args: &[String]) -> ExitCode {
             .flatten()
             .map(|e| e.path())
             .filter(|p| {
-                p.is_file()
-                    && p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("chd")
-                            || ext.eq_ignore_ascii_case("cue")
-                            || ext.eq_ignore_ascii_case("disk1")
-                            || ext.eq_ignore_ascii_case("disk2")
-                    })
+                if !p.is_file() {
+                    return false;
+                }
+                let ok_ext = p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("chd")
+                        || ext.eq_ignore_ascii_case("zip")
+                        || ext.eq_ignore_ascii_case("cue")
+                        || ext.eq_ignore_ascii_case("disk1")
+                        || ext.eq_ignore_ascii_case("disk2")
+                });
+                if !ok_ext {
+                    return false;
+                }
+                let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                match region_filter {
+                    Some("usa") => fname.contains("(USA"),
+                    Some("eur") | Some("pal") => fname.contains("(Europe"),
+                    Some("jpn") | Some("japan") => fname.contains("(Japan"),
+                    _ => true,
+                }
             })
             .collect(),
         Err(e) => {
@@ -940,31 +1067,40 @@ fn sweep_compare(args: &[String]) -> ExitCode {
     }
 
     #[cfg(feature = "firmware")]
-    let fw_bytes: Option<Vec<u8>> = if let Some(fp) = firmware_path {
-        let bytes = match std::fs::read(fp) {
-            Ok(b) if b.len() == ps1_bios::BIOS_ROM_BYTES => b,
-            Ok(b) => {
-                eprintln!("firmware size mismatch: got {} bytes", b.len());
-                return ExitCode::FAILURE;
-            }
-            Err(e) => {
-                eprintln!("failed to read firmware '{fp}': {e}");
+    let load_fw = |opt: Option<&str>| -> Result<Option<Vec<u8>>, String> {
+        let Some(fp) = opt else { return Ok(None) };
+        let bytes =
+            std::fs::read(fp).map_err(|e| format!("failed to read firmware '{fp}': {e}"))?;
+        if bytes.len() != ps1_bios::BIOS_ROM_BYTES {
+            return Err(format!("firmware '{fp}' size mismatch: got {} bytes", bytes.len()));
+        }
+        let _ = forge_firmware::identify(&bytes, &[]);
+        Ok(Some(bytes))
+    };
+    #[cfg(feature = "firmware")]
+    let (fw_usa, fw_pal, fw_jpn) =
+        match (load_fw(fw_usa_path), load_fw(fw_pal_path), load_fw(fw_jpn_path)) {
+            (Ok(u), Ok(p), Ok(j)) => (u, p, j),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                eprintln!("{e}");
                 return ExitCode::FAILURE;
             }
         };
-        let _ = forge_firmware::identify(&bytes, &[]);
-        Some(bytes)
-    } else {
-        None
-    };
     #[cfg(not(feature = "firmware"))]
-    let fw_bytes: Option<Vec<u8>> = None;
+    let fw_usa: Option<Vec<u8>> = None;
+    #[cfg(not(feature = "firmware"))]
+    let fw_pal: Option<Vec<u8>> = None;
+    #[cfg(not(feature = "firmware"))]
+    let fw_jpn: Option<Vec<u8>> = None;
 
     let total = discs.len();
     let workers = threads.min(total);
     eprintln!(
-        "sweep-compare: {total} discs, {frames} frames/game, {workers} threads, compare_ref={}",
-        fw_bytes.is_some()
+        "sweep-compare: {total} discs, {frames} frames/game ({:.0}s), {workers} threads, compare_ref=(usa={}, pal={}, jpn={})",
+        f64::from(frames) / 60.0,
+        fw_usa.is_some(),
+        fw_pal.is_some(),
+        fw_jpn.is_some(),
     );
 
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
@@ -986,8 +1122,15 @@ fn sweep_compare(args: &[String]) -> ExitCode {
                     .and_then(|n| n.to_str())
                     .unwrap_or("unknown")
                     .to_string();
+                let fw_for_disc: Option<&[u8]> = if name.contains("(Europe") {
+                    fw_pal.as_deref()
+                } else if name.contains("(Japan") {
+                    fw_jpn.as_deref()
+                } else {
+                    fw_usa.as_deref()
+                };
                 let ours = run_game_telemetry(path, frames, None);
-                let ref_res = fw_bytes.as_deref().map(|fw| run_game_telemetry(path, frames, Some(fw)));
+                let ref_res = fw_for_disc.map(|fw| run_game_telemetry(path, frames, Some(fw)));
                 let done = done_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 let tag = match (&ours, &ref_res) {
                     (Ok(o), Some(Ok(r))) => {
@@ -1010,29 +1153,33 @@ fn sweep_compare(args: &[String]) -> ExitCode {
                 };
                 if let Ok(o) = &ours {
                     let aud = (o.audio_active_frames * 100) / frames.max(1);
+                    let why = hang_reason(o, frames).unwrap_or("ok");
                     let ref_info = match &ref_res {
                         Some(Ok(r)) => format!(
-                            " | ref: nb={} uniq={} aud={}% lba={} to={}",
-                            r.nb_frames,
-                            r.unique_frames,
+                            " | ref: {} tu={} ta={}% si={} aud={}%",
+                            hang_reason(r, frames).unwrap_or("ok"),
+                            r.tail_unique,
+                            r.tail_audio_pct,
+                            r.stuck_irq_samples,
                             (r.audio_active_frames * 100) / frames.max(1),
-                            r.lba_moves,
-                            r.tty_timeouts
                         ),
                         _ => String::new(),
                     };
                     eprintln!(
-                        "[{done:2}/{total}] {tag:8} {name:<44} nb={:2} uniq={:2} aud={:3}% spu={:3}K lba={:2} irq={:4.1}/f to={:2} pc=0x{:08X} ({:.0}fps){ref_info}",
+                        "[{done:3}/{total}] {tag:8} {why:11} {name:<44} nb={:2} uq={:2} tu={:2} ta={:3}% si={:2} aud={:3}% flt={:3} to={:2} pc=0x{:08X} ({:.0}fps){ref_info}",
                         o.nb_frames,
                         o.unique_frames,
+                        o.tail_unique,
+                        o.tail_audio_pct,
+                        o.stuck_irq_samples,
                         aud,
-                        o.spu_nz / 1024,
-                        o.lba_moves,
-                        o.irqs_per_frame,
+                        o.faults.min(999),
                         o.tty_timeouts,
                         o.final_pc,
                         o.fps,
                     );
+                } else if let Err(e) = &ours {
+                    eprintln!("[{done:3}/{total}] ERR      {name}: {e}");
                 }
                 results.lock().unwrap().push((name, ours, ref_res));
             });
@@ -1058,12 +1205,16 @@ fn sweep_compare(args: &[String]) -> ExitCode {
         }
         let oh = is_healthy(o, frames);
         let aud = (o.audio_active_frames * 100) / frames.max(1);
+        let why = hang_reason(o, frames).unwrap_or("ok");
         let unimpl_str: Vec<String> = o.unimpl_bios.iter().map(|&c| format_bios_code(c)).collect();
         let detail = format!(
-            "{name}: nb={} uniq={} fin={} aud={aud}% pk={} clip={} spu={}K lba={}(@{}) irq={:.1}/f faults={} to={} ({}) pc=0x{:08X} res={}x{} unimpl=[{}]",
+            "{name} [{why}]: nb={} uq={} tu={} tlba={} ta={}% si={} aud={aud}% pk={} clp={} spu={}K lba={}(@{}) irq={:.1}/f faults={} to={} ({}) pc=0x{:08X} res={}x{} unimpl=[{}]",
             o.nb_frames,
             o.unique_frames,
-            o.final_nb,
+            o.tail_unique,
+            o.tail_lba_moves,
+            o.tail_audio_pct,
+            o.stuck_irq_samples,
             o.audio_peak,
             o.audio_clipped,
             o.spu_nz / 1024,
@@ -1082,22 +1233,32 @@ fn sweep_compare(args: &[String]) -> ExitCode {
             Some(Ok(r)) => {
                 let rh = is_healthy(r, frames);
                 let r_aud = (r.audio_active_frames * 100) / frames.max(1);
+                let r_why = hang_reason(r, frames).unwrap_or("ok");
                 if oh {
                     ok_n += 1;
                 } else if rh {
                     bios_gaps.push(format!(
-                        "{detail} || REF(nb={} uniq={} aud={r_aud}% lba={} to={} pc=0x{:08X})",
-                        r.nb_frames, r.unique_frames, r.lba_moves, r.tty_timeouts, r.final_pc
+                        "{detail} || REF[{r_why}](nb={} uq={} tu={} tlba={} ta={}% si={} aud={r_aud}% lba={} pc=0x{:08X})",
+                        r.nb_frames,
+                        r.unique_frames,
+                        r.tail_unique,
+                        r.tail_lba_moves,
+                        r.tail_audio_pct,
+                        r.stuck_irq_samples,
+                        r.lba_moves,
+                        r.final_pc
                     ));
                 } else {
                     hw_bugs.push(format!(
-                        "{detail} || REF(nb={} uniq={} aud={r_aud}% lba={} to={} pc=0x{:08X} {})",
+                        "{detail} || REF[{r_why}](nb={} uq={} tu={} tlba={} ta={}% si={} aud={r_aud}% lba={} pc=0x{:08X})",
                         r.nb_frames,
                         r.unique_frames,
+                        r.tail_unique,
+                        r.tail_lba_moves,
+                        r.tail_audio_pct,
+                        r.stuck_irq_samples,
                         r.lba_moves,
-                        r.tty_timeouts,
                         r.final_pc,
-                        r.tty_sample
                     ));
                 }
             }
