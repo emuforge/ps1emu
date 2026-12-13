@@ -941,9 +941,11 @@ impl Cdrom {
                         }
                     }
                     self.setloc_pending = false;
-                } else if self.setloc_pending {
-                    self.current_lba = self.setloc_lba;
-                    self.setloc_pending = false;
+                } else {
+                    if self.setloc_pending {
+                        self.current_lba = self.setloc_lba;
+                        self.setloc_pending = false;
+                    }
                     if let Some(tr) = self.disc.as_ref().and_then(|d| d.track_at(self.current_lba))
                     {
                         self.play_track = tr.number;
@@ -1914,5 +1916,55 @@ mod tests {
         assert_ne!(cd.read8(0) & 0x20, 0, "RSLRRDY must stay set after HCLRCTL ack");
         assert_eq!(cd.read8(1), 0x02);
         assert_eq!(cd.read8(0) & 0x20, 0, "RSLRRDY clears once all result bytes are read");
+    }
+
+    #[test]
+    fn play_after_seekp_updates_autopause_track() {
+        let mut cd = Cdrom::new();
+        let mut audio_sector = [0u8; SECTOR];
+        audio_sector[0] = 0x34;
+        audio_sector[1] = 0x12;
+        cd.insert_memory_disc(
+            vec![
+                Track { number: 1, kind: TrackKind::Data, pause: 0, start: 0, end: 2 },
+                Track { number: 2, kind: TrackKind::Audio, pause: 2, start: 2, end: 4 },
+            ],
+            vec![make_mode2_sector(0, 0), make_mode2_sector(1, 0), audio_sector, audio_sector],
+        );
+
+        // Setmode(0x03): CD-DA + AutoPause.
+        cd.write8(0, 0);
+        cd.write8(2, 0x03);
+        cd.write8(1, 0x0E);
+        cd.step_to(30_000);
+        assert_eq!(ack_int(&mut cd).0, 3);
+
+        // Setloc(00:02:02 = LBA 2, start of track 2) then SeekP (0x16).
+        cd.write8(0, 0);
+        cd.write8(2, 0x00);
+        cd.write8(2, 0x02);
+        cd.write8(2, 0x02);
+        cd.write8(1, 0x02);
+        cd.step_to(60_000);
+        assert_eq!(ack_int(&mut cd).0, 3);
+
+        cd.write8(0, 0);
+        cd.write8(1, 0x16);
+        cd.step_to(90_000);
+        assert_eq!(ack_int(&mut cd).0, 3);
+        cd.step_to(140_000);
+        assert_eq!(ack_int(&mut cd).0, 2);
+
+        // Play() with no track parameter must adopt track 2 as play_track, not auto-pause on LBA 2.
+        cd.write8(0, 0);
+        cd.write8(1, 0x03);
+        cd.step_to(170_000);
+        assert_eq!(ack_int(&mut cd).0, 3);
+
+        cd.step_to(170_000 + CYCLES_PER_SECTOR_1X + 1_000);
+        assert_eq!(cd.current_lba(), 3, "Play after SeekP must advance instead of auto-pausing");
+        let mut samples = Vec::new();
+        cd.drain_audio(|l, r| samples.push((l, r)));
+        assert_eq!(samples.len(), 588);
     }
 }
