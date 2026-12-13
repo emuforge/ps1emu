@@ -951,7 +951,7 @@ fn hang_reason(t: &Telemetry, frames: u32) -> Option<&'static str> {
         Some("STALLED_PC")
     } else if t.faults > 0 {
         Some("CPU_FAULT")
-    } else if t.stuck_irq_samples >= 3 {
+    } else if t.stuck_irq_samples >= 10 || (t.stuck_irq_samples >= 3 && t.tail_unique <= 2) {
         Some("STUCK_IRQ")
     } else if t.nb_frames < 5 || t.unique_frames < 4 {
         Some("NO_VIDEO")
