@@ -15,3 +15,5 @@
 
 - [The hardware](hw/README.md)
   - [The BIOS](hw/bios.md)
+  - [The CD-ROM drive](hw/cdrom.md)
+  - [The sound unit](hw/spu.md)

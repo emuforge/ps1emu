@@ -27,3 +27,7 @@ and what is missing here. Take a row out when a test shows that it is kept.
 
 List hardware behaviors that are simplified, unmeasured, or guessed, and point to where each is
 documented in `docs/hw/`.
+
+- **Three tables in the hardware are psx-spx's printed tables, not measured:** the sound unit's
+  interpolation table, the reverb's resampling filter and the XA resampler (`crates/ps1-tables`). psx-spx
+  says the XA ones are only nearly exact. See [the sound unit](hw/spu.md) and [the CD-ROM drive](hw/cdrom.md).

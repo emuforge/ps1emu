@@ -3,5 +3,9 @@
 version = 4
 
 [[package]]
+name = "ps1-tables"
+version = "0.1.0"
+
+[[package]]
 name = "ps1emu-core"
 version = "0.1.0"
