@@ -370,7 +370,7 @@ impl KernelState {
 
         // Control Block Table at 0x8000_0100..0x8000_0128.
         write_ram32(ram, 0x8000_0100, RAM_SYSINTRP_HEADS);
-        write_ram32(ram, 0x8000_0104, 16);
+        write_ram32(ram, 0x8000_0104, 32); // 4 priorities x 8 bytes
         write_ram32(ram, 0x8000_0108, RAM_PCB_SLOT);
         write_ram32(ram, 0x8000_010C, 4);
         write_ram32(ram, 0x8000_0110, RAM_TCB_ARRAY);
@@ -378,8 +378,12 @@ impl KernelState {
         write_ram32(ram, 0x8000_0120, RAM_EVCB_ARRAY);
         write_ram32(ram, 0x8000_0124, self.num_evcb * EVCB_SIZE);
 
-        // Initialize Thread 0 as active TCB and point PCB -> TCB[0].
-        write_ram32(ram, RAM_TCB_ARRAY, 0x4000); // TCB status: in-use
+        // Initialize TCB[0] as active (0x4000) and remaining TCBs as free (0x1000).
+        for idx in 0..self.num_tcb {
+            let tcb = RAM_TCB_ARRAY + idx * TCB_SIZE;
+            write_ram32(ram, tcb, if idx == 0 { 0x4000 } else { 0x1000 });
+            write_ram32(ram, tcb + 4, 0x2000);
+        }
         write_ram32(ram, RAM_PCB_SLOT, RAM_TCB_ARRAY);
     }
 
@@ -562,7 +566,21 @@ impl KernelState {
                 // 3: ChangeThreadSubFunction(tcb_ptr)
                 3 => {
                     let tcb_ptr = host.regs()[5];
-                    write_ram32(host.ram_mut(), RAM_PCB_SLOT, tcb_ptr);
+                    if self.diag_log.len() < 40 {
+                        self.diag_log.push(format!(
+                            "SYS(03h) tcb_ptr=0x{tcb_ptr:08X} epc=0x{:08X}",
+                            host.epc()
+                        ));
+                    }
+                    let next_epc = host.epc().wrapping_add(4);
+                    host.set_epc(next_epc);
+                    host.regs_mut()[2] = 1;
+                    self.save_current_tcb(host);
+                    let pcb = Self::pcb_slot_addr(host.ram());
+                    write_ram32(host.ram_mut(), pcb, tcb_ptr);
+                    self.restore_current_tcb(host);
+                    host.set_pc(RFE_EXIT_PC);
+                    return;
                 }
                 _ => {}
             }
@@ -593,9 +611,12 @@ impl KernelState {
                     host.sr(),
                 ));
             }
-            let tcb = read_ram32(host.ram(), RAM_PCB_SLOT);
-            let next_epc = host.epc().wrapping_add(4);
-            write_ram32(host.ram_mut(), tcb + 0x88, next_epc);
+            let pcb = Self::pcb_slot_addr(host.ram());
+            let tcb = read_ram32(host.ram(), pcb);
+            if tcb != 0 {
+                let next_epc = host.epc().wrapping_add(4);
+                write_ram32(host.ram_mut(), tcb + 0x88, next_epc);
+            }
             self.restore_current_tcb(host);
             host.set_pc(RFE_EXIT_PC);
             return;
@@ -684,9 +705,47 @@ impl KernelState {
         }
     }
 
+    /// Live Control Block Table helpers reading `0x8000_0100..0x8000_0127`.
+    /// Games such as Metal Gear Solid and Dragon Warrior VII relocate SysIntRP, PCB, TCB,
+    /// and EvCB arrays at runtime by writing new base addresses and sizes here.
+    #[inline]
+    fn sysintrp_table(ram: &[u8]) -> (u32, u32) {
+        let base = read_ram32(ram, 0x8000_0100);
+        let size = read_ram32(ram, 0x8000_0104);
+        let base = if base != 0 { base } else { RAM_SYSINTRP_HEADS };
+        let stride = if size >= 32 { 8 } else { 4 };
+        (base, stride)
+    }
+
+    #[inline]
+    fn pcb_slot_addr(ram: &[u8]) -> u32 {
+        let addr = read_ram32(ram, 0x8000_0108);
+        if addr != 0 { addr } else { RAM_PCB_SLOT }
+    }
+
+    #[inline]
+    fn tcb_table(&self, ram: &[u8]) -> (u32, u32) {
+        let base = read_ram32(ram, 0x8000_0110);
+        let size = read_ram32(ram, 0x8000_0114);
+        let base = if base != 0 { base } else { RAM_TCB_ARRAY };
+        let count = if size >= TCB_SIZE { (size / TCB_SIZE).clamp(1, 128) } else { self.num_tcb };
+        (base, count)
+    }
+
+    #[inline]
+    fn evcb_table(&self, ram: &[u8]) -> (u32, u32) {
+        let base = read_ram32(ram, 0x8000_0120);
+        let size = read_ram32(ram, 0x8000_0124);
+        let base = if base != 0 { base } else { RAM_EVCB_ARRAY };
+        let count =
+            if size >= EVCB_SIZE { (size / EVCB_SIZE).clamp(1, 256) } else { self.num_evcb };
+        (base, count)
+    }
+
     fn find_first_sysintrp(&self, ram: &[u8], start_prio: usize) -> ExcPhase {
+        let (base, stride) = Self::sysintrp_table(ram);
         for prio in start_prio..4 {
-            let head = read_ram32(ram, RAM_SYSINTRP_HEADS + (prio as u32) * 4);
+            let head = read_ram32(ram, base.wrapping_add((prio as u32) * stride));
             if head != 0 {
                 return ExcPhase::SysIntCheck { prio, node: head };
             }
@@ -793,7 +852,8 @@ impl KernelState {
     }
 
     fn save_current_tcb<H: BiosHost>(&self, host: &mut H) {
-        let tcb = read_ram32(host.ram(), RAM_PCB_SLOT);
+        let pcb = Self::pcb_slot_addr(host.ram());
+        let tcb = read_ram32(host.ram(), pcb);
         if tcb == 0 {
             return;
         }
@@ -814,7 +874,8 @@ impl KernelState {
     }
 
     fn restore_current_tcb<H: BiosHost>(&self, host: &mut H) {
-        let tcb = read_ram32(host.ram(), RAM_PCB_SLOT);
+        let pcb = Self::pcb_slot_addr(host.ram());
+        let tcb = read_ram32(host.ram(), pcb);
         if tcb == 0 {
             return;
         }
@@ -874,12 +935,8 @@ impl KernelState {
     }
 
     // -------------------------------------------------------------------------
-    // Events (`EvCB` in Main RAM at `RAM_EVCB_ARRAY`)
+    // Events (`EvCB` in Main RAM via Control Block Table `0x8000_0120`)
     // -------------------------------------------------------------------------
-
-    fn evcb_addr(&self, idx: u32) -> u32 {
-        RAM_EVCB_ARRAY + idx * EVCB_SIZE
-    }
 
     fn open_event<H: BiosHost>(
         &self,
@@ -889,9 +946,10 @@ impl KernelState {
         mode: u32,
         func: u32,
     ) -> u32 {
+        let (ev_base, ev_count) = self.evcb_table(host.ram());
         let ram = host.ram_mut();
-        for idx in 0..self.num_evcb {
-            let base = self.evcb_addr(idx);
+        for idx in 0..ev_count {
+            let base = ev_base.wrapping_add(idx * EVCB_SIZE);
             let status = read_ram32(ram, base + 4);
             if status == EV_FREE {
                 write_ram32(ram, base, class);
@@ -906,11 +964,12 @@ impl KernelState {
     }
 
     fn deliver_event<H: BiosHost>(&mut self, host: &mut H, class: u32, spec: u32) {
+        let (ev_base, ev_count) = self.evcb_table(host.ram());
         let mut callbacks = Vec::new();
         {
             let ram = host.ram_mut();
-            for idx in 0..self.num_evcb {
-                let base = self.evcb_addr(idx);
+            for idx in 0..ev_count {
+                let base = ev_base.wrapping_add(idx * EVCB_SIZE);
                 let status = read_ram32(ram, base + 4);
                 if status != EV_ENABLED {
                     continue;
@@ -932,9 +991,10 @@ impl KernelState {
     }
 
     fn undeliver_event<H: BiosHost>(&self, host: &mut H, class: u32, spec: u32) {
+        let (ev_base, ev_count) = self.evcb_table(host.ram());
         let ram = host.ram_mut();
-        for idx in 0..self.num_evcb {
-            let base = self.evcb_addr(idx);
+        for idx in 0..ev_count {
+            let base = ev_base.wrapping_add(idx * EVCB_SIZE);
             if read_ram32(ram, base + 4) == EV_DELIVERED
                 && read_ram32(ram, base) == class
                 && read_ram32(ram, base + 8) == spec
@@ -945,11 +1005,12 @@ impl KernelState {
     }
 
     fn test_event<H: BiosHost>(&self, host: &mut H, handle: u32) -> u32 {
+        let (ev_base, ev_count) = self.evcb_table(host.ram());
         let idx = handle & 0xFFFF;
-        if idx >= self.num_evcb {
+        if idx >= ev_count {
             return 0;
         }
-        let base = self.evcb_addr(idx);
+        let base = ev_base.wrapping_add(idx * EVCB_SIZE);
         let ram = host.ram_mut();
         if read_ram32(ram, base + 4) == EV_DELIVERED {
             write_ram32(ram, base + 4, EV_ENABLED);
@@ -980,13 +1041,14 @@ impl KernelState {
         if (host.i_mask() & 1) == 0 && !self.pending_card_events.is_empty() {
             self.flush_pending_card_events(host);
         }
+        let (ev_base, ev_count) = self.evcb_table(host.ram());
         let idx = self.waiting_event & 0xFFFF;
-        if idx >= self.num_evcb {
+        if idx >= ev_count {
             host.regs_mut()[2] = 0;
             host.regs_mut()[8] = 1;
             return;
         }
-        let base = self.evcb_addr(idx);
+        let base = ev_base.wrapping_add(idx * EVCB_SIZE);
         let status = read_ram32(host.ram(), base + 4);
         if status == EV_DELIVERED {
             write_ram32(host.ram_mut(), base + 4, EV_ENABLED);
@@ -1709,20 +1771,22 @@ impl KernelState {
             }
             // CloseEvent(event)
             0x09 => {
+                let (ev_base, ev_count) = self.evcb_table(host.ram());
                 let idx = a0 & 0xFFFF;
-                if idx < self.num_evcb {
-                    write_ram32(host.ram_mut(), self.evcb_addr(idx) + 4, EV_FREE);
+                if idx < ev_count {
+                    write_ram32(host.ram_mut(), ev_base.wrapping_add(idx * EVCB_SIZE) + 4, EV_FREE);
                 }
                 host.regs_mut()[2] = 1;
             }
             // WaitEvent(event)
             0x0A => {
+                let (ev_base, ev_count) = self.evcb_table(host.ram());
                 let idx = a0 & 0xFFFF;
-                if idx >= self.num_evcb {
+                if idx >= ev_count {
                     host.regs_mut()[2] = 0;
                     return;
                 }
-                let base = self.evcb_addr(idx);
+                let base = ev_base.wrapping_add(idx * EVCB_SIZE);
                 let status = read_ram32(host.ram(), base + 4);
                 if status == EV_DELIVERED {
                     write_ram32(host.ram_mut(), base + 4, EV_ENABLED);
@@ -1744,9 +1808,10 @@ impl KernelState {
             }
             // EnableEvent(event)
             0x0C => {
+                let (ev_base, ev_count) = self.evcb_table(host.ram());
                 let idx = a0 & 0xFFFF;
-                if idx < self.num_evcb {
-                    let base = self.evcb_addr(idx);
+                if idx < ev_count {
+                    let base = ev_base.wrapping_add(idx * EVCB_SIZE);
                     if read_ram32(host.ram(), base + 4) != EV_FREE {
                         write_ram32(host.ram_mut(), base + 4, EV_ENABLED);
                     }
@@ -1755,9 +1820,10 @@ impl KernelState {
             }
             // DisableEvent(event)
             0x0D => {
+                let (ev_base, ev_count) = self.evcb_table(host.ram());
                 let idx = a0 & 0xFFFF;
-                if idx < self.num_evcb {
-                    let base = self.evcb_addr(idx);
+                if idx < ev_count {
+                    let base = ev_base.wrapping_add(idx * EVCB_SIZE);
                     if read_ram32(host.ram(), base + 4) != EV_FREE {
                         write_ram32(host.ram_mut(), base + 4, EV_DISABLED);
                     }
@@ -1766,38 +1832,54 @@ impl KernelState {
             }
             // OpenThread(reg_PC, reg_SP_FP, reg_GP)
             0x0E => {
+                let (tcb_base, tcb_count) = self.tcb_table(host.ram());
                 let ram = host.ram_mut();
-                for idx in 0..self.num_tcb {
-                    let tcb = RAM_TCB_ARRAY + idx * TCB_SIZE;
-                    if read_ram32(ram, tcb) == 0 {
+                for idx in 0..tcb_count {
+                    let tcb = tcb_base.wrapping_add(idx * TCB_SIZE);
+                    let status = read_ram32(ram, tcb);
+                    if status == 0 || status == 0x1000 {
                         for off in (0..TCB_SIZE).step_by(4) {
                             write_ram32(ram, tcb + off, 0);
                         }
                         write_ram32(ram, tcb, 0x4000); // in-use
+                        write_ram32(ram, tcb + 4, 0x2000); // normal mode
                         write_ram32(ram, tcb + 0x08 + 28 * 4, a2); // GP
                         write_ram32(ram, tcb + 0x08 + 29 * 4, a1); // SP
                         write_ram32(ram, tcb + 0x08 + 30 * 4, a1); // FP
                         write_ram32(ram, tcb + 0x88, a0); // EPC = entry PC
                         // Store exception-mode SR (IEp=1 in bit 2) so `rfe` shifts IEp -> IEc=1.
                         write_ram32(ram, tcb + 0x94, 0x4000_0404); // SR
-                        host.regs_mut()[2] = 0xFF00_0000 | idx;
+                        let h = 0xFF00_0000 | idx;
+                        if self.diag_log.len() < 40 {
+                            self.diag_log.push(format!(
+                                "OpenThread(pc=0x{a0:08X}, sp=0x{a1:08X}, gp=0x{a2:08X}) -> 0x{h:08X}"
+                            ));
+                        }
+                        host.regs_mut()[2] = h;
                         return;
                     }
+                }
+                if self.diag_log.len() < 40 {
+                    self.diag_log.push(format!(
+                        "OpenThread(pc=0x{a0:08X}, sp=0x{a1:08X}, gp=0x{a2:08X}) -> FULL"
+                    ));
                 }
                 host.regs_mut()[2] = 0xFFFF_FFFF;
             }
             // CloseThread(handle)
             0x0F => {
+                let (tcb_base, tcb_count) = self.tcb_table(host.ram());
                 let idx = a0 & 0xFFFF;
-                if idx < self.num_tcb {
-                    write_ram32(host.ram_mut(), RAM_TCB_ARRAY + idx * TCB_SIZE, 0);
+                if idx < tcb_count {
+                    write_ram32(host.ram_mut(), tcb_base.wrapping_add(idx * TCB_SIZE), 0x1000);
                 }
                 host.regs_mut()[2] = 1;
             }
             // ChangeThread(handle)
             0x10 => {
+                let (tcb_base, tcb_count) = self.tcb_table(host.ram());
                 let idx = a0 & 0xFFFF;
-                if idx < self.num_tcb {
+                if idx < tcb_count {
                     let ra = host.regs()[31];
                     let sr = host.sr();
                     // Shift SR[3:0] -> SR[5:2] so `rfe` restores the caller's IEc/KUc when resumed.
@@ -1806,8 +1888,9 @@ impl KernelState {
                     host.set_epc(ra);
                     host.regs_mut()[2] = 1; // Return value when this thread is resumed
                     self.save_current_tcb(host);
-                    let new_tcb = RAM_TCB_ARRAY + idx * TCB_SIZE;
-                    write_ram32(host.ram_mut(), RAM_PCB_SLOT, new_tcb);
+                    let new_tcb = tcb_base.wrapping_add(idx * TCB_SIZE);
+                    let pcb = Self::pcb_slot_addr(host.ram());
+                    write_ram32(host.ram_mut(), pcb, new_tcb);
                     self.restore_current_tcb(host);
                     host.set_pc(RFE_EXIT_PC);
                     return;
@@ -2050,7 +2133,8 @@ impl KernelState {
             // SysEnqIntRP(priority, struc)
             0x02 => {
                 let prio = a0 & 3;
-                let head_addr = RAM_SYSINTRP_HEADS + prio * 4;
+                let (base, stride) = Self::sysintrp_table(host.ram());
+                let head_addr = base.wrapping_add(prio * stride);
                 let prev_head = read_ram32(host.ram(), head_addr);
                 if prev_head != a1 {
                     write_ram32(host.ram_mut(), a1, prev_head);
@@ -2061,7 +2145,8 @@ impl KernelState {
             // SysDeqIntRP(priority, struc)
             0x03 => {
                 let prio = a0 & 3;
-                let mut prev_ptr_addr = RAM_SYSINTRP_HEADS + prio * 4;
+                let (base, stride) = Self::sysintrp_table(host.ram());
+                let mut prev_ptr_addr = base.wrapping_add(prio * stride);
                 for _ in 0..64 {
                     let cur = read_ram32(host.ram(), prev_ptr_addr);
                     if cur == 0 {

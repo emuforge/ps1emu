@@ -611,4 +611,47 @@ mod tests {
         tick_vblank(&mut bios, &mut host);
         assert_eq!(test_ev(&mut bios, &mut host, sw_to), 1);
     }
+
+    #[test]
+    fn relocated_control_block_tables_and_sys03_switch_threads() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // Relocate PCB to 0x8000_E000 and TCB array (8 slots = 0x600 bytes) to 0x800D_0000.
+        let new_pcb = 0x8000_E000u32;
+        let new_tcb = 0x800D_0000u32;
+        let write32 = |ram: &mut [u8], addr: u32, val: u32| {
+            let idx = (addr & 0x1F_FFFC) as usize;
+            ram[idx..idx + 4].copy_from_slice(&val.to_le_bytes());
+        };
+        write32(&mut host.ram, 0x8000_0108, new_pcb);
+        write32(&mut host.ram, 0x8000_0110, new_tcb);
+        write32(&mut host.ram, 0x8000_0114, 8 * 0xC0);
+        write32(&mut host.ram, new_tcb, 0x4000); // Thread 0 active
+        write32(&mut host.ram, new_pcb, new_tcb);
+
+        // Allocate 5 child threads (would overflow default TCB=4 without reading 0x8000_0110/114).
+        for i in 1..=5u32 {
+            host.regs[4] = 0x8004_0000 + i * 0x100;
+            host.regs[5] = 0x801E_0000 - i * 0x400;
+            host.regs[6] = 0x8008_0000;
+            assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x0E));
+            assert_eq!(host.regs[2], 0xFF00_0000 | i);
+        }
+
+        // Direct SYSCALL(03h) switches from Thread 0 to Thread 5's relocated TCB.
+        let tcb5 = new_tcb + 5 * 0xC0;
+        host.cause = 8 << 2; // SYSCALL
+        host.epc = 0x8001_2340;
+        host.sr = 0x4000_0404;
+        host.regs[4] = 3;
+        host.regs[5] = tcb5;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_ENTER));
+        assert_eq!(host.pc, rom::RFE_EXIT_PC);
+        assert_eq!(host.regs[26], 0x8004_0500); // Thread 5 entry PC in $k0
+        let active_tcb =
+            u32::from_le_bytes(host.ram[(new_pcb & 0x1F_FFFF) as usize..][..4].try_into().unwrap());
+        assert_eq!(active_tcb, tcb5);
+    }
 }
