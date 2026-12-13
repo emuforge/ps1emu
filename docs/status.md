@@ -8,7 +8,7 @@ on ps1emu belongs in its compatibility database on emuforge.org, and never here.
 | Subsystem | Crate | State |
 |---|---|---|
 | MIPS R3000A CPU, COP0, I-cache | `crates/ps1-r3000` | Implemented; passes all 55,000 `SingleStepTests/r3000` cases and unit tests |
-| Geometry Transformation Engine (COP2) | `crates/ps1-gte` | Scaffolded; implementation next |
+| Geometry Transformation Engine (COP2) | `crates/ps1-gte` | Implemented (all 23 commands, 64 registers, UNR division); unit-tested, `ps1-tests/gte` verification next |
 | Bus, RAM, IRQ, Timers, DMA, SIO0 | `crates/ps1emu-core` | Scaffolded; bus and memory map next |
 | GPU (exact 1x software rasterizer) | `crates/ps1-gpu` | Scaffolded |
 | SPU (24 voices, ADPCM, reverb) | `crates/ps1-spu` | Scaffolded |

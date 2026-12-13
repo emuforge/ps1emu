@@ -9,4 +9,5 @@ Facts from psx-spx come from its `stable` version at commit `6d7d1bc106a7e0b616b
 ([the caveat](../../ATTRIBUTION.md#a-caveat-about-psx-spx)).
 
 - [MIPS R3000A CPU](cpu.md): `ps1-r3000`, the main processor, COP0, and 4 KiB instruction cache
+- [Geometry Transformation Engine (GTE)](gte.md): `ps1-gte`, COP2 3D transform, lighting, and UNR division
 - [The BIOS](bios.md): `ps1-bios`, the console's BIOS, written for ps1emu
