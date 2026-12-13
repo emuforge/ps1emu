@@ -608,6 +608,58 @@ pub struct Sio0 {
     ack_end_cycle: u64,
 }
 
+forge_state::state_enum!(ControllerKind { None, Digital, DualShock });
+forge_state::state_enum!(ActiveTarget { None, Controller, MemoryCard });
+forge_state::state_struct!(Controller {
+    kind,
+    buttons,
+    axes,
+    analog_mode,
+    analog_locked,
+    config_mode,
+    motor_map,
+    small_motor,
+    large_motor,
+    step,
+    cmd,
+    response,
+    response_len,
+    pending_config_exit,
+    pending_analog_mode,
+});
+forge_state::state_struct!(MemoryCard {
+    data,
+    flag,
+    dirty,
+    step,
+    cmd,
+    addr_msb,
+    addr_lsb,
+    prev_tx,
+    checksum,
+    write_buf,
+});
+forge_state::state_struct!(Sio0 {
+    controllers,
+    memcards,
+    rx_fifo,
+    last_rx,
+    mode,
+    ctrl,
+    baud,
+    ack_low,
+    irq_flag,
+    irq_requested,
+    tx_idle,
+    active_port,
+    active_target,
+    current_cycle,
+    pending_rx,
+    rx_due_cycle,
+    ack_start_cycle,
+    ack_end_cycle,
+});
+
 impl Default for Sio0 {
     fn default() -> Self {
         Self::new()

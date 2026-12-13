@@ -177,3 +177,17 @@ impl Cop0 {
         (self.sr & SR_IEC) != 0 && ((self.sr & self.cause) & 0xFF00) != 0
     }
 }
+
+forge_state::state_struct!(Cop0 {
+    bpc,
+    bda,
+    tar,
+    dcic,
+    bad_vaddr,
+    bdam,
+    bpcm,
+    sr,
+    cause,
+    epc,
+    prid
+});

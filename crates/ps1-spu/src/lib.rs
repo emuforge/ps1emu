@@ -326,6 +326,68 @@ pub struct Spu {
     cycle_rem: u64,
 }
 
+forge_state::state_enum!(AdsrPhase { Off, Attack, Decay, Sustain, Release });
+forge_state::state_struct!(VolumeChannel { reg, current, counter });
+forge_state::state_struct!(Voice {
+    vol_left,
+    vol_right,
+    pitch,
+    start_addr,
+    repeat_addr,
+    adsr1,
+    adsr2,
+    envx,
+    adsr_phase,
+    adsr_counter,
+    cur_addr,
+    pitch_counter,
+    decoded,
+    prev_tail,
+    hist1,
+    hist2,
+    block_flags,
+    has_block,
+    last_out,
+});
+forge_state::state_struct!(Spu {
+    ram,
+    voices,
+    main_vol_left,
+    main_vol_right,
+    reverb_vol_left,
+    reverb_vol_right,
+    cd_vol_left,
+    cd_vol_right,
+    ext_vol_left,
+    ext_vol_right,
+    kon,
+    kof,
+    pmon,
+    non,
+    eon,
+    endx,
+    reverb_base,
+    reverb_addr,
+    reverb_regs,
+    reverb_phase,
+    reverb_out_left,
+    reverb_out_right,
+    irq_addr,
+    transfer_start_addr,
+    transfer_cur_addr,
+    transfer_fifo,
+    spu_cnt,
+    ram_ctrl,
+    irq_flag,
+    irq_edge,
+    noise_level,
+    noise_timer,
+    capture_pos,
+    cd_audio_fifo,
+    last_cycle,
+    cycle_rem,
+} skip { gauss });
+
 impl Default for Spu {
     fn default() -> Self {
         Self::new()

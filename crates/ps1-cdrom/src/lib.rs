@@ -122,15 +122,16 @@ impl DiscImage {
 }
 
 /// Queued HC05 response waiting for delivery once `HINTSTS[2:0]` is clear.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct QueuedResponse {
     irq: u8,
     bytes: Vec<u8>,
 }
 
 /// Delayed second-stage command action scheduled to fire after `INT3`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 enum SecondStage {
+    #[default]
     GetId,
     Pause,
     Stop,
@@ -148,6 +149,73 @@ enum DriveMode {
     Idle,
     Reading,
     Playing { speed_step: i32 },
+}
+
+forge_state::state_enum!(CdRegion { NtscU, Pal, NtscJ });
+forge_state::state_struct!(QueuedResponse { irq, bytes });
+
+impl forge_state::Stateful for SecondStage {
+    fn state(&mut self, io: &mut forge_state::StateIo) {
+        let mut tag = match self {
+            Self::GetId => 0u8,
+            Self::Pause => 1,
+            Self::Stop => 2,
+            Self::Init => 3,
+            Self::MotorOn => 4,
+            Self::SeekL(_) => 5,
+            Self::SeekP(_) => 6,
+            Self::ReadToc => 7,
+            Self::SetSession(_) => 8,
+        };
+        io.io(&mut tag);
+        if io.loading() {
+            *self = match tag {
+                0 => Self::GetId,
+                1 => Self::Pause,
+                2 => Self::Stop,
+                3 => Self::Init,
+                4 => Self::MotorOn,
+                5 => Self::SeekL(0),
+                6 => Self::SeekP(0),
+                7 => Self::ReadToc,
+                8 => Self::SetSession(0),
+                _ => {
+                    io.fail("invalid CD-ROM second-stage command");
+                    return;
+                }
+            };
+        }
+        match self {
+            Self::SeekL(lba) | Self::SeekP(lba) => io.io(lba),
+            Self::SetSession(s) => io.io(s),
+            _ => {}
+        }
+    }
+}
+
+impl forge_state::Stateful for DriveMode {
+    fn state(&mut self, io: &mut forge_state::StateIo) {
+        let mut tag = match self {
+            Self::Idle => 0u8,
+            Self::Reading => 1,
+            Self::Playing { .. } => 2,
+        };
+        io.io(&mut tag);
+        if io.loading() {
+            *self = match tag {
+                0 => Self::Idle,
+                1 => Self::Reading,
+                2 => Self::Playing { speed_step: 1 },
+                _ => {
+                    io.fail("invalid CD-ROM drive mode");
+                    return;
+                }
+            };
+        }
+        if let Self::Playing { speed_step } = self {
+            io.io(speed_step);
+        }
+    }
 }
 
 /// PlayStation CXD1815Q CD-ROM controller state (`0x1F80_1800..=0x1F80_1803`).
@@ -218,6 +286,58 @@ pub struct Cdrom {
     xa: XaDecoder,
     audio_out: Vec<(i16, i16)>,
 }
+
+forge_state::state_struct!(Cdrom {
+    region,
+    shell_open,
+    shell_was_open,
+    index,
+    hintmsk,
+    hintsts,
+    hchpctl,
+    adpctl,
+    soundmap_ci,
+    soundmap_buf,
+    atv_pending,
+    atv_active,
+    param_fifo,
+    result_fifo,
+    result_len,
+    result_pos,
+    pending_sector,
+    has_pending_sector,
+    data_fifo,
+    data_len,
+    data_pos,
+    mode,
+    effective_whole_sector,
+    filter_file,
+    filter_channel,
+    muted,
+    motor_on,
+    seeking,
+    drive_mode,
+    xa_playing,
+    current_lba,
+    setloc_lba,
+    setloc_pending,
+    play_track,
+    last_header,
+    has_last_header,
+    report_peak_right,
+    current_cycle,
+    pending_cmd,
+    cmd_due_cycle,
+    second_stage,
+    second_due_cycle,
+    sector_due_cycle,
+    promote_due_cycle,
+    response_queue,
+    irq_line,
+    irq_requested,
+    xa,
+    audio_out,
+} skip { disc });
 
 impl std::fmt::Debug for Cdrom {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -134,3 +134,6 @@ impl ICache {
         }
     }
 }
+
+forge_state::state_struct!(CacheLine { tag, valid, words });
+forge_state::state_struct!(ICache { lines, control });

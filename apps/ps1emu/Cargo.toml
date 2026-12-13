@@ -1,0 +1,32 @@
+[package]
+name = "ps1emu"
+description = "ps1emu's standalone mode: Sony PlayStation (PS1) emulator."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["activity", "autofire", "overscan", "ntsc"]
+# Android's entry point (`android_main`), for this app's own APK. A front end that links several
+# cores into one library has its own, and turns this off (`default-features = false`).
+activity = []
+# Default-built optional extras (each is zero-cost when set to Off).
+autofire = ["dep:forge-extra-autofire"]
+overscan = ["dep:forge-extra-overscan"]
+ntsc = ["dep:forge-extra-ntsc"]
+
+[dependencies]
+forge-app.workspace = true
+forge-disc.workspace = true
+forge-extra-autofire = { workspace = true, optional = true }
+forge-extra-ntsc = { workspace = true, optional = true }
+forge-extra-overscan = { workspace = true, optional = true }
+ps1-cdrom = { path = "../../crates/ps1-cdrom" }
+ps1emu-core = { path = "../../crates/ps1emu-core" }

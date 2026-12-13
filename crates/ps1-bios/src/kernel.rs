@@ -61,22 +61,105 @@ enum ExcPhase {
 }
 
 /// An open file descriptor backed by either `cdrom:` or `bu00:`/`bu10:`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 enum OpenFile {
+    #[default]
     Closed,
     Tty,
-    Cdrom { lba: u32, size: u32, pos: u32 },
-    MemCard { port: usize, start_block: usize, size: u32, pos: u32 },
+    Cdrom {
+        lba: u32,
+        size: u32,
+        pos: u32,
+    },
+    MemCard {
+        port: usize,
+        start_block: usize,
+        size: u32,
+        pos: u32,
+    },
 }
 
 /// Directory entry discovered by ISO-9660 or memory card enumeration.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct DirEntry {
     name: String,
     lba: u32,
     size: u32,
     is_dir: bool,
 }
+
+impl forge_state::Stateful for ExcPhase {
+    fn state(&mut self, io: &mut forge_state::StateIo) {
+        let mut tag = match self {
+            Self::Done => 0u8,
+            Self::SysIntCheck { .. } => 1,
+            Self::SysIntAfterCheck { .. } => 2,
+            Self::BuiltInIrqs => 3,
+            Self::EventCallbacks => 4,
+        };
+        io.io(&mut tag);
+        if io.loading() {
+            *self = match tag {
+                0 => Self::Done,
+                1 => Self::SysIntCheck { prio: 0, node: 0 },
+                2 => Self::SysIntAfterCheck { prio: 0, node: 0 },
+                3 => Self::BuiltInIrqs,
+                4 => Self::EventCallbacks,
+                _ => {
+                    io.fail("invalid BIOS exception phase");
+                    return;
+                }
+            };
+        }
+        match self {
+            Self::SysIntCheck { prio, node } | Self::SysIntAfterCheck { prio, node } => {
+                io.io(prio);
+                io.io(node);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl forge_state::Stateful for OpenFile {
+    fn state(&mut self, io: &mut forge_state::StateIo) {
+        let mut tag = match self {
+            Self::Closed => 0u8,
+            Self::Tty => 1,
+            Self::Cdrom { .. } => 2,
+            Self::MemCard { .. } => 3,
+        };
+        io.io(&mut tag);
+        if io.loading() {
+            *self = match tag {
+                0 => Self::Closed,
+                1 => Self::Tty,
+                2 => Self::Cdrom { lba: 0, size: 0, pos: 0 },
+                3 => Self::MemCard { port: 0, start_block: 0, size: 0, pos: 0 },
+                _ => {
+                    io.fail("invalid BIOS open file descriptor");
+                    return;
+                }
+            };
+        }
+        match self {
+            Self::Closed | Self::Tty => {}
+            Self::Cdrom { lba, size, pos } => {
+                io.io(lba);
+                io.io(size);
+                io.io(pos);
+            }
+            Self::MemCard { port, start_block, size, pos } => {
+                io.io(port);
+                io.io(start_block);
+                io.io(size);
+                io.io(pos);
+            }
+        }
+    }
+}
+
+forge_state::state_struct!(DirEntry { name, lba, size, is_dir });
 
 /// Complete PlayStation kernel state owned by [`crate::Bios`].
 #[derive(Clone, Debug)]
@@ -133,6 +216,36 @@ pub struct KernelState {
     /// Recent diagnostic log lines (capped to 40 entries).
     pub diag_log: Vec<String>,
 }
+
+forge_state::state_struct!(KernelState {
+    num_tcb,
+    num_evcb,
+    stack_top,
+    hook_entry_int,
+    exc_phase,
+    pending_callbacks,
+    waiting_event,
+    exec_stack,
+    rcnt_auto_clear,
+    pad_auto_clear,
+    vblank_counter,
+    pad_started,
+    pad_buf,
+    pad_size,
+    outdated_pad_dest,
+    card_started,
+    card_last_chan,
+    heap_base,
+    heap_end,
+    heap_cursor,
+    rand_seed,
+    strtok_cursor,
+    last_error,
+    files,
+    dir_entries,
+    dir_cursor,
+    cwd,
+} skip { a0_counts, b0_counts, c0_counts, exc_counts, diag_log });
 
 impl Default for KernelState {
     fn default() -> Self {

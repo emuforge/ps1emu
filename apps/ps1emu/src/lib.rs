@@ -1,0 +1,651 @@
+//! ps1emu's standalone mode. The app is forge's: this describes the Sony PlayStation (PS1)
+//! and joins the core to it.
+#![deny(unsafe_code)]
+
+use forge_app::screen::Screen;
+use forge_app::standalone::{
+    Axis, Button, Console, Core, Emulator, Input, Memory, Opens, PLAYERS, Setting, Start, Values,
+};
+#[cfg(feature = "autofire")]
+use forge_extra_autofire::{Autofire, TurboRate};
+#[cfg(feature = "ntsc")]
+use forge_extra_ntsc::{NtscFilter, NtscMode};
+#[cfg(feature = "overscan")]
+use forge_extra_overscan::OverscanPreset;
+use ps1_cdrom::CdRegion;
+use ps1emu_core::{
+    ControllerKind, MAIN_RAM_BYTES, PowerOn, Region, System, buttons, detect_disc_region,
+    disc_id_data,
+};
+
+const fn btn(name: &'static str, pad: &'static str) -> Button {
+    Button { name, pad }
+}
+
+/// All 16 PlayStation DualShock / Digital Pad buttons.
+static BUTTONS: [Button; 16] = [
+    btn("up", "up"),
+    btn("down", "down"),
+    btn("left", "left"),
+    btn("right", "right"),
+    btn("cross", "south"),
+    btn("circle", "east"),
+    btn("square", "west"),
+    btn("triangle", "north"),
+    btn("l1", "l1"),
+    btn("r1", "r1"),
+    btn("l2", "l2"),
+    btn("r2", "r2"),
+    btn("l3", "l3"),
+    btn("r3", "r3"),
+    btn("select", "select"),
+    btn("start", "start"),
+];
+
+const BUTTON_BITS: [u16; 16] = [
+    buttons::UP,
+    buttons::DOWN,
+    buttons::LEFT,
+    buttons::RIGHT,
+    buttons::CROSS,
+    buttons::CIRCLE,
+    buttons::SQUARE,
+    buttons::TRIANGLE,
+    buttons::L1,
+    buttons::R1,
+    buttons::L2,
+    buttons::R2,
+    buttons::L3,
+    buttons::R3,
+    buttons::SELECT,
+    buttons::START,
+];
+
+/// DualShock left and right analog stick axes.
+static AXES: [Axis; 4] = [
+    Axis { names: ["left_x_left", "left_x_right"], pad: "left_x", keys: i16::MAX },
+    Axis { names: ["left_y_down", "left_y_up"], pad: "left_y", keys: i16::MAX },
+    Axis { names: ["right_x_left", "right_x_right"], pad: "right_x", keys: i16::MAX },
+    Axis { names: ["right_y_down", "right_y_up"], pad: "right_y", keys: i16::MAX },
+];
+
+/// Memory regions exposed to tools and scripts.
+static MEMORY: [Memory; 1] =
+    [Memory { name: "ram", size: MAIN_RAM_BYTES as u64, about: "2 MiB Main RAM" }];
+
+const PORT1_DEVICES: Values = Values::Choice(&["DualShock (Analog)", "Digital Pad", "None"]);
+const PORT2_DEVICES: Values = Values::Choice(&["None", "DualShock (Analog)", "Digital Pad"]);
+
+const fn setting(
+    name: &'static str,
+    label: &'static str,
+    values: Values,
+    default: i32,
+    at_reset: bool,
+    on_controls: bool,
+) -> Setting {
+    Setting { name, label, values, default, at_reset, on_controls, excludes: "", per_game: false }
+}
+
+/// Flat settings list ordered from common player options to video and controller options.
+static SETTINGS: &[Setting] = &[
+    setting(
+        "region",
+        "Region",
+        Values::Choice(&["Auto", "NTSC (60 Hz)", "PAL (50 Hz)"]),
+        0,
+        true,
+        false,
+    ),
+    setting("port_1", "Port 1", PORT1_DEVICES, 0, false, true),
+    setting("port_2", "Port 2", PORT2_DEVICES, 0, false, true),
+    setting(
+        "analog_mode",
+        "Analog mode",
+        Values::Choice(&["Auto (Game)", "Force Analog", "Force Digital"]),
+        0,
+        false,
+        true,
+    ),
+    #[cfg(feature = "autofire")]
+    setting("turbo_cross", "Turbo Cross", Values::Choice(&TurboRate::CHOICES), 0, false, true),
+    #[cfg(feature = "autofire")]
+    setting("turbo_circle", "Turbo Circle", Values::Choice(&TurboRate::CHOICES), 0, false, true),
+    #[cfg(feature = "overscan")]
+    setting(
+        "overscan",
+        "Overscan",
+        Values::Choice(forge_extra_overscan::STANDARD_CHOICES),
+        0,
+        false,
+        false,
+    ),
+    #[cfg(feature = "ntsc")]
+    setting(
+        "ntsc_blend",
+        "NTSC / Composite blend",
+        Values::Choice(forge_extra_ntsc::BLEED_CHOICES),
+        0,
+        false,
+        false,
+    ),
+];
+
+fn setting_index(name: &str) -> Option<usize> {
+    SETTINGS.iter().position(|s| s.name == name)
+}
+
+fn setting_value(settings: &[i32], name: &str) -> i32 {
+    setting_index(name)
+        .map(|i| settings.get(i).copied().unwrap_or(SETTINGS[i].default))
+        .unwrap_or(0)
+}
+
+/// What forge-app runs.
+pub static EMULATOR: Emulator = Emulator {
+    name: "ps1emu",
+    version: env!("CARGO_PKG_VERSION"),
+    commit: option_env!("EMUFORGE_BUILD_COMMIT"),
+    files: &["exe"],
+    buttons: &BUTTONS,
+    own_screen: false,
+    settings: SETTINGS,
+    help: "\
+Gamepad: D-pad / Left & Right sticks, Cross (south), Circle (east), Square (west),
+Triangle (north), L1/R1/L2/R2, L3/R3, Select, Start",
+    load: |game, start| Ok(Box::new(Game::load_exe(game, start)?)),
+};
+
+fn region_from_name(name: &str) -> Option<Region> {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("(europe)") || lower.contains("(e)") || lower.contains("(pal)") {
+        Some(Region::Pal)
+    } else if lower.contains("(usa)")
+        || lower.contains("(u)")
+        || lower.contains("(japan)")
+        || lower.contains("(j)")
+    {
+        Some(Region::Ntsc)
+    } else {
+        None
+    }
+}
+
+fn port1_kind(choice: i32) -> ControllerKind {
+    match choice {
+        1 => ControllerKind::Digital,
+        2 => ControllerKind::None,
+        _ => ControllerKind::DualShock,
+    }
+}
+
+fn port2_kind(choice: i32) -> ControllerKind {
+    match choice {
+        1 => ControllerKind::DualShock,
+        2 => ControllerKind::Digital,
+        _ => ControllerKind::None,
+    }
+}
+
+/// Convert a signed `forge-app` X axis (`-32767..=32767`, right > 0) to PS1 DualShock byte
+/// (`0x00` left, `0x80` center, `0xFF` right).
+#[inline]
+fn axis_x_to_ps1(v: i16) -> u8 {
+    (128 + (i32::from(v) * 128) / 32_767).clamp(0, 255) as u8
+}
+
+/// Convert a signed `forge-app` Y axis (`-32767..=32767`, up > 0) to PS1 DualShock byte
+/// (`0x00` up, `0x80` center, `0xFF` down).
+#[inline]
+fn axis_y_to_ps1(v: i16) -> u8 {
+    (128 - (i32::from(v) * 128) / 32_767).clamp(0, 255) as u8
+}
+
+struct Game {
+    system: System,
+    id_data: Vec<u8>,
+    is_disc: bool,
+    exe_backup: Option<Vec<u8>>,
+    port_kinds: [ControllerKind; 2],
+    analog_override: i32,
+    rumble_enabled: bool,
+    frame_buf: Vec<u8>,
+    #[cfg(feature = "overscan")]
+    overscan: OverscanPreset,
+    #[cfg(feature = "overscan")]
+    crop_buf: Vec<u8>,
+    #[cfg(feature = "ntsc")]
+    ntsc_mode: NtscMode,
+    #[cfg(feature = "ntsc")]
+    ntsc_filter: NtscFilter,
+    #[cfg(feature = "autofire")]
+    turbo_cross: TurboRate,
+    #[cfg(feature = "autofire")]
+    turbo_circle: TurboRate,
+    #[cfg(feature = "autofire")]
+    autofire: [Autofire; PLAYERS],
+}
+
+impl Game {
+    fn init_common(
+        mut system: System,
+        id_data: Vec<u8>,
+        is_disc: bool,
+        exe_backup: Option<Vec<u8>>,
+        start: &Start,
+    ) -> Result<Self, String> {
+        for port in 0..2 {
+            if let Some(card) = start.card(port)? {
+                system.load_memcard(port, &card);
+            }
+        }
+        let settings = start.settings();
+        let port_kinds = [
+            port1_kind(setting_value(settings, "port_1")),
+            port2_kind(setting_value(settings, "port_2")),
+        ];
+        system.set_controller_kind(0, port_kinds[0]);
+        system.set_controller_kind(1, port_kinds[1]);
+
+        let mut game = Self {
+            system,
+            id_data,
+            is_disc,
+            exe_backup,
+            port_kinds,
+            analog_override: 0,
+            rumble_enabled: true,
+            frame_buf: Vec::with_capacity(640 * 480 * 4),
+            #[cfg(feature = "overscan")]
+            overscan: OverscanPreset::Off,
+            #[cfg(feature = "overscan")]
+            crop_buf: Vec::new(),
+            #[cfg(feature = "ntsc")]
+            ntsc_mode: NtscMode::Off,
+            #[cfg(feature = "ntsc")]
+            ntsc_filter: NtscFilter::new(),
+            #[cfg(feature = "autofire")]
+            turbo_cross: TurboRate::Off,
+            #[cfg(feature = "autofire")]
+            turbo_circle: TurboRate::Off,
+            #[cfg(feature = "autofire")]
+            autofire: [Autofire::new(); PLAYERS],
+        };
+        for (idx, s) in SETTINGS.iter().enumerate() {
+            if !s.at_reset {
+                let value = settings.get(idx).copied().unwrap_or(s.default);
+                game.set(idx, value);
+            }
+        }
+        Ok(game)
+    }
+
+    fn resolve_region(settings: &[i32], name: Option<&str>, disc_region: Option<Region>) -> Region {
+        match setting_value(settings, "region") {
+            1 => Region::Ntsc,
+            2 => Region::Pal,
+            _ => disc_region.or_else(|| name.and_then(region_from_name)).unwrap_or(Region::Ntsc),
+        }
+    }
+
+    fn load_disc(mut disc: forge_disc::Disc, start: &Start) -> Result<Box<dyn Console>, String> {
+        let id_data = disc_id_data(&mut disc);
+        let disc_region = detect_disc_region(&mut disc);
+        let region = Self::resolve_region(start.settings(), start.game_name(), disc_region);
+
+        let mut system = System::new(region, PowerOn::default());
+        system.bus.cdrom.set_region(match region {
+            Region::Ntsc => CdRegion::NtscU,
+            Region::Pal => CdRegion::Pal,
+        });
+        system.insert_disc(disc);
+        Ok(Box::new(Self::init_common(system, id_data, true, None, start)?))
+    }
+
+    fn load_exe(game: &[u8], start: &Start) -> Result<Self, String> {
+        let region = Self::resolve_region(start.settings(), start.game_name(), None);
+        let mut system = System::new(region, PowerOn::default());
+        system.load_psx_exe(game)?;
+        Self::init_common(system, game.to_vec(), false, Some(game.to_vec()), start)
+    }
+
+    fn active_low_buttons(bits: u32) -> u16 {
+        let mut pressed = 0u16;
+        for (i, &mask) in BUTTON_BITS.iter().enumerate() {
+            if (bits & (1u32 << i)) != 0 {
+                pressed |= mask;
+            }
+        }
+        !pressed
+    }
+
+    fn video_postprocess_active(&self) -> bool {
+        #[cfg(feature = "ntsc")]
+        if !self.ntsc_mode.is_off() {
+            return true;
+        }
+        #[cfg(feature = "overscan")]
+        if !self.overscan.is_off() {
+            return true;
+        }
+        false
+    }
+}
+
+impl Console for Game {
+    fn data(&self) -> Vec<u8> {
+        self.id_data.clone()
+    }
+
+    fn about(&self) -> (&'static str, String) {
+        let region = match self.system.bus.region {
+            Region::Ntsc => "NTSC 60 Hz",
+            Region::Pal => "PAL 50 Hz",
+        };
+        let media = if self.is_disc { "CD-ROM" } else { "PS-X EXE" };
+        ("System", format!("PlayStation ({region}, {media})"))
+    }
+
+    fn axes(&self) -> &'static [Axis] {
+        &AXES
+    }
+
+    fn rumbles(&self) -> bool {
+        true
+    }
+
+    fn set_rumble(&mut self, on: bool) {
+        self.rumble_enabled = on;
+    }
+
+    fn motors(&self, player: usize) -> [f32; 2] {
+        if !self.rumble_enabled {
+            return [0.0, 0.0];
+        }
+        self.system.rumble_motors(player)
+    }
+
+    fn step(&mut self, input: &[Input; PLAYERS]) -> Result<(), String> {
+        for (port, src) in input.iter().take(2).enumerate() {
+            let mut btn_bits = src.buttons;
+            #[cfg(feature = "autofire")]
+            if !self.turbo_cross.is_off() || !self.turbo_circle.is_off() {
+                // Cross is bit 4, Circle is bit 5 in BUTTONS.
+                let rates = [(1u32 << 4, self.turbo_cross), (1u32 << 5, self.turbo_circle)];
+                btn_bits = self.autofire[port].apply_per_button(btn_bits, &rates);
+            }
+
+            let active_low = Self::active_low_buttons(btn_bits);
+            // Input::axes order: [left_x, left_y, right_x, right_y].
+            // PS1 DualShock wire order: [right_x, right_y, left_x, left_y].
+            let axes = [
+                axis_x_to_ps1(src.axes[2]),
+                axis_y_to_ps1(src.axes[3]),
+                axis_x_to_ps1(src.axes[0]),
+                axis_y_to_ps1(src.axes[1]),
+            ];
+            self.system.set_controller_state(port, active_low, axes);
+            match self.analog_override {
+                1 => self.system.set_analog_mode(port, true),
+                2 => self.system.set_analog_mode(port, false),
+                _ => {}
+            }
+        }
+
+        self.system.step_frame();
+        Ok(())
+    }
+
+    fn reset(&mut self) -> bool {
+        if let Some(exe) = self.exe_backup.clone() {
+            let _ = self.system.load_psx_exe(&exe);
+        } else {
+            self.system.reset();
+        }
+        self.system.set_controller_kind(0, self.port_kinds[0]);
+        self.system.set_controller_kind(1, self.port_kinds[1]);
+        #[cfg(feature = "autofire")]
+        for af in &mut self.autofire {
+            af.reset();
+        }
+        true
+    }
+
+    fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
+        let (w, h) = self.system.read_display_rgba(&mut self.frame_buf);
+
+        if !self.video_postprocess_active() {
+            let dst = screen.pixels(w as u32, h as u32);
+            dst.copy_from_slice(&self.frame_buf);
+            return Ok(());
+        }
+
+        #[cfg(feature = "ntsc")]
+        if !self.ntsc_mode.is_off() {
+            self.ntsc_filter.apply_rgba(&mut self.frame_buf, w, h, self.ntsc_mode);
+        }
+
+        #[cfg(feature = "overscan")]
+        if !self.overscan.is_off() {
+            let crop = self.overscan.crop_for_dimensions(w, h);
+            if !crop.is_empty() {
+                let (cw, ch) = forge_extra_overscan::crop_rgba(
+                    &self.frame_buf,
+                    w,
+                    h,
+                    crop,
+                    &mut self.crop_buf,
+                );
+                let dst = screen.pixels(cw as u32, ch as u32);
+                dst.copy_from_slice(&self.crop_buf);
+                return Ok(());
+            }
+        }
+
+        let dst = screen.pixels(w as u32, h as u32);
+        dst.copy_from_slice(&self.frame_buf);
+        Ok(())
+    }
+
+    fn square(&self) -> f64 {
+        4.0 / 3.0
+    }
+
+    fn sound(&self) -> &[i16] {
+        self.system.audio()
+    }
+
+    fn sound_rate(&self) -> f64 {
+        self.system.sound_rate()
+    }
+
+    fn frame_rate(&self) -> f64 {
+        self.system.frame_rate()
+    }
+
+    fn set(&mut self, setting: usize, value: i32) {
+        let Some(info) = SETTINGS.get(setting) else {
+            return;
+        };
+        match info.name {
+            "port_1" => {
+                self.port_kinds[0] = port1_kind(value);
+                self.system.set_controller_kind(0, self.port_kinds[0]);
+            }
+            "port_2" => {
+                self.port_kinds[1] = port2_kind(value);
+                self.system.set_controller_kind(1, self.port_kinds[1]);
+            }
+            "analog_mode" => {
+                self.analog_override = value;
+                match value {
+                    1 => {
+                        self.system.set_analog_mode(0, true);
+                        self.system.set_analog_mode(1, true);
+                    }
+                    2 => {
+                        self.system.set_analog_mode(0, false);
+                        self.system.set_analog_mode(1, false);
+                    }
+                    _ => {}
+                }
+            }
+            #[cfg(feature = "autofire")]
+            "turbo_cross" => {
+                self.turbo_cross = TurboRate::from_index(usize::try_from(value).unwrap_or(0));
+                if self.turbo_cross.is_off() && self.turbo_circle.is_off() {
+                    for af in &mut self.autofire {
+                        af.reset();
+                    }
+                }
+            }
+            #[cfg(feature = "autofire")]
+            "turbo_circle" => {
+                self.turbo_circle = TurboRate::from_index(usize::try_from(value).unwrap_or(0));
+                if self.turbo_cross.is_off() && self.turbo_circle.is_off() {
+                    for af in &mut self.autofire {
+                        af.reset();
+                    }
+                }
+            }
+            #[cfg(feature = "overscan")]
+            "overscan" => {
+                self.overscan =
+                    OverscanPreset::from_standard_index(usize::try_from(value).unwrap_or(0));
+            }
+            #[cfg(feature = "ntsc")]
+            "ntsc_blend" => {
+                self.ntsc_mode = NtscMode::from_bleed_index(usize::try_from(value).unwrap_or(0));
+                if self.ntsc_mode.is_off() {
+                    self.ntsc_filter.reset();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn save_state(&mut self) -> Vec<u8> {
+        self.system.save_state()
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
+        let res = self.system.load_state(state);
+        #[cfg(feature = "autofire")]
+        if res.is_ok() {
+            for af in &mut self.autofire {
+                af.reset();
+            }
+        }
+        res
+    }
+
+    fn battery(&self) -> Option<&[u8]> {
+        None
+    }
+
+    fn card(&self, port: usize) -> Option<&[u8]> {
+        self.system.memcard_bytes(port)
+    }
+
+    fn memory(&self) -> &'static [Memory] {
+        &MEMORY
+    }
+
+    fn read_memory(&mut self, region: usize, at: u64, into: &mut [u8]) -> Result<(), String> {
+        if region != 0 {
+            return Err("unknown memory region".into());
+        }
+        let ram = self.system.ram();
+        let start = usize::try_from(at).map_err(|_| "address out of range")?;
+        let end = start.checked_add(into.len()).ok_or("address out of range")?;
+        let slice = ram.get(start..end).ok_or("read runs past 2 MiB Main RAM")?;
+        into.copy_from_slice(slice);
+        Ok(())
+    }
+
+    fn write_memory(&mut self, region: usize, at: u64, from: &[u8]) -> Result<(), String> {
+        if region != 0 {
+            return Err("unknown memory region".into());
+        }
+        let ram = self.system.ram_mut();
+        let start = usize::try_from(at).map_err(|_| "address out of range")?;
+        let end = start.checked_add(from.len()).ok_or("address out of range")?;
+        let slice = ram.get_mut(start..end).ok_or("write runs past 2 MiB Main RAM")?;
+        slice.copy_from_slice(from);
+        Ok(())
+    }
+
+    fn system_ram(&mut self) -> Option<&mut [u8]> {
+        Some(self.system.ram_mut())
+    }
+}
+
+/// The core as a front end takes it: PS-X EXEs are read whole, and discs are opened.
+pub static CORE: Core = Core { emulator: &EMULATOR, opens: Opens::Discs(Game::load_disc) };
+
+/// Desktop metadata (desktop entry; icon added once logo is chosen).
+pub const DESKTOP: forge_app::desktop::App = forge_app::desktop::App {
+    id: "ps1emu",
+    icon: None,
+    entry: Some(include_str!("../../../packaging/linux/ps1emu.desktop")),
+};
+
+/// Desktop standalone entry point.
+#[cfg(not(target_os = "android"))]
+pub fn main() -> std::process::ExitCode {
+    forge_app::desktop::set(DESKTOP);
+    forge_app::standalone::main_with_discs(&EMULATOR, Game::load_disc)
+}
+
+/// Android entry point.
+#[cfg(all(target_os = "android", feature = "activity"))]
+#[allow(unsafe_code, reason = "the activity finds the app by this name")]
+#[unsafe(no_mangle)]
+fn android_main(app: forge_app::standalone::AndroidApp) {
+    forge_app::standalone::android_main_with_discs(&EMULATOR, Game::load_disc, app);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn default_values() -> Vec<i32> {
+        SETTINGS.iter().map(|s| s.default).collect()
+    }
+
+    fn minimal_psx_exe() -> Vec<u8> {
+        let mut exe = vec![0u8; 2048 + 16];
+        exe[0..8].copy_from_slice(b"PS-X EXE");
+        // initial_pc = 0x8001_0000, load_addr = 0x8001_0000, file_size = 16
+        exe[0x10..0x14].copy_from_slice(&0x8001_0000u32.to_le_bytes());
+        exe[0x18..0x1C].copy_from_slice(&0x8001_0000u32.to_le_bytes());
+        exe[0x1C..0x20].copy_from_slice(&16u32.to_le_bytes());
+        // beq $0, $0, -4 (self-loop) + nop
+        exe[2048..2052].copy_from_slice(&0x1000_FFFFu32.to_le_bytes());
+        exe
+    }
+
+    #[test]
+    fn defaults_are_zero_and_exe_loads_with_2mb_system_ram() {
+        for s in SETTINGS {
+            match s.values {
+                Values::Range(_, _, _, _) => assert_eq!(s.default, 100, "{}", s.name),
+                _ => assert_eq!(s.default, 0, "{}", s.name),
+            }
+        }
+        let mut game = Game::load_exe(&minimal_psx_exe(), &Start::for_tests(&default_values()))
+            .expect("loads");
+        assert_eq!(game.system_ram().unwrap().len(), MAIN_RAM_BYTES);
+        assert!(!game.video_postprocess_active());
+
+        let mut input = [Input::default(); PLAYERS];
+        input[0].buttons = 1 << 4; // Cross
+        input[0].axes = [i16::MAX, i16::MAX, -i16::MAX, -i16::MAX];
+        game.step(&input).expect("step");
+
+        let c = &game.system.bus.sio0.controllers[0];
+        assert_eq!(c.buttons & buttons::CROSS, 0);
+        // Left stick (+X right, +Y up) -> (0xFF, 0x00); Right stick (-X left, -Y down) -> (0x00, 0xFF).
+        assert_eq!(c.axes, [0x00, 0xFF, 0xFF, 0x00]);
+    }
+}

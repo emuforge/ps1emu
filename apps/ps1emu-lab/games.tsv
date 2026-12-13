@@ -1,0 +1,3 @@
+# The releases that the lab runs (forge-sweep's games.rs has the format).
+# PlayStation disc IDs are the lowercase SHA-1 of the disc TOC + first 20 data track sectors.
+# Retail licensed PlayStation releases only (guides/rules.md).

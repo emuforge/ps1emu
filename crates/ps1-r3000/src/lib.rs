@@ -159,6 +159,21 @@ pub struct Cpu {
     pub cycles: u64,
 }
 
+forge_state::state_struct!(Cpu {
+    regs,
+    pc,
+    next_pc,
+    in_delay_slot,
+    branch_taken,
+    load_delay,
+    hi,
+    lo,
+    mult_div_ready_cycle,
+    cop0,
+    icache,
+    cycles,
+});
+
 impl Default for Cpu {
     fn default() -> Self {
         Self::new()

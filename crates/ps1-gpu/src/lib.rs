@@ -122,6 +122,115 @@ pub struct Gpu {
     interlace_field: bool,
 }
 
+impl forge_state::Stateful for Gp0Mode {
+    fn state(&mut self, io: &mut forge_state::StateIo) {
+        let mut tag = match self {
+            Self::Command => 0u8,
+            Self::CpuToVram { .. } => 1,
+            Self::Polyline { .. } => 2,
+        };
+        io.io(&mut tag);
+        if io.loading() {
+            *self = match tag {
+                0 => Self::Command,
+                1 => {
+                    Self::CpuToVram { dst_x: 0, dst_y: 0, width: 0, height: 0, cur_x: 0, cur_y: 0 }
+                }
+                2 => Self::Polyline {
+                    gouraud: false,
+                    semi_trans: false,
+                    has_prev: false,
+                    expecting_color: false,
+                    pending_color: (0, 0, 0),
+                    prev: Vertex::default(),
+                },
+                _ => {
+                    io.fail("invalid GPU GP0 mode");
+                    return;
+                }
+            };
+        }
+        match self {
+            Self::Command => {}
+            Self::CpuToVram { dst_x, dst_y, width, height, cur_x, cur_y } => {
+                io.io(dst_x);
+                io.io(dst_y);
+                io.io(width);
+                io.io(height);
+                io.io(cur_x);
+                io.io(cur_y);
+            }
+            Self::Polyline {
+                gouraud,
+                semi_trans,
+                has_prev,
+                expecting_color,
+                pending_color,
+                prev,
+            } => {
+                io.io(gouraud);
+                io.io(semi_trans);
+                io.io(has_prev);
+                io.io(expecting_color);
+                io.io(pending_color);
+                io.io(prev);
+            }
+        }
+    }
+}
+
+forge_state::state_struct!(VramRead { active, src_x, src_y, width, height, cur_x, cur_y });
+forge_state::state_struct!(Gpu {
+    vram,
+    gpuread,
+    irq_flag,
+    irq_edge,
+    cmd_buf,
+    cmd_len,
+    cmd_expected,
+    mode,
+    vram_read,
+    tpage_x,
+    tpage_y,
+    semi_trans_mode,
+    tex_depth,
+    dither,
+    draw_to_display,
+    tpage_y2,
+    tex_rect_x_flip,
+    tex_rect_y_flip,
+    texwin_mask_x,
+    texwin_mask_y,
+    texwin_off_x,
+    texwin_off_y,
+    draw_area_x1,
+    draw_area_y1,
+    draw_area_x2,
+    draw_area_y2,
+    draw_offset_x,
+    draw_offset_y,
+    set_mask_bit,
+    check_mask_bit,
+    display_disabled,
+    dma_direction,
+    allow_tex_disable,
+    display_vram_x,
+    display_vram_y,
+    display_horiz_x1,
+    display_horiz_x2,
+    display_vert_y1,
+    display_vert_y2,
+    hres1,
+    hres2,
+    vres_480,
+    pal_mode,
+    rgb24_display,
+    interlace,
+    reverse_flag,
+    odd_line,
+    interlace_field,
+});
+
 impl Default for Gpu {
     fn default() -> Self {
         Self::new()
@@ -869,6 +978,58 @@ impl Gpu {
                     out[d] = r | (r >> 5);
                     out[d + 1] = g | (g >> 5);
                     out[d + 2] = b | (b >> 5);
+                }
+            }
+        }
+
+        (width, height)
+    }
+
+    /// Render the active display region into an `RGBA8888` byte buffer (`width * height * 4`),
+    /// returning `(width, height)`.
+    pub fn read_display_rgba(&self, out: &mut Vec<u8>) -> (usize, usize) {
+        let (width, height) = self.display_resolution();
+        out.resize(width * height * 4, 0);
+        if self.display_disabled {
+            for px in out.as_chunks_mut::<4>().0 {
+                *px = [0, 0, 0, 255];
+            }
+            return (width, height);
+        }
+
+        let base_x = usize::from(self.display_vram_x);
+        let base_y = usize::from(self.display_vram_y);
+
+        if self.rgb24_display {
+            for y in 0..height {
+                let row = ((base_y + y) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                let dst_row = y * width * 4;
+                for x in 0..width {
+                    let byte_off = base_x * 2 + x * 3;
+                    let r = self.vram_byte(row, byte_off);
+                    let g = self.vram_byte(row, byte_off + 1);
+                    let b = self.vram_byte(row, byte_off + 2);
+                    let d = dst_row + x * 4;
+                    out[d] = r;
+                    out[d + 1] = g;
+                    out[d + 2] = b;
+                    out[d + 3] = 255;
+                }
+            }
+        } else {
+            for y in 0..height {
+                let row = ((base_y + y) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                let dst_row = y * width * 4;
+                for x in 0..width {
+                    let px = self.vram[row + ((base_x + x) & (VRAM_WIDTH - 1))];
+                    let r = ((px & 0x1F) << 3) as u8;
+                    let g = (((px >> 5) & 0x1F) << 3) as u8;
+                    let b = (((px >> 10) & 0x1F) << 3) as u8;
+                    let d = dst_row + x * 4;
+                    out[d] = r | (r >> 5);
+                    out[d + 1] = g | (g >> 5);
+                    out[d + 2] = b | (b >> 5);
+                    out[d + 3] = 255;
                 }
             }
         }

@@ -87,6 +87,34 @@ pub struct Gte {
     flag: u32,
 }
 
+forge_state::state_struct!(Gte {
+    v,
+    rgbc,
+    otz,
+    ir,
+    sxy,
+    sz,
+    rgb,
+    res1,
+    mac,
+    lzcs,
+    lzcr,
+    rt,
+    tr,
+    llm,
+    bk,
+    lcm,
+    fc,
+    ofx,
+    ofy,
+    h,
+    dqa,
+    dqb,
+    zsf3,
+    zsf4,
+    flag,
+});
+
 impl Default for Gte {
     fn default() -> Self {
         Self::new()

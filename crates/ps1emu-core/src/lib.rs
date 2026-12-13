@@ -35,6 +35,8 @@ pub enum Region {
     Pal,
 }
 
+forge_state::state_enum!(Region { Ntsc, Pal });
+
 /// Hardware interrupt lines routed to `I_STAT` (`0x1F80_1070`) and `I_MASK` (`0x1F80_1074`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -99,6 +101,8 @@ pub struct PowerOn {
     /// What the console's random numbers, if it has any, start from.
     pub seed: u64,
 }
+
+forge_state::state_struct!(PowerOn { ram_fill, seed });
 
 /// Complete PlayStation hardware instance.
 pub struct System {
@@ -166,6 +170,201 @@ impl System {
     pub fn take_tty(&mut self) -> Vec<u8> {
         core::mem::take(&mut self.bus.kernel.tty)
     }
+
+    /// Exact video frame rate in Hz matching CPU cycles per frame and `44_100 Hz` SPU timing.
+    #[must_use]
+    pub fn frame_rate(&self) -> f64 {
+        let cycles_per_frame = f64::from(self.bus.lines_per_frame())
+            * BusState::cycles_per_line_for(self.bus.region) as f64;
+        f64::from(ps1_r3000::CPU_CLOCK_HZ) / cycles_per_frame
+    }
+
+    /// Output audio sample rate in Hz (`44_100.0`).
+    #[must_use]
+    pub const fn sound_rate(&self) -> f64 {
+        ps1_spu::SAMPLE_RATE_HZ as f64
+    }
+
+    /// Interleaved stereo 16-bit PCM audio samples generated during the last frame.
+    #[must_use]
+    pub fn audio(&self) -> &[i16] {
+        &self.bus.audio_samples
+    }
+
+    /// Render the active display region into `out` as `RGBA8888`, returning `(width, height)`.
+    pub fn read_display_rgba(&self, out: &mut Vec<u8>) -> (usize, usize) {
+        self.bus.gpu.read_display_rgba(out)
+    }
+
+    /// Render the active display region into `out` as `RGB888`, returning `(width, height)`.
+    pub fn read_display_rgb24(&self, out: &mut Vec<u8>) -> (usize, usize) {
+        self.bus.gpu.read_display_rgb24(out)
+    }
+
+    /// Immutable view of 2 MiB Main RAM.
+    #[must_use]
+    pub fn ram(&self) -> &[u8] {
+        self.bus.ram.as_slice()
+    }
+
+    /// Mutable view of 2 MiB Main RAM (for cheats, achievements, and memory tools).
+    #[must_use]
+    pub fn ram_mut(&mut self) -> &mut [u8] {
+        self.bus.ram.as_mut_slice()
+    }
+
+    /// Set the controller hardware type connected to `port` (`0` or `1`).
+    pub fn set_controller_kind(&mut self, port: usize, kind: ControllerKind) {
+        if let Some(ctrl) = self.bus.sio0.controllers.get_mut(port) {
+            ctrl.kind = kind;
+            if kind != ControllerKind::DualShock {
+                ctrl.analog_mode = false;
+                ctrl.config_mode = false;
+                ctrl.small_motor = false;
+                ctrl.large_motor = 0;
+            }
+        }
+    }
+
+    /// Update active-low 16-bit buttons (`0 = pressed`, `1 = released`) and DualShock analog axes
+    /// (`[right_x, right_y, left_x, left_y]`, centered at `0x80`) for `port` (`0` or `1`).
+    pub fn set_controller_state(&mut self, port: usize, buttons: u16, axes: [u8; 4]) {
+        if let Some(ctrl) = self.bus.sio0.controllers.get_mut(port) {
+            ctrl.buttons = buttons;
+            ctrl.axes = axes;
+        }
+    }
+
+    /// Enable or disable DualShock analog mode (red LED) on `port` (`0` or `1`) unless locked.
+    pub fn set_analog_mode(&mut self, port: usize, analog: bool) {
+        if let Some(ctrl) = self.bus.sio0.controllers.get_mut(port)
+            && ctrl.kind == ControllerKind::DualShock
+            && !ctrl.analog_locked
+        {
+            ctrl.analog_mode = analog;
+        }
+    }
+
+    /// Current rumble motor intensities `[strong_low, weak_high]` (`0.0..=1.0`) for `port`.
+    #[must_use]
+    pub fn rumble_motors(&self, port: usize) -> [f32; 2] {
+        let Some(ctrl) = self.bus.sio0.controllers.get(port) else {
+            return [0.0, 0.0];
+        };
+        if ctrl.kind != ControllerKind::DualShock {
+            return [0.0, 0.0];
+        }
+        [f32::from(ctrl.large_motor) / 255.0, if ctrl.small_motor { 1.0 } else { 0.0 }]
+    }
+
+    /// Return the 128 KiB memory card image for `port` (`0` or `1`) if present and written.
+    #[must_use]
+    pub fn memcard_bytes(&self, port: usize) -> Option<&[u8]> {
+        let card = self.bus.sio0.memcards.get(port)?.as_ref()?;
+        if card.dirty { Some(card.data.as_slice()) } else { None }
+    }
+
+    /// Load a saved 128 KiB memory card image into `port` (`0` or `1`).
+    pub fn load_memcard(&mut self, port: usize, bytes: &[u8]) -> bool {
+        let Some(slot) = self.bus.sio0.memcards.get_mut(port) else {
+            return false;
+        };
+        if let Some(mut card) = MemoryCard::from_bytes(bytes) {
+            card.flag &= !0x08;
+            card.dirty = true;
+            *slot = Some(card);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Serialize the complete PlayStation hardware state using `forge-state`.
+    #[must_use]
+    pub fn save_state(&mut self) -> Vec<u8> {
+        let mut io = forge_state::StateIo::save();
+        forge_state::Stateful::state(self, &mut io);
+        io.into_bytes()
+    }
+
+    /// Restore the complete PlayStation hardware state from bytes produced by [`System::save_state`].
+    ///
+    /// Validates the section structure and header before mutating machine state.
+    ///
+    /// # Errors
+    /// Returns an error if the state is malformed, truncated, or for a different version.
+    pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let tags =
+            forge_state::check(bytes).map_err(|e| format!("invalid ps1emu savestate: {e}"))?;
+        if tags != [*b"PS10"] {
+            return Err("savestate is not a ps1emu state".into());
+        }
+        let mut io = forge_state::StateIo::load(bytes.to_vec());
+        forge_state::Stateful::state(self, &mut io);
+        if let Some(err) = io.failed() {
+            return Err(format!("failed to load ps1emu savestate: {err}"));
+        }
+        self.bus.audio_samples.clear();
+        Ok(())
+    }
+}
+
+impl forge_state::Stateful for System {
+    fn state(&mut self, io: &mut forge_state::StateIo) {
+        io.section(*b"PS10", 1, |io, _| {
+            io.io(&mut self.cpu);
+            io.io(&mut self.bus);
+        });
+    }
+}
+
+/// Build canonical identification bytes from a PlayStation CD-ROM's TOC and first 20 sectors
+/// (license, ISO-9660 Primary Volume Descriptor, and root directory) for deterministic SHA-1 IDs
+/// across `.chd`, `.cue`/`.bin`, `.zip`, and renamed CHD images.
+#[must_use]
+pub fn disc_id_data(disc: &mut ps1_cdrom::Disc) -> Vec<u8> {
+    let tracks = disc.tracks();
+    let mut data = Vec::with_capacity(tracks.len() * 14 + 20 * 2048);
+    for t in tracks {
+        let is_audio = u8::from(t.kind == ps1_cdrom::TrackKind::Audio);
+        data.extend([t.number, is_audio]);
+        for pos in [t.pause, t.start, t.end] {
+            data.extend(pos.to_be_bytes());
+        }
+    }
+    let data_start =
+        tracks.iter().find(|t| t.kind == ps1_cdrom::TrackKind::Data).map_or(0, |t| t.start);
+    let mut raw = [0u8; ps1_cdrom::SECTOR];
+    for i in 0..20u32 {
+        if disc.read(data_start + i, &mut raw).is_ok() {
+            // Mode 2 Form 1 user data starts at byte 24; Mode 1 at byte 16.
+            let mode = raw[15];
+            let off = if mode == 2 { 24 } else { 16 };
+            data.extend_from_slice(&raw[off..off + 2048]);
+        }
+    }
+    data
+}
+
+/// Detect NTSC vs PAL from a PlayStation CD-ROM's license sector (`SCEA`/`SCEI` vs `SCEE`).
+#[must_use]
+pub fn detect_disc_region(disc: &mut ps1_cdrom::Disc) -> Option<Region> {
+    let mut raw = [0u8; ps1_cdrom::SECTOR];
+    if disc.read(4, &mut raw).is_ok() {
+        let text = &raw[24..24 + 256];
+        if text.windows(6).any(|w| w.eq_ignore_ascii_case(b"Europe"))
+            || text.windows(4).any(|w| w == b"SCEE")
+        {
+            return Some(Region::Pal);
+        }
+        if text.windows(7).any(|w| w.eq_ignore_ascii_case(b"America"))
+            || text.windows(5).any(|w| w.eq_ignore_ascii_case(b"Japan"))
+            || text.windows(4).any(|w| w == b"SCEA" || w == b"SCEI")
+        {
+            return Some(Region::Ntsc);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -251,5 +450,40 @@ mod tests {
         for i in 0u32..4 {
             assert_eq!(sys.bus.read32(0x0000_3000 + i * 4), 0xCAFE_0000 | i);
         }
+    }
+
+    #[test]
+    fn savestate_roundtrip_is_bit_exact() {
+        let mut a = System::default();
+        a.cpu.set_pc(ps1_bios::rom::IDLE_LOOP_PC);
+        // Dirty RAM, GPU VRAM, and timers so non-zero state is exercised.
+        a.bus.write32(0x0000_4000, 0xDEAD_BEEF);
+        a.bus.gpu.write_gp0(0x0200_00FF);
+        a.bus.gpu.write_gp0((4 << 16) | 8);
+        a.bus.gpu.write_gp0((4 << 16) | 8);
+        a.bus.write32(0x1F80_1128, 200);
+        a.bus.write32(0x1F80_1124, (1 << 3) | (1 << 4));
+        a.step_frame();
+
+        let state = a.save_state();
+        let mut b = System::default();
+        b.load_state(&state).expect("savestate loads");
+
+        for _ in 0..3 {
+            a.step_frame();
+            b.step_frame();
+        }
+
+        assert_eq!(a.cpu.pc, b.cpu.pc);
+        assert_eq!(a.cpu.cycles, b.cpu.cycles);
+        assert_eq!(a.cpu.regs, b.cpu.regs);
+        assert_eq!(a.ram(), b.ram());
+        assert_eq!(a.bus.gpu.vram(), b.bus.gpu.vram());
+        assert_eq!(a.bus.spu.ram(), b.bus.spu.ram());
+        assert_eq!(a.audio(), b.audio());
+
+        // Corrupted or truncated savestates fail without panicking.
+        assert!(b.load_state(&state[..state.len() / 2]).is_err());
+        assert!(b.load_state(b"NOPE0000").is_err());
     }
 }

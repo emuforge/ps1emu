@@ -1,0 +1,21 @@
+[package]
+name = "ps1emu-lab"
+description = "The ps1emu compatibility lab: Sony PlayStation games run unattended."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+forge-app.workspace = true
+forge-disc.workspace = true
+forge-sweep.workspace = true
+ps1-cdrom = { path = "../../crates/ps1-cdrom" }
+ps1emu-core = { path = "../../crates/ps1emu-core" }

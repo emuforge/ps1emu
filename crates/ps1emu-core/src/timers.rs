@@ -363,6 +363,19 @@ pub struct Timers {
     pending_irqs: u16,
 }
 
+forge_state::state_struct!(Timer {
+    index,
+    count,
+    mode,
+    target,
+    last_cycle,
+    sub_cycles,
+    irq_fired_once,
+    paused,
+    sync3_triggered,
+});
+forge_state::state_struct!(Timers { timers, in_hblank, in_vblank, dotclock_div, pending_irqs });
+
 impl Default for Timers {
     fn default() -> Self {
         Self::new()

@@ -90,7 +90,7 @@ pub struct KernelStub {
 }
 
 /// One kernel Event Control Block (EvCB) entry.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct EventEntry {
     /// Event class (e.g. `0xF200_0000` for VBlank / RCnt).
     pub class: u32,
@@ -105,6 +105,16 @@ pub struct EventEntry {
     /// `true` when triggered and not yet consumed.
     pub delivered: bool,
 }
+
+forge_state::state_struct!(EventEntry { class, spec, mode, func, enabled, delivered });
+forge_state::state_struct!(KernelStub {
+    heap_base,
+    heap_size,
+    rng_state,
+    events,
+    hook_entry_int,
+    int_rp,
+} skip { tty });
 
 impl Default for KernelStub {
     fn default() -> Self {

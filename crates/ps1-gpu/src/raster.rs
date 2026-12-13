@@ -29,6 +29,8 @@ pub struct Vertex {
     pub v: i32,
 }
 
+forge_state::state_struct!(Vertex { x, y, r, g, b, u, v });
+
 /// Texture lookup parameters for a textured polygon or rectangle.
 #[derive(Clone, Copy, Debug)]
 pub struct TexParams {

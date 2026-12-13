@@ -89,6 +89,33 @@ pub struct BusState {
     pub power_on: PowerOn,
 }
 
+forge_state::state_struct!(BusState {
+    ram,
+    scratchpad,
+    bios,
+    gte,
+    gpu,
+    spu,
+    cdrom,
+    mdec,
+    dma,
+    sio0,
+    timers,
+    kernel,
+    i_stat,
+    i_mask,
+    mem_ctrl,
+    ram_size,
+    region,
+    current_cycle,
+    scanline,
+    next_scanline_cycle,
+    next_event_cycle,
+    spu_dma_done_cycle,
+    frame_count,
+    power_on,
+} skip { audio_samples });
+
 impl BusState {
     /// Allocate and reset all PlayStation memories and peripherals.
     pub fn new(region: Region, power_on: PowerOn) -> Self {

@@ -93,6 +93,8 @@ pub struct Bios {
     kernel: KernelState,
 }
 
+forge_state::state_struct!(Bios { kernel } skip { rom, traps_enabled });
+
 impl Default for Bios {
     fn default() -> Self {
         Self::new()

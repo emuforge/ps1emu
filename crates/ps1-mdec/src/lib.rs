@@ -69,6 +69,57 @@ pub struct Mdec {
     out_fifo: VecDeque<u32>,
 }
 
+impl forge_state::Stateful for ActiveCmd {
+    fn state(&mut self, io: &mut forge_state::StateIo) {
+        let mut tag = match self {
+            Self::Idle => 0u8,
+            Self::DecodeMacroblock => 1,
+            Self::SetQuantTable { with_color: false } => 2,
+            Self::SetQuantTable { with_color: true } => 3,
+            Self::SetScaleTable => 4,
+        };
+        io.io(&mut tag);
+        if io.loading() {
+            *self = match tag {
+                0 => Self::Idle,
+                1 => Self::DecodeMacroblock,
+                2 => Self::SetQuantTable { with_color: false },
+                3 => Self::SetQuantTable { with_color: true },
+                4 => Self::SetScaleTable,
+                _ => {
+                    io.fail("invalid MDEC active command");
+                    return;
+                }
+            };
+        }
+    }
+}
+
+forge_state::state_struct!(Mdec {
+    cmd,
+    remaining_words,
+    output_depth,
+    output_signed,
+    output_bit15,
+    current_block,
+    enable_dma_in,
+    enable_dma_out,
+    iq_y,
+    iq_uv,
+    scale_table,
+    table_words_received,
+    in_halfwords,
+    rle_block,
+    rle_k,
+    rle_q_scale,
+    rle_in_block,
+    cr_blk,
+    cb_blk,
+    rgb_buf,
+    color_stage,
+    out_fifo,
+});
+
 impl Default for Mdec {
     fn default() -> Self {
         Self::new()

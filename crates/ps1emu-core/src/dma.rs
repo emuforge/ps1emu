@@ -68,6 +68,9 @@ pub struct Dma {
     irq_requested: bool,
 }
 
+forge_state::state_struct!(Channel { madr, bcr, chcr });
+forge_state::state_struct!(Dma { channels, dpcr, dicr, master_irq_flag, irq_requested });
+
 impl Default for Dma {
     fn default() -> Self {
         Self::new()

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ps1emu
+Comment=Sony PlayStation (PS1) emulator
+Exec=ps1emu %f
+Icon=ps1emu
+Terminal=false
+Categories=Game;Emulator;

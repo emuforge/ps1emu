@@ -59,6 +59,8 @@ pub(crate) struct XaDecoder {
     sixstep: u8,
 }
 
+forge_state::state_struct!(XaDecoder { old, older, ring_l, ring_r, ring_pos, sixstep });
+
 impl Default for XaDecoder {
     fn default() -> Self {
         Self::new()

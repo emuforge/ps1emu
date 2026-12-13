@@ -10,6 +10,7 @@ homepage.workspace = true
 publish.workspace = true
 
 [dependencies]
+forge-state.workspace = true
 ps1-bios = { path = "../ps1-bios" }
 ps1-cdrom = { path = "../ps1-cdrom" }
 ps1-gpu = { path = "../ps1-gpu" }
