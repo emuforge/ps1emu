@@ -1144,8 +1144,11 @@ impl Cpu {
         if vaddr == 0xFFFE_0130 {
             return self.icache.control as u8;
         }
-        if phys >= 0x1F80_1000 {
+        if phys < 0x0080_0000 {
+            self.cycles += 4;
+        } else if phys >= 0x1F80_1000 {
             bus.set_cycle(self.cycles);
+            self.cycles += 2;
         }
         bus.read8(phys)
     }
@@ -1168,8 +1171,11 @@ impl Cpu {
         if vaddr == 0xFFFE_0130 {
             return self.icache.control as u16;
         }
-        if phys >= 0x1F80_1000 {
+        if phys < 0x0080_0000 {
+            self.cycles += 4;
+        } else if phys >= 0x1F80_1000 {
             bus.set_cycle(self.cycles);
+            self.cycles += 2;
         }
         bus.read16(phys)
     }
@@ -1192,8 +1198,11 @@ impl Cpu {
         if vaddr == 0xFFFE_0130 {
             return self.icache.control;
         }
-        if phys >= 0x1F80_1000 {
+        if phys < 0x0080_0000 {
+            self.cycles += 4;
+        } else if phys >= 0x1F80_1000 {
             bus.set_cycle(self.cycles);
+            self.cycles += 2;
         }
         bus.read32(phys)
     }
