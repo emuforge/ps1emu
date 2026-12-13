@@ -14,9 +14,14 @@ Every hardware subsystem lives in its own pure-Rust `#![forbid(unsafe_code)]` cr
 | `crates/ps1-spu` | Sound Processing Unit: 512 KiB SPU RAM, 24 ADPCM voices, 4-point Gaussian interpolation, ADSR envelopes, pitch modulation, noise, reverb, and CD/XA mixing |
 | `crates/ps1-cdrom` | CXD1815Q CD-ROM controller state machine, Mode 2 Form 1/2 sectors, XA-ADPCM, CD-DA audio, and position/subchannel reporting |
 | `crates/ps1-mdec` | Macroblock Decoder: RLE decode, dequantization, 2D IDCT, and YCbCr to RGB15/RGB24 conversion |
-| `crates/ps1-bios` | Built-in MPL-2.0 BIOS replacement (512 KiB emitted MIPS R3000A ROM image, RAM kernel tables, Rust service trap handlers, and original bitmap font) |
-| `crates/ps1emu-core` | Top-level `System`: 2 MiB Main RAM, memory control, interrupt controller (`I_STAT`/`I_MASK`), 3 root counter timers, 7 DMA channels, SIO0 (controllers and memory cards), single-horizon event scheduler, and front-end core interface |
-| `apps/ps1emu-dev` | Developer CLI: PS-X EXE sideloader, external CPU/hardware test runner, headless benchmarks, and (later) opt-in `firmware` boundary watcher |
+| `crates/ps1-tables` | Isolated hardware lookup tables (`GAUSS`, `REVERB_FIR`, and `XA_ZIGZAG`) shared by `ps1-spu` and `ps1-cdrom` per the 2026-12-13 owner decision |
+| `crates/ps1-bios` | Built-in MPL-2.0 BIOS replacement (512 KiB emitted MIPS R3000A ROM image, RAM kernel tables, Rust service trap handlers, and original 15x15 bitmap font) |
+| `crates/ps1emu-core` | Top-level `System`: 2 MiB Main RAM, memory control, interrupt controller (`I_STAT`/`I_MASK`), 3 root counter timers, 7 DMA channels, SIO0 (controllers and memory cards), single-horizon event scheduler, and `forge-state` savestates |
+| `apps/ps1emu` | Standalone desktop app on `forge-app` (window/fullscreen, menu overlay, DualShock/Digital mappings and controller SVG, 10 savestate slots, two 128 KiB per-game memory cards, and default-built extras) |
+| `apps/ps1emu-libretro` | Shared library wrapping `ps1emu-core` for libretro (`forge-libretro`) and the emuforge C API (`forge-c`) |
+| `apps/ps1emu-lab` | Automated compatibility sweep runner on `forge-sweep` |
+| `apps/ps1emu-wasm` | Standalone `wasm32-unknown-unknown` WebAssembly core on `forge-wasm` with zero host imports |
+| `apps/ps1emu-dev` | Developer CLI: `info`, `disc-info`, `run-exe`, `boot-disc` (traces, frame/VRAM/WAV dumps, savestate replay), multi-threaded `sweep-compare`, and opt-in `--features firmware` BIOS boundary comparison via `forge-firmware` |
 
 ## Time and the event horizon
 
@@ -44,4 +49,4 @@ To avoid per-instruction catch-up overhead across subsystems:
 
 ## Pictures, sound and savestates
 
-All buffers (2 MiB Main RAM, 1 MiB VRAM, 512 KiB SPU RAM, frame output, audio output) are fixed-size allocations created once at reset so steady-state emulation performs zero heap allocations. Versioned savestates (`forge-state`) and front-end integration (`forge-app`, `forge-libretro`, `forge-wasm`, `forge-c`) will sit on top of `ps1emu-core` once the hardware core runs games.
+All core buffers (2 MiB Main RAM, 1 MiB VRAM, 512 KiB SPU RAM, frame output, audio output) are fixed-size allocations created once at reset so steady-state emulation performs zero heap allocations. Versioned savestates use `forge-state` under section tag `PS10` (version 1), serializing the full `System` (CPU, COP0, GTE, Main RAM, Scratchpad, GPU/VRAM, SPU/SPU RAM, MDEC, CD-ROM, DMA, timers, SIO0 controller state, and BIOS kernel state) while keeping persistent 128 KiB memory card data outside savestates. Front-end adapters (`forge-app`, `forge-libretro`, `forge-c`, `forge-wasm`, and `forge-sweep`) sit on top of `ps1emu-core` in `apps/`.

@@ -10,7 +10,7 @@ that every emuforge core has, and emulates the PlayStation's hardware. **State**
 
 | Feature | State |
 |---|---|
-| One binary with standard wrapping: standalone, `--core`, C API and libretro | done (standalone, C API and libretro); WebAssembly planned |
+| One binary with standard wrapping: standalone, `--core`, C API, libretro, and WebAssembly | done |
 | A game from its file on the command line, and the base's options (`--fullscreen`, `--state`, `--data-dir`, `--log`, `--version`, `--help` and the unattended ones) | done |
 | The menu overlay, from forge: pause, savestates, controls, settings, reset and quit | done |
 | Window and fullscreen, aspect ratio, integer scaling, VSync, frame rate on screen, screenshots | done |

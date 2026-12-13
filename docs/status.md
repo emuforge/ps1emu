@@ -15,18 +15,18 @@ on ps1emu belongs in its compatibility database on emuforge.org, and never here.
 | MDEC (macroblock decoder) | `crates/ps1-mdec` | Implemented; 99.99% exact on `ps1-tests/mdec/{4bit,8bit}`, 100% within 1 LSB on `frame-15bit-dma` |
 | CD-ROM (CXD1815Q) | `crates/ps1-cdrom` | Implemented on `forge-disc` and `ps1-tables`; Mode 2 Form 1/2 data, XA-ADPCM, CD-DA with AutoPause/Report, `INT1` sector pairing, and `.chd`/`.cue`/`.zip`/`.disk1` loading |
 | Hardware data tables | `crates/ps1-tables` | Implemented; `GAUSS`, `REVERB_FIR`, and `XA_ZIGZAG` data tables per the 2026-12-13 owner decision |
-| Built-in BIOS (`ps1-bios`) | `crates/ps1-bios` | Implemented; clean-room 512 KiB ROM + RAM kernel (`A0`/`B0`/`C0`, Priority-0 `SysIntRP`, `SYSCALL`, `HookEntryInt`, Threads, Events, ISO-9660 `cdrom:`, full `bu00:`/`bu10:` memory card filesystem, `Krom2RawAdd` font, PAD/CARD drivers) |
+| Built-in BIOS (`ps1-bios`) | `crates/ps1-bios` | Implemented; original 512 KiB ROM + RAM kernel (`A0`/`B0`/`C0`, Priority-0 `SysIntRP`, `SYSCALL`, `HookEntryInt`, relocated CBT, `DCB` hooks, Threads, Events, ISO-9660 `cdrom:`, full `bu00:`/`bu10:` memory card filesystem, 15x15 `Krom2RawAdd` font, PAD/CARD drivers) |
 | Savestates (`forge-state`) | `crates/ps1emu-core` | Implemented; full bit-exact hardware and BIOS kernel state serialization without overwriting memory cards |
 
 ## The apps
 
 | App | Crate | State |
 |---|---|---|
-| Standalone desktop app | `apps/ps1emu` | Implemented on `forge-app`: window/fullscreen, menu overlay, DualShock/Digital controls, 10 savestate slots, two 128 KiB memory card slots, default-built extras (autofire, overscan, NTSC blend) |
+| Standalone desktop app | `apps/ps1emu` | Implemented on `forge-app`: window/fullscreen, menu overlay, DualShock/Digital controls with `ps1emu-controller.svg`, 10 savestate slots, two 128 KiB memory card slots, default-built extras (autofire, overscan, NTSC blend) |
 | Libretro & C API core | `apps/ps1emu-libretro` | Implemented on `forge-libretro` and `forge-c` |
 | Compatibility lab | `apps/ps1emu-lab` | Implemented on `forge-sweep` |
+| WebAssembly build | `apps/ps1emu-wasm` | Implemented on `forge-wasm`: standalone `wasm32-unknown-unknown` core with zero host imports |
 | Developer CLI | `apps/ps1emu-dev` | Implemented: `info`, `disc-info`, `run-exe`, `boot-disc` (traces, dumps, savestate replay), `sweep-compare`, and opt-in `--features firmware` boundary tools |
-| WebAssembly build | `apps/ps1emu-wasm` | Planned |
 
 ## Commandments not kept yet
 
@@ -35,7 +35,6 @@ and what is missing here. Take a row out when a test shows that it is kept.
 
 | | Missing |
 |---|---|
-| 2 | WebAssembly mode (`apps/ps1emu-wasm`) |
 | 6 | Rewind and fast forward (shared in forge) |
 | 7 | Hardware render scale (2x/4x), antialiasing, anisotropic filtering, and optional PGXP / true-color extras (planned after the exact 1x software release) |
 | 8 | Multi-disc `.m3u` live disc swap and `.sbi` subchannel Q support (shared work in `forge-disc`) |

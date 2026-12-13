@@ -1,13 +1,13 @@
 # PlayStation games, with a BIOS of our own
 
-ps1emu is being written to play PlayStation (PS1) games from their disc images (CUE with BIN, CHD or ZIP), as
-a standalone program, a libretro core and in a web browser. **Nothing runs yet.** [Status](status.md) says what
-works.
+ps1emu plays PlayStation (PS1) games from disc images (CUE with BIN, CHD, ZIP, or `.disk1`/`.disk2`) and PS-X
+executables (`.exe`), as a standalone program, a libretro and C API core, and in a web browser via WebAssembly.
+[Status](status.md) says what works today and what is still planned.
 
 **There is no console BIOS to supply.** Emulators of this console usually ask the player for one. ps1emu has its own,
 written for it ([the BIOS](hw/bios.md)), so that your own game is the only file it needs. The original BIOS is used
-only by the developers, from a dump of their own console, to compare how a game meets it, and no build that is
-published can load it.
+only locally by developers, from a dump of their own console, to observe how games meet the BIOS boundary, and no build
+that is published can load it.
 
 ## Where it comes from
 
@@ -19,8 +19,10 @@ clean room: AI agents write it with a person, and what they learned in their tra
 It rests on the work of people who found out how this console works and wrote it down for everybody. Thank you:
 
 - **Martin "nocash" Korth,** and the maintainers and contributors of **psx-spx**, for the PlayStation specifications that most of the
-  hardware pages will rest on. psx-spx says of itself that it is not a clean-room document, and that part of it came from the console maker's
-  confidential documents. We take only facts from it, and never the lines of kernel code in its kernel chapter.
+  hardware pages rest on. psx-spx says of itself that it is not a clean-room document, and that part of it came from the console maker's
+  confidential documents. We take only facts from it, and never the lines of kernel code in its kernel chapter. Three hardware lookup
+  tables (SPU Gaussian interpolation, SPU reverb resampling, and CD-ROM XA resampling) are isolated in `crates/ps1-tables` by an explicit
+  owner decision (2026-12-13), because no published formula or console measurement gives them exactly.
 - **Jakub Czekanski,** for ps1-tests (MIT), the tests for the console's hardware, and the **authors of SingleStepTests/r3000** (MIT), for the
   one-instruction tests of the processor.
 - **Ecma International,** for the public standards of discs and their file system.
@@ -29,6 +31,15 @@ If somebody is missing or something is wrong, please say so: that comes first.
 
 ## What we added
 
-Nothing yet: there is no code. [Features](features.md) and [the roadmap](../ROADMAP.md) have the plan. Each thing that
-is true is added here, with a link to its page.
+- **Built-in PlayStation BIOS (`ps1-bios`):** our own 512 KiB emitted MIPS R3000A ROM, RAM kernel tables, `A0`/`B0`/`C0`
+  services, threads, events, ISO-9660 `cdrom:` boot, full `bu00:`/`bu10:` memory card filesystem, and an original 15x15
+  bitmap font so discs boot with no proprietary BIOS file ([the BIOS](hw/bios.md)).
+- **Pure-Rust modular hardware core:** separate `#![forbid(unsafe_code)]` crates for the R3000A CPU, GTE, exact 1x
+  software GPU, 24-voice SPU with reverb, MDEC, and CXD1815Q CD-ROM controller, unified by a single-horizon event
+  scheduler and versioned `forge-state` savestates ([architecture](architecture.md)).
+- **Standalone, libretro/C API, and WebAssembly:** desktop app with DualShock/Digital controls, two 128 KiB per-game
+  memory cards, ten savestate slots, and default-built optional extras (overscan, NTSC blend, autofire), alongside a
+  libretro/C API shared library and a zero-import WebAssembly core ([features](features.md), [status](status.md)).
+- **Documented build and verification:** how owner decisions, agent work, hardware test suites, and BIOS boundary
+  observations built the emulator from scratch ([how it was made](how-it-was-made.md)).
 

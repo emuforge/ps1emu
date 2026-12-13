@@ -82,6 +82,79 @@ work together. They all hold here. MUST, SHOULD and MAY are used as in RFC 2119.
   and the app is
   [tested as a player sees it](https://github.com/emuforge/harness/blob/main/guides/playbooks/test-app.md).
 
+## BIOS Sweeping and Diagnostics (`ps1emu-dev`)
+
+`apps/ps1emu-dev` is the primary tool for diagnosing individual discs and running large-library BIOS sweeps. Build it in release mode (`cargo build --release -p ps1emu-dev`).
+
+### Single-disc debugging (`boot-disc`)
+
+Use `boot-disc` to reproduce hangs, black screens, audio issues, or playtest savestate bugs offline:
+
+```sh
+./target/release/ps1emu-dev boot-disc path/to/game.chd \
+  --frames 2400 \
+  --state path/to/slot0.state \
+  --press 400:10:start \
+  --press 700:10:cross \
+  --trace-bios \
+  --trace-hw \
+  --trace-frames \
+  --dump-addr 0x80000100 \
+  --dump-screen /tmp/screen.ppm \
+  --dump-vram /tmp/vram.ppm \
+  --dump-wav /tmp/audio.wav
+```
+
+- `--frames N`: frames to execute (default `300`).
+- `--state <file.state>`: load a `forge-state` savestate before stepping.
+- `--press <start:dur:btn1+btn2>`: repeatable active-low button holds (`up`, `down`, `left`, `right`, `cross`/`x`, `circle`/`o`, `square`/`sq`, `triangle`/`tri`, `start`, `select`, `l1`, `r1`, `l2`, `r2`).
+- `--trace-bios`: prints the `A0`/`B0`/`C0` call histogram, exception counts, final registers, disassembly around `PC`/`RA`, and kernel table patches. Pair with repeatable `--dump-addr 0xADDR` to dump 24 words around specific RAM addresses.
+- `--trace-hw`: prints periodic CD-ROM, timer, `I_STAT`/`I_MASK`, and SPU/audio telemetry.
+- `--trace-frames`: prints per-frame video hash, resolution, CD-ROM LBA, audio peak, `I_STAT`, and `PC` to pinpoint exact hang or blackout frames.
+- `--dump-screen`, `--dump-vram`, `--dump-wav`: capture final display RGB PPM, full 1024x512 VRAM PPM, and 44.1 kHz stereo PCM audio WAV.
+
+### Multi-threaded library sweeping (`sweep-compare`)
+
+Run `sweep-compare` over a directory of disc images (`.chd`, `.cue`, `.zip`, `.disk1`, `.disk2`) with scripted inputs:
+
+```sh
+./target/release/ps1emu-dev sweep-compare /path/to/discs \
+  --threads 12 \
+  --frames 4500 \
+  --region usa \
+  --filter "keyword1,keyword2"
+```
+
+`--region` accepts `usa`, `eur` (or `pal`), `jpn` (or `japan`), or `all`. `--filter` accepts a comma-separated list of case-insensitive filename substrings. Each disc is classified by video diversity, tail activity, audio activity, CD-ROM progress, IRQ lockups, CPU faults, and TTY timeouts:
+
+- `OK`: built-in `ps1-bios` run looks healthy (`hang_reason` is none).
+- `BIOS_GAP`: when comparing against a local reference dump, the reference run is healthy while built-in `ps1-bios` fails. Fix these in `crates/ps1-bios`.
+- `HW_BUG`: when comparing against a local reference dump, both runs fail. Investigate shared hardware crates (`ps1-cdrom`, `ps1-gpu`, `ps1-spu`, `ps1-mdec`, `ps1-r3000`, `ps1-gte`, or `ps1emu-core`) rather than patching around hardware bugs in `ps1-bios`.
+- `WARN`: built-in run without a reference dump (or unexpected mismatch) flagged a hang, fault, stuck IRQ, low audio, or blackout reason (`STALLED_PC`, `CPU_FAULT`, `STUCK_IRQ`, `NO_VIDEO`, `BLACK_TAIL`, `FROZEN_TAIL`, `LOW_AUDIO`).
+
+### Local BIOS boundary comparison (`--features firmware`)
+
+`apps/ps1emu-dev` provides an opt-in `firmware` Cargo feature (disabled by default, never enabled in `ps1emu`, `ps1emu-libretro`, `ps1emu-lab`, `ps1emu-wasm`, CI, or any published release) backed by `forge-firmware`:
+
+```sh
+cargo build --release -p ps1emu-dev --features firmware
+
+./target/release/ps1emu-dev compare-bios path/to/game.chd --firmware /path/to/own_dump.bin --frames 600
+./target/release/ps1emu-dev boot-disc path/to/game.chd --firmware /path/to/own_dump.bin --frames 2400
+./target/release/ps1emu-dev sweep-compare /path/to/discs \
+  --threads 12 --frames 4500 --region all \
+  --firmware /path/to/own_usa_dump.bin \
+  --firmware-pal /path/to/own_eur_dump.bin \
+  --firmware-jpn /path/to/own_jpn_dump.bin
+```
+
+Strict rules for every developer and agent using `--features firmware`:
+
+- **Own console dump only:** only use a 512 KiB dump made from your own PlayStation console.
+- **Watch the boundary only:** never disassemble, decompile, inspect, or copy code, strings, tables, or bytes from any console dump.
+- **Keep dumps out of git and logs:** never commit or post BIOS bytes, filenames, filesystem paths, or hashes anywhere in the repository, issues, PRs, or docs.
+- **Document and test every fix:** record every observed BIOS finding in `docs/hw/bios.md` (naming what hardware/kernel boundary behavior differed, without game compatibility tallies) and add a regression unit test in `crates/ps1-bios` that fails without the fix.
+
 ## Working
 
 - What knows no console and the next emulator needs is made in forge or the

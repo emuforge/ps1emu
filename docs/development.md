@@ -16,7 +16,7 @@ cargo install --locked cargo-deny
 cargo install --locked --git https://github.com/emuforge/forge forge-docs
 ```
 
-## Playing (`ps1emu` and `ps1emu-libretro`)
+## Playing (`ps1emu`, `ps1emu-libretro`, and `ps1emu-wasm`)
 
 Build and run the standalone desktop app with a disc image (`.chd`, `.cue`, `.zip`, `.disk1`/`.disk2`) or PS-X `.exe`:
 
@@ -35,6 +35,13 @@ No PlayStation BIOS file is required: `ps1emu` boots discs with its built-in `ps
 
 ```sh
 cargo build --release -p ps1emu-libretro
+```
+
+- **WebAssembly core (`ps1emu-wasm`):** Build the standalone zero-import `wasm32-unknown-unknown` module (`target/wasm32-unknown-unknown/release/ps1emu_wasm.wasm`, loaded in browsers via `forge-wasm`'s `js/emuforge-wasm.mjs`) with:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo build --release --target wasm32-unknown-unknown -p ps1emu-wasm
 ```
 
 ## Headless diagnostics and sweeping (`ps1emu-dev`)
@@ -85,7 +92,7 @@ Useful debugging flags:
 
 ### Optional local BIOS boundary comparison (`--features firmware`)
 
-For clean-room BIOS development, `apps/ps1emu-dev` provides an opt-in `firmware` Cargo feature (disabled by default, never included in `ps1emu`, `ps1emu-libretro`, `ps1emu-lab`, CI, or releases). When built locally with `--features firmware`, a developer who owns a console dump may run it as an opaque black-box reference to compare observable hardware/memory/screen behavior against `ps1-bios`:
+For local BIOS boundary verification, `apps/ps1emu-dev` provides an opt-in `firmware` Cargo feature (disabled by default, never included in `ps1emu`, `ps1emu-libretro`, `ps1emu-lab`, `ps1emu-wasm`, CI, or releases). When built locally with `--features firmware`, a developer who owns a console dump may run it as an opaque black-box reference to compare observable hardware/memory/screen behavior against `ps1-bios`:
 
 ```sh
 cargo build --release -p ps1emu-dev --features firmware
