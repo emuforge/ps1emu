@@ -5,7 +5,7 @@
 //! and Scratchpad (`0x1F80_0000..0x1F80_03FF`) resolve inline without entering
 //! peripheral dispatch.
 
-use ps1_bios::Bios;
+use ps1_bios::{Bios, BiosHost};
 use ps1_cdrom::{CdRegion, Cdrom};
 use ps1_gpu::Gpu;
 use ps1_gte::Gte;
@@ -15,7 +15,7 @@ use ps1_spu::Spu;
 
 use crate::dma::Dma;
 use crate::exe::{KernelStub, handle_sideload_trap};
-use crate::sio::Sio0;
+use crate::sio::{ControllerKind, Sio0};
 use crate::timers::Timers;
 use crate::{DmaChannel, Irq, MAIN_RAM_BYTES, PowerOn, Region, SCRATCHPAD_BYTES};
 
@@ -147,6 +147,7 @@ impl BusState {
     pub fn reset(&mut self) {
         self.ram.fill(self.power_on.ram_fill);
         self.scratchpad.fill(0);
+        self.bios.reset();
         self.gte.reset();
         self.gpu.reset();
         self.spu.reset();
@@ -845,6 +846,295 @@ impl Bus for BusState {
     }
 
     fn on_bios_trap(&mut self, cpu: &mut Cpu, code: u32) -> bool {
+        if self.bios.traps_enabled() && (code & 0xF_0000) == ps1_bios::rom::TRAP_MAGIC_MASK {
+            let bios = &mut self.bios;
+            let mut view = BusHostView {
+                cpu,
+                ram: &mut self.ram,
+                gpu: &mut self.gpu,
+                spu: &mut self.spu,
+                cdrom: &mut self.cdrom,
+                dma: &mut self.dma,
+                sio0: &mut self.sio0,
+                timers: &mut self.timers,
+                i_stat: &mut self.i_stat,
+                i_mask: &mut self.i_mask,
+                ram_size: &mut self.ram_size,
+                current_cycle: self.current_cycle,
+                tty: &mut self.kernel.tty,
+            };
+            let handled = bios.handle_trap(&mut view, code);
+            self.recompute_next_event();
+            return handled;
+        }
         handle_sideload_trap(cpu, &mut self.ram, &mut self.kernel, &mut self.i_stat, code)
+    }
+}
+
+/// Zero-allocation borrow view splitting `self.bios` from the rest of [`BusState`]
+/// so `ps1-bios` service handlers can access hardware via [`BiosHost`].
+struct BusHostView<'a> {
+    cpu: &'a mut Cpu,
+    ram: &'a mut [u8; MAIN_RAM_BYTES],
+    gpu: &'a mut Gpu,
+    spu: &'a mut Spu,
+    cdrom: &'a mut Cdrom,
+    dma: &'a mut Dma,
+    sio0: &'a mut Sio0,
+    timers: &'a mut Timers,
+    i_stat: &'a mut u16,
+    i_mask: &'a mut u16,
+    ram_size: &'a mut u32,
+    current_cycle: u64,
+    tty: &'a mut Vec<u8>,
+}
+
+impl BiosHost for BusHostView<'_> {
+    #[inline]
+    fn regs(&self) -> &[u32; 32] {
+        &self.cpu.regs
+    }
+
+    #[inline]
+    fn regs_mut(&mut self) -> &mut [u32; 32] {
+        &mut self.cpu.regs
+    }
+
+    #[inline]
+    fn hi_lo(&self) -> (u32, u32) {
+        (self.cpu.hi, self.cpu.lo)
+    }
+
+    #[inline]
+    fn set_hi_lo(&mut self, hi: u32, lo: u32) {
+        self.cpu.hi = hi;
+        self.cpu.lo = lo;
+    }
+
+    #[inline]
+    fn pc(&self) -> u32 {
+        self.cpu.pc
+    }
+
+    #[inline]
+    fn set_pc(&mut self, pc: u32) {
+        self.cpu.set_pc(pc);
+    }
+
+    #[inline]
+    fn sr(&self) -> u32 {
+        self.cpu.cop0.sr
+    }
+
+    #[inline]
+    fn set_sr(&mut self, sr: u32) {
+        self.cpu.cop0.sr = sr;
+    }
+
+    #[inline]
+    fn cause(&self) -> u32 {
+        self.cpu.cop0.cause
+    }
+
+    #[inline]
+    fn epc(&self) -> u32 {
+        self.cpu.cop0.epc
+    }
+
+    #[inline]
+    fn set_epc(&mut self, epc: u32) {
+        self.cpu.cop0.epc = epc;
+    }
+
+    fn flush_icache(&mut self) {
+        self.cpu.icache.reset();
+        self.cpu.icache.control = 0x0001_E988;
+    }
+
+    #[inline]
+    fn ram(&self) -> &[u8] {
+        &self.ram[..]
+    }
+
+    #[inline]
+    fn ram_mut(&mut self) -> &mut [u8] {
+        &mut self.ram[..]
+    }
+
+    #[inline]
+    fn i_stat(&self) -> u16 {
+        *self.i_stat
+    }
+
+    #[inline]
+    fn set_i_stat(&mut self, val: u16) {
+        *self.i_stat = val;
+    }
+
+    #[inline]
+    fn i_mask(&self) -> u16 {
+        *self.i_mask
+    }
+
+    #[inline]
+    fn set_i_mask(&mut self, val: u16) {
+        *self.i_mask = val & 0x07FF;
+    }
+
+    fn io_read32(&mut self, phys_addr: u32) -> u32 {
+        match phys_addr {
+            0x1F80_1060 => *self.ram_size,
+            0x1F80_1070 => u32::from(*self.i_stat),
+            0x1F80_1074 => u32::from(*self.i_mask),
+            0x1F80_1080..=0x1F80_10FF => self.dma.read32(phys_addr - 0x1F80_1080),
+            0x1F80_1100..=0x1F80_112F => {
+                self.timers.read32(phys_addr - 0x1F80_1100, self.current_cycle)
+            }
+            0x1F80_1810 => self.gpu.read_gpuread(),
+            0x1F80_1814 => self.gpu.read_gpustat(),
+            0x1F80_1C00..=0x1F80_1FFF => {
+                let off = (phys_addr - 0x1F80_1C00) as u16;
+                u32::from(self.spu.read16(off)) | (u32::from(self.spu.read16(off + 2)) << 16)
+            }
+            _ => 0,
+        }
+    }
+
+    fn io_write32(&mut self, phys_addr: u32, val: u32) {
+        match phys_addr {
+            0x1F80_1060 => *self.ram_size = val,
+            0x1F80_1070 => *self.i_stat &= val as u16,
+            0x1F80_1074 => *self.i_mask = (val as u16) & 0x07FF,
+            0x1F80_1080..=0x1F80_10FF => {
+                if let Some(ch_idx) = self.dma.write32(phys_addr - 0x1F80_1080, val) {
+                    // Handle GPU linked-list DMA2 invoked via A(4Bh) send_gpu_linked_list.
+                    if ch_idx == DmaChannel::Gpu as usize
+                        && self.dma.channels[ch_idx].sync_mode() == 2
+                    {
+                        let mut addr = self.dma.channels[ch_idx].madr & 0x00FF_FFFC;
+                        for _ in 0..65_536 {
+                            if addr >= 0x0080_0000 {
+                                self.dma.signal_bus_error(ch_idx);
+                                break;
+                            }
+                            let idx = (addr & 0x001F_FFFC) as usize;
+                            let header =
+                                u32::from_le_bytes(self.ram[idx..idx + 4].try_into().unwrap());
+                            let count = header >> 24;
+                            let mut cur = addr;
+                            for _ in 0..count {
+                                cur = cur.wrapping_add(4) & 0x001F_FFFC;
+                                let widx = (cur & 0x001F_FFFC) as usize;
+                                let w = u32::from_le_bytes(
+                                    self.ram[widx..widx + 4].try_into().unwrap(),
+                                );
+                                self.gpu.write_gp0(w);
+                            }
+                            let next = header & 0x00FF_FFFF;
+                            self.dma.channels[ch_idx].madr = next;
+                            if (next & 0x0080_0000) != 0 {
+                                self.dma.finish_channel(ch_idx);
+                                break;
+                            }
+                            addr = next & 0x00FF_FFFC;
+                        }
+                    } else {
+                        self.dma.finish_channel(ch_idx);
+                    }
+                    if self.dma.take_irq() {
+                        *self.i_stat |= Irq::Dma.mask();
+                    }
+                }
+            }
+            0x1F80_1100..=0x1F80_112F => {
+                self.timers.write32(phys_addr - 0x1F80_1100, val, self.current_cycle);
+            }
+            0x1F80_1800..=0x1F80_1803 => {
+                self.cdrom.step_to(self.current_cycle);
+                self.cdrom.write8((phys_addr & 3) as u8, val as u8);
+            }
+            0x1F80_1810 => self.gpu.write_gp0(val),
+            0x1F80_1814 => {
+                self.gpu.write_gp1(val);
+                self.timers.set_dotclock_div(self.gpu.dotclock_div());
+            }
+            0x1F80_1C00..=0x1F80_1FFF => {
+                let off = (phys_addr - 0x1F80_1C00) as u16;
+                self.spu.write16(off, val as u16);
+                self.spu.write16(off + 2, (val >> 16) as u16);
+            }
+            _ => {}
+        }
+    }
+
+    fn io_read16(&mut self, phys_addr: u32) -> u16 {
+        if (0x1F80_1C00..=0x1F80_1FFF).contains(&phys_addr) {
+            self.spu.read16((phys_addr - 0x1F80_1C00) as u16)
+        } else {
+            self.io_read32(phys_addr & !3) as u16
+        }
+    }
+
+    fn io_write16(&mut self, phys_addr: u32, val: u16) {
+        if (0x1F80_1C00..=0x1F80_1FFF).contains(&phys_addr) {
+            self.spu.write16((phys_addr - 0x1F80_1C00) as u16, val);
+        } else {
+            self.io_write32(phys_addr & !3, u32::from(val));
+        }
+    }
+
+    #[inline]
+    fn cdrom_has_disc(&self) -> bool {
+        self.cdrom.has_disc()
+    }
+
+    #[inline]
+    fn cdrom_read_raw_sector(&mut self, lba: u32, buf: &mut [u8; 2352]) -> bool {
+        self.cdrom.read_raw_sector(lba, buf)
+    }
+
+    fn pad_poll(&self, port: usize) -> Option<(u8, u16, [u8; 4])> {
+        let pad = self.sio0.controllers.get(port)?;
+        if pad.kind == ControllerKind::None {
+            return None;
+        }
+        let id_lo =
+            if pad.kind == ControllerKind::DualShock && pad.analog_mode { 0x73 } else { 0x41 };
+        Some((id_lo, pad.buttons, pad.axes))
+    }
+
+    fn memcard_present(&self, port: usize) -> bool {
+        self.sio0.memcards.get(port).is_some_and(Option::is_some)
+    }
+
+    fn memcard_read_frame(&self, port: usize, frame: usize, dst: &mut [u8; 128]) -> bool {
+        let Some(Some(mc)) = self.sio0.memcards.get(port) else {
+            return false;
+        };
+        let off = frame * 128;
+        if off + 128 > mc.data.len() {
+            return false;
+        }
+        dst.copy_from_slice(&mc.data[off..off + 128]);
+        true
+    }
+
+    fn memcard_write_frame(&mut self, port: usize, frame: usize, src: &[u8; 128]) -> bool {
+        let Some(Some(mc)) = self.sio0.memcards.get_mut(port) else {
+            return false;
+        };
+        let off = frame * 128;
+        if off + 128 > mc.data.len() {
+            return false;
+        }
+        mc.data[off..off + 128].copy_from_slice(src);
+        mc.flag &= !0x08;
+        mc.dirty = true;
+        true
+    }
+
+    #[inline]
+    fn tty_write(&mut self, byte: u8) {
+        self.tty.push(byte);
     }
 }

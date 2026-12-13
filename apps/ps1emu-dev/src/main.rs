@@ -284,6 +284,7 @@ fn boot_disc(args: &[String]) -> ExitCode {
     let mut frames: u32 = 300;
     let mut dump_vram: Option<&str> = None;
     let mut dump_screen: Option<&str> = None;
+    let mut trace_bios = false;
     #[cfg(feature = "firmware")]
     let mut firmware_path: Option<&str> = None;
 
@@ -320,6 +321,7 @@ fn boot_disc(args: &[String]) -> ExitCode {
                 }
                 dump_screen = Some(&args[i]);
             }
+            "--trace-bios" => trace_bios = true,
             #[cfg(feature = "firmware")]
             "--firmware" => {
                 i += 1;
@@ -370,6 +372,7 @@ fn boot_disc(args: &[String]) -> ExitCode {
         }
         let _ = forge_firmware::identify(&bytes, &[]);
         sys.bus.bios.rom_mut().copy_from_slice(&bytes);
+        sys.bus.bios.disable_traps();
         eprintln!("boot-disc: loaded local developer firmware dump ({} KiB)", bytes.len() / 1024);
     }
 
@@ -400,6 +403,9 @@ fn boot_disc(args: &[String]) -> ExitCode {
         sys.bus.i_mask,
         sys.bus.audio_samples.len() / 2,
     );
+    if trace_bios {
+        eprint!("{}", sys.bus.bios.format_call_summary());
+    }
 
     if let Some(out_path) = dump_vram {
         let vram = sys.bus.gpu.vram();

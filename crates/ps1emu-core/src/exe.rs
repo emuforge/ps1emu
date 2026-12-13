@@ -201,6 +201,7 @@ impl System {
             ));
         }
 
+        self.bus.bios.install_ram_kernel(&mut self.bus.ram[..], 4, 16);
         self.bus.ram[dst..dst + copy_len].copy_from_slice(&payload[..copy_len]);
         if hdr.bss_size > 0 {
             let bss_start = (hdr.bss_addr & 0x001F_FFFF) as usize;
@@ -210,8 +211,6 @@ impl System {
             }
         }
 
-        install_sideload_stubs(&mut self.bus.ram, self.bus.bios.rom_mut());
-
         // Set up initial CPU registers as the PS1 BIOS LoadExec does before entering an EXE.
         self.cpu.set_pc(hdr.initial_pc);
         self.cpu.regs[28] = hdr.initial_gp; // $gp
@@ -219,8 +218,8 @@ impl System {
             if hdr.sp_base != 0 { hdr.sp_base.wrapping_add(hdr.sp_offset) } else { 0x801F_FFF0 };
         self.cpu.regs[29] = sp; // $sp
         self.cpu.regs[30] = sp; // $fp
-        // Enable COP0 + COP2 (GTE), BEV = 0 (RAM exception vector at 0x8000_0080).
-        self.cpu.cop0.sr = (1 << 30) | (1 << 28);
+        // Enable COP2 (GTE), IM2 + IEc, BEV = 0 (RAM exception vector at 0x8000_0080).
+        self.cpu.cop0.sr = 0x4000_0401;
         // Enable instruction cache.
         self.cpu.icache.control = 0x0001_E988;
 

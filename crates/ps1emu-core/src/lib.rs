@@ -208,6 +208,7 @@ mod tests {
     #[test]
     fn timer2_counts_sysclk_and_raises_irq6_on_target() {
         let mut sys = System::default();
+        sys.cpu.set_pc(ps1_bios::rom::IDLE_LOOP_PC);
         // Target = 100, ZRET=1 (bit 3), CMP IRQ=1 (bit 4), free-run sysclk.
         sys.bus.write32(0x1F80_1128, 100);
         sys.bus.write32(0x1F80_1124, (1 << 3) | (1 << 4));
@@ -220,6 +221,8 @@ mod tests {
     #[test]
     fn dma4_spu_roundtrips_main_ram_through_spu_ram() {
         let mut sys = System::default();
+        // Spin CPU in idle loop so cold-boot ROM does not overwrite test RAM.
+        sys.cpu.set_pc(ps1_bios::rom::IDLE_LOOP_PC);
         // Fill 16 bytes at Main RAM 0x2000.
         for i in 0u32..4 {
             sys.bus.write32(0x0000_2000 + i * 4, 0xCAFE_0000 | i);

@@ -5,13 +5,92 @@
 //! the provenance and observation log of every implemented service.
 #![forbid(unsafe_code)]
 
+pub mod kernel;
+pub mod rom;
+
+use kernel::KernelState;
+
 /// PlayStation BIOS ROM window size in bytes (512 KiB at `0x1FC0_0000`).
 pub const BIOS_ROM_BYTES: usize = 512 * 1024;
+
+/// Host console interface exposed to `ps1-bios` service handlers.
+///
+/// Implemented by `ps1emu-core::BusState` so `ps1-bios` stays decoupled from
+/// hardware crate internals.
+pub trait BiosHost {
+    /// Immutable view of all 32 MIPS general-purpose registers.
+    fn regs(&self) -> &[u32; 32];
+    /// Mutable view of all 32 MIPS general-purpose registers.
+    fn regs_mut(&mut self) -> &mut [u32; 32];
+    /// Current `(HI, LO)` multiply/divide registers.
+    fn hi_lo(&self) -> (u32, u32);
+    /// Set `(HI, LO)` multiply/divide registers.
+    fn set_hi_lo(&mut self, hi: u32, lo: u32);
+    /// Current program counter.
+    fn pc(&self) -> u32;
+    /// Redirect execution to `pc` (clearing branch delay pipeline).
+    fn set_pc(&mut self, pc: u32);
+    /// Current COP0 Status Register (`SR`).
+    fn sr(&self) -> u32;
+    /// Update COP0 Status Register (`SR`).
+    fn set_sr(&mut self, sr: u32);
+    /// Current COP0 Cause Register.
+    fn cause(&self) -> u32;
+    /// Current COP0 Exception Program Counter (`EPC`).
+    fn epc(&self) -> u32;
+    /// Update COP0 Exception Program Counter (`EPC`).
+    fn set_epc(&mut self, epc: u32);
+    /// Flush and enable the CPU instruction cache.
+    fn flush_icache(&mut self);
+
+    /// Immutable view of 2 MiB Main RAM.
+    fn ram(&self) -> &[u8];
+    /// Mutable view of 2 MiB Main RAM.
+    fn ram_mut(&mut self) -> &mut [u8];
+
+    /// Read `I_STAT` (`0x1F80_1070`).
+    fn i_stat(&self) -> u16;
+    /// Overwrite `I_STAT` (`0x1F80_1070`).
+    fn set_i_stat(&mut self, val: u16);
+    /// Read `I_MASK` (`0x1F80_1074`).
+    fn i_mask(&self) -> u16;
+    /// Overwrite `I_MASK` (`0x1F80_1074`).
+    fn set_i_mask(&mut self, val: u16);
+
+    /// Read a 32-bit hardware MMIO register at physical address `phys_addr`.
+    fn io_read32(&mut self, phys_addr: u32) -> u32;
+    /// Write a 32-bit hardware MMIO register at physical address `phys_addr`.
+    fn io_write32(&mut self, phys_addr: u32, val: u32);
+    /// Read a 16-bit hardware MMIO register at physical address `phys_addr`.
+    fn io_read16(&mut self, phys_addr: u32) -> u16;
+    /// Write a 16-bit hardware MMIO register at physical address `phys_addr`.
+    fn io_write16(&mut self, phys_addr: u32, val: u16);
+
+    /// Returns `true` if a CD-ROM disc is inserted and the lid is closed.
+    fn cdrom_has_disc(&self) -> bool;
+    /// Read a raw 2352-byte CD-ROM sector at 0-based LBA (`0` = MSF `00:02:00`).
+    fn cdrom_read_raw_sector(&mut self, lba: u32, buf: &mut [u8; 2352]) -> bool;
+
+    /// Poll controller `port` (`0` or `1`), returning `(id_lo, buttons_active_low, axes)` if attached.
+    fn pad_poll(&self, port: usize) -> Option<(u8, u16, [u8; 4])>;
+
+    /// Returns `true` if a memory card is present in `port` (`0` or `1`).
+    fn memcard_present(&self, port: usize) -> bool;
+    /// Read a 128-byte frame (`0..1024`) from memory card `port`.
+    fn memcard_read_frame(&self, port: usize, frame: usize, dst: &mut [u8; 128]) -> bool;
+    /// Write a 128-byte frame (`0..1024`) to memory card `port`.
+    fn memcard_write_frame(&mut self, port: usize, frame: usize, src: &[u8; 128]) -> bool;
+
+    /// Append a byte to the developer TTY output stream.
+    fn tty_write(&mut self, byte: u8);
+}
 
 /// Built-in PlayStation BIOS ROM image and kernel state.
 #[derive(Clone)]
 pub struct Bios {
     rom: Box<[u8; BIOS_ROM_BYTES]>,
+    traps_enabled: bool,
+    kernel: KernelState,
 }
 
 impl Default for Bios {
@@ -21,14 +100,58 @@ impl Default for Bios {
 }
 
 impl Bios {
-    /// Generate the built-in 512 KiB BIOS ROM image.
+    /// Generate the built-in 512 KiB BIOS ROM image and reset kernel state.
     pub fn new() -> Self {
-        Self {
-            rom: vec![0u8; BIOS_ROM_BYTES]
-                .into_boxed_slice()
-                .try_into()
-                .expect("exact BIOS ROM size"),
+        let mut rom: Box<[u8; BIOS_ROM_BYTES]> =
+            vec![0u8; BIOS_ROM_BYTES].into_boxed_slice().try_into().expect("exact BIOS ROM size");
+        rom::build_rom(&mut rom);
+        Self { rom, traps_enabled: true, kernel: KernelState::new() }
+    }
+
+    /// Reset kernel runtime state while preserving the loaded ROM image.
+    pub fn reset(&mut self) {
+        self.kernel.reset();
+    }
+
+    /// Disable native `ps1-bios` ROM traps (used only by local developer firmware testing).
+    pub fn disable_traps(&mut self) {
+        self.traps_enabled = false;
+    }
+
+    /// Returns `true` when the built-in `ps1-bios` ROM traps are active.
+    #[inline]
+    pub fn traps_enabled(&self) -> bool {
+        self.traps_enabled
+    }
+
+    /// Format a summary of `A0`/`B0`/`C0` and exception call counts for diagnostics.
+    pub fn format_call_summary(&self) -> String {
+        let mut out = format!(
+            "exc: syscall={} hook={} irq={} fault={}\n",
+            self.kernel.exc_counts[0],
+            self.kernel.exc_counts[1],
+            self.kernel.exc_counts[2],
+            self.kernel.exc_counts[3],
+        );
+        for (name, tbl) in [
+            ("A0", &self.kernel.a0_counts),
+            ("B0", &self.kernel.b0_counts),
+            ("C0", &self.kernel.c0_counts),
+        ] {
+            let mut items = Vec::new();
+            for (idx, &cnt) in tbl.iter().enumerate() {
+                if cnt > 0 {
+                    items.push(format!("{idx:02X}:{cnt}"));
+                }
+            }
+            if !items.is_empty() {
+                out.push_str(&format!("{name}: {}\n", items.join(" ")));
+            }
         }
+        for line in &self.kernel.diag_log {
+            out.push_str(&format!("  {line}\n"));
+        }
+        out
     }
 
     /// Immutable view of the 512 KiB BIOS ROM bytes.
@@ -37,9 +160,220 @@ impl Bios {
         &self.rom
     }
 
-    /// Mutable view of the 512 KiB BIOS ROM bytes (for emitting boot/kernel stubs).
+    /// Mutable view of the 512 KiB BIOS ROM bytes.
     #[inline]
     pub fn rom_mut(&mut self) -> &mut [u8; BIOS_ROM_BYTES] {
         &mut self.rom
+    }
+
+    /// Install the real RAM kernel vectors (`0x80`, `0xA0`, `0xB0`, `0xC0`) and control
+    /// block tables (`0x100..0x127`, `A0`/`B0`/`C0` tables, `TCB`, `EvCB`) into Main RAM.
+    ///
+    /// Called automatically on cold boot (`TRAP_BOOT`) and by `load_psx_exe` so sideloaded
+    /// executables enjoy full `ps1-bios` IRQ/Event/HookEntryInt support.
+    pub fn install_ram_kernel(&mut self, ram: &mut [u8], num_tcb: u32, num_evcb: u32) {
+        self.kernel.install_ram_kernel(ram, num_tcb, num_evcb);
+    }
+
+    /// Handle a `BREAK code` executed inside BIOS ROM (`0xBFC0_0000..0xBFC8_0000`).
+    ///
+    /// Returns `true` when handled as a built-in `ps1-bios` trap.
+    pub fn handle_trap<H: BiosHost>(&mut self, host: &mut H, code: u32) -> bool {
+        if !self.traps_enabled || (code & 0xF_0000) != rom::TRAP_MAGIC_MASK {
+            return false;
+        }
+        self.kernel.handle_trap(host, code)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockHost {
+        regs: [u32; 32],
+        hi: u32,
+        lo: u32,
+        pc: u32,
+        sr: u32,
+        cause: u32,
+        epc: u32,
+        ram: Vec<u8>,
+        i_stat: u16,
+        i_mask: u16,
+        tty: Vec<u8>,
+    }
+
+    impl MockHost {
+        fn new() -> Self {
+            Self {
+                regs: [0; 32],
+                hi: 0,
+                lo: 0,
+                pc: 0xBFC0_0000,
+                sr: 0x4000_0401,
+                cause: 0,
+                epc: 0,
+                ram: vec![0u8; 2 * 1024 * 1024],
+                i_stat: 0,
+                i_mask: 0,
+                tty: Vec::new(),
+            }
+        }
+    }
+
+    impl BiosHost for MockHost {
+        fn regs(&self) -> &[u32; 32] {
+            &self.regs
+        }
+        fn regs_mut(&mut self) -> &mut [u32; 32] {
+            &mut self.regs
+        }
+        fn hi_lo(&self) -> (u32, u32) {
+            (self.hi, self.lo)
+        }
+        fn set_hi_lo(&mut self, hi: u32, lo: u32) {
+            self.hi = hi;
+            self.lo = lo;
+        }
+        fn pc(&self) -> u32 {
+            self.pc
+        }
+        fn set_pc(&mut self, pc: u32) {
+            self.pc = pc;
+        }
+        fn sr(&self) -> u32 {
+            self.sr
+        }
+        fn set_sr(&mut self, sr: u32) {
+            self.sr = sr;
+        }
+        fn cause(&self) -> u32 {
+            self.cause
+        }
+        fn epc(&self) -> u32 {
+            self.epc
+        }
+        fn set_epc(&mut self, epc: u32) {
+            self.epc = epc;
+        }
+        fn flush_icache(&mut self) {}
+        fn ram(&self) -> &[u8] {
+            &self.ram
+        }
+        fn ram_mut(&mut self) -> &mut [u8] {
+            &mut self.ram
+        }
+        fn i_stat(&self) -> u16 {
+            self.i_stat
+        }
+        fn set_i_stat(&mut self, val: u16) {
+            self.i_stat = val;
+        }
+        fn i_mask(&self) -> u16 {
+            self.i_mask
+        }
+        fn set_i_mask(&mut self, val: u16) {
+            self.i_mask = val;
+        }
+        fn io_read32(&mut self, _phys_addr: u32) -> u32 {
+            0
+        }
+        fn io_write32(&mut self, _phys_addr: u32, _val: u32) {}
+        fn io_read16(&mut self, _phys_addr: u32) -> u16 {
+            0
+        }
+        fn io_write16(&mut self, _phys_addr: u32, _val: u16) {}
+        fn cdrom_has_disc(&self) -> bool {
+            false
+        }
+        fn cdrom_read_raw_sector(&mut self, _lba: u32, _buf: &mut [u8; 2352]) -> bool {
+            false
+        }
+        fn pad_poll(&self, _port: usize) -> Option<(u8, u16, [u8; 4])> {
+            None
+        }
+        fn memcard_present(&self, _port: usize) -> bool {
+            false
+        }
+        fn memcard_read_frame(&self, _port: usize, _frame: usize, _dst: &mut [u8; 128]) -> bool {
+            false
+        }
+        fn memcard_write_frame(&mut self, _port: usize, _frame: usize, _src: &[u8; 128]) -> bool {
+            false
+        }
+        fn tty_write(&mut self, byte: u8) {
+            self.tty.push(byte);
+        }
+    }
+
+    #[test]
+    fn rom_emits_reset_trap_and_ram_kernel_tables() {
+        let mut bios = Bios::new();
+        let first_word = u32::from_le_bytes(bios.rom()[0..4].try_into().unwrap());
+        assert_eq!(first_word, rom::break_trap(rom::TRAP_BOOT));
+
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+        let pcb_ptr = u32::from_le_bytes(host.ram[0x108..0x10C].try_into().unwrap());
+        assert_eq!(pcb_ptr, rom::RAM_PCB_SLOT);
+        let a0_entry0 = u32::from_le_bytes(host.ram[0x200..0x204].try_into().unwrap());
+        assert_eq!(a0_entry0, rom::stub_addr(0, 0));
+    }
+
+    #[test]
+    fn open_enable_deliver_and_test_event_roundtrip() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // OpenEvent(0xF000_0001, 0x0002, 0x2000, 0)
+        host.regs[4] = 0xF000_0001;
+        host.regs[5] = 0x0002;
+        host.regs[6] = 0x2000;
+        host.regs[7] = 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x08));
+        let handle = host.regs[2];
+        assert_eq!(handle, 0xF100_0000);
+
+        // EnableEvent
+        host.regs[4] = handle;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x0C));
+
+        // DeliverEvent
+        host.regs[4] = 0xF000_0001;
+        host.regs[5] = 0x0002;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x07));
+
+        // First TestEvent returns 1 and resets status to Enabled; second returns 0.
+        host.regs[4] = handle;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x0B));
+        assert_eq!(host.regs[2], 1);
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x0B));
+        assert_eq!(host.regs[2], 0);
+    }
+
+    #[test]
+    fn open_and_change_thread_preserve_rfe_interrupt_enable() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // OpenThread(pc=0x8002_0000, sp=0x801F_0000, gp=0x8003_0000)
+        host.regs[4] = 0x8002_0000;
+        host.regs[5] = 0x801F_0000;
+        host.regs[6] = 0x8003_0000;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x0E));
+        let handle = host.regs[2];
+        assert_eq!(handle, 0xFF00_0001);
+
+        // ChangeThread(handle): shifts caller SR IEc->IEp and loads child SR with IEp=1 for rfe.
+        host.sr = 0x4000_0401;
+        host.regs[31] = 0x8001_2340;
+        host.regs[4] = handle;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x10));
+        assert_eq!(host.pc, rom::RFE_EXIT_PC);
+        assert_eq!(host.regs[26], 0x8002_0000); // $k0 = child entry PC
+        assert_eq!(host.sr & 0x0404, 0x0404); // IM2 + IEp set so rfe enables IEc
     }
 }

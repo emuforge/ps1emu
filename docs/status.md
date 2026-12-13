@@ -14,7 +14,7 @@ on ps1emu belongs in its compatibility database on emuforge.org, and never here.
 | SPU (24 voices, ADPCM, reverb) | `crates/ps1-spu` | Implemented; passes 9/9 `ps1-tests/spu/memory-transfer` tests and DMA4/IRQ9 unit tests |
 | MDEC (macroblock decoder) | `crates/ps1-mdec` | Implemented; 99.99% exact on `ps1-tests/mdec/{4bit,8bit}`, 100% within 1 LSB on `frame-15bit-dma` |
 | CD-ROM (CXD1815Q) | `crates/ps1-cdrom` | Implemented on `forge-disc`; passes unit tests and reads real `.chd`/`.disk1` ISO-9660 `SYSTEM.CNF` |
-| Built-in BIOS (`ps1-bios`) | `crates/ps1-bios` | Scaffolded |
+| Built-in BIOS (`ps1-bios`) | `crates/ps1-bios` | Implemented; emitted 512 KiB ROM + RAM kernel tables (`A0`/`B0`/`C0`/`SYSCALL`/`SysIntRP`/`HookEntryInt`/Threads/Events/ISO-9660), boots 11/12 sampled NTSC commercial games without any proprietary BIOS |
 | Savestates (`forge-state`) | `crates/ps1emu-core` | Not started |
 
 ## The app
