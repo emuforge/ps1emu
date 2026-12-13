@@ -162,6 +162,14 @@ impl forge_state::Stateful for OpenFile {
 
 forge_state::state_struct!(DirEntry { name, lba, size, is_dir });
 
+#[derive(Clone, Copy, Debug, Default)]
+struct PendingCardEvent {
+    class: u32,
+    spec: u32,
+}
+
+forge_state::state_struct!(PendingCardEvent { class, spec });
+
 /// Complete PlayStation kernel state owned by [`crate::Bios`].
 #[derive(Clone, Debug)]
 pub struct KernelState {
@@ -191,6 +199,12 @@ pub struct KernelState {
     // Memory card state
     card_started: bool,
     card_last_chan: u32,
+    pending_card_events: VecDeque<PendingCardEvent>,
+
+    // Kernel heap (`C(08h) SysInitMemory` / `B(00h) alloc_kernel_memory`)
+    kheap_base: u32,
+    kheap_end: u32,
+    kheap_cursor: u32,
 
     // C stdlib heap & PRNG
     heap_base: u32,
@@ -240,6 +254,10 @@ forge_state::state_struct!(KernelState {
     outdated_pad_dest,
     card_started,
     card_last_chan,
+    pending_card_events,
+    kheap_base,
+    kheap_end,
+    kheap_cursor,
     heap_base,
     heap_end,
     heap_cursor,
@@ -283,6 +301,10 @@ impl KernelState {
             outdated_pad_dest: 0,
             card_started: false,
             card_last_chan: 0,
+            pending_card_events: VecDeque::new(),
+            kheap_base: 0,
+            kheap_end: 0,
+            kheap_cursor: 0,
             heap_base: 0,
             heap_end: 0,
             heap_cursor: 0,
@@ -698,6 +720,7 @@ impl KernelState {
                 if self.pad_started {
                     self.poll_pads_into_ram(host);
                 }
+                self.flush_pending_card_events(host);
                 self.deliver_event(host, EV_CLASS_VBLANK, EV_SPEC_IRQ);
                 self.deliver_event(host, EV_CLASS_RCNT3, EV_SPEC_IRQ);
                 host.set_i_stat(host.i_stat() & !(1 << 0));
@@ -719,6 +742,7 @@ impl KernelState {
                 if self.pad_started {
                     self.poll_pads_into_ram(host);
                 }
+                self.flush_pending_card_events(host);
                 self.deliver_event(host, EV_CLASS_VBLANK, EV_SPEC_IRQ);
                 self.deliver_event(host, EV_CLASS_RCNT3, EV_SPEC_IRQ);
             }
@@ -737,6 +761,7 @@ impl KernelState {
             if self.pad_started {
                 self.poll_pads_into_ram(host);
             }
+            self.flush_pending_card_events(host);
             self.deliver_event(host, EV_CLASS_VBLANK, EV_SPEC_IRQ);
             self.deliver_event(host, EV_CLASS_RCNT3, EV_SPEC_IRQ);
             host.set_i_stat(host.i_stat() & !(1 << 0));
@@ -934,7 +959,27 @@ impl KernelState {
         }
     }
 
+    fn flush_pending_card_events<H: BiosHost>(&mut self, host: &mut H) {
+        while let Some(ev) = self.pending_card_events.pop_front() {
+            self.deliver_event(host, ev.class, ev.spec);
+        }
+    }
+
+    fn queue_card_event(&mut self, class: u32, spec: u32) {
+        self.pending_card_events.push_back(PendingCardEvent { class, spec });
+    }
+
+    #[inline]
+    fn card_port(chan: u32) -> Option<usize> {
+        let port = (chan >> 4) & 0x0F;
+        let subslot = chan & 0x0F;
+        if port < 2 && subslot == 0 { Some(port as usize) } else { None }
+    }
+
     fn on_wait_event_poll<H: BiosHost>(&mut self, host: &mut H) {
+        if (host.i_mask() & 1) == 0 && !self.pending_card_events.is_empty() {
+            self.flush_pending_card_events(host);
+        }
         let idx = self.waiting_event & 0xFFFF;
         if idx >= self.num_evcb {
             host.regs_mut()[2] = 0;
@@ -1528,17 +1573,21 @@ impl KernelState {
             }
             // CdGetStatus()
             0xA6 => host.regs_mut()[2] = 0,
-            // _card_info(chan) / _card_load(chan)
+            // _card_info(chan) / _card_load(chan) (SwCARD events only, async on VBlank)
             0xAB | 0xAC => {
-                let port = ((a0 >> 4) & 1) as usize;
                 self.card_last_chan = a0;
-                let spec = if host.memcard_present(port) {
-                    if func == 0xAB { EV_SPEC_NEW } else { EV_SPEC_IOE }
-                } else {
-                    EV_SPEC_TIMEOUT
+                let spec = match Self::card_port(a0) {
+                    Some(port) if host.memcard_present(port) => {
+                        if func == 0xAB {
+                            if host.memcard_is_fresh(port) { EV_SPEC_NEW } else { EV_SPEC_IOE }
+                        } else {
+                            host.memcard_clear_fresh(port);
+                            EV_SPEC_IOE
+                        }
+                    }
+                    _ => EV_SPEC_TIMEOUT,
                 };
-                self.deliver_event(host, EV_CLASS_SW_CARD, spec);
-                self.deliver_event(host, EV_CLASS_HW_CARD, spec);
+                self.queue_card_event(EV_CLASS_SW_CARD, spec);
                 host.regs_mut()[2] = 1;
             }
             // _card_auto(flag)
@@ -1576,7 +1625,7 @@ impl KernelState {
 
         match func {
             // alloc_kernel_memory / free_kernel_memory
-            0x00 => host.regs_mut()[2] = self.heap_alloc(a0),
+            0x00 => host.regs_mut()[2] = self.kheap_alloc(a0),
             0x01 => {}
             // SetRCnt(spec, target, mode)
             0x02 => {
@@ -1902,34 +1951,34 @@ impl KernelState {
             }
             0x4B => {
                 self.card_started = true;
+                host.set_i_mask(host.i_mask() | 1);
                 host.regs_mut()[2] = 1;
             }
             0x4C => {
                 self.card_started = false;
                 host.regs_mut()[2] = 1;
             }
-            // _card_write(port, sector, src)
+            // _card_write(chan, sector, src) (HwCARD event only, async on VBlank)
             0x4E => {
-                let port = ((a0 >> 4) & 1) as usize;
                 let frame = a1 as usize;
                 self.card_last_chan = a0;
                 let mut buf = [0u8; 128];
                 for (i, slot) in buf.iter_mut().enumerate() {
                     *slot = read_ram8(host.ram(), a2.wrapping_add(i as u32));
                 }
-                let ok = host.memcard_write_frame(port, frame, &buf);
+                let ok = Self::card_port(a0)
+                    .is_some_and(|port| host.memcard_write_frame(port, frame, &buf));
                 let spec = if ok { EV_SPEC_IOE } else { EV_SPEC_TIMEOUT };
-                self.deliver_event(host, EV_CLASS_SW_CARD, spec);
-                self.deliver_event(host, EV_CLASS_HW_CARD, spec);
-                host.regs_mut()[2] = u32::from(ok);
+                self.queue_card_event(EV_CLASS_HW_CARD, spec);
+                host.regs_mut()[2] = 1;
             }
-            // _card_read(port, sector, dst)
+            // _card_read(chan, sector, dst) (HwCARD event only, async on VBlank)
             0x4F => {
-                let port = ((a0 >> 4) & 1) as usize;
                 let frame = a1 as usize;
                 self.card_last_chan = a0;
                 let mut buf = [0u8; 128];
-                let ok = host.memcard_read_frame(port, frame, &mut buf);
+                let ok = Self::card_port(a0)
+                    .is_some_and(|port| host.memcard_read_frame(port, frame, &mut buf));
                 if ok {
                     let ram = host.ram_mut();
                     for (i, &b) in buf.iter().enumerate() {
@@ -1937,9 +1986,8 @@ impl KernelState {
                     }
                 }
                 let spec = if ok { EV_SPEC_IOE } else { EV_SPEC_TIMEOUT };
-                self.deliver_event(host, EV_CLASS_SW_CARD, spec);
-                self.deliver_event(host, EV_CLASS_HW_CARD, spec);
-                host.regs_mut()[2] = u32::from(ok);
+                self.queue_card_event(EV_CLASS_HW_CARD, spec);
+                host.regs_mut()[2] = 1;
             }
             // _new_card()
             0x50 => host.regs_mut()[2] = 0,
@@ -2030,9 +2078,9 @@ impl KernelState {
             }
             // SysInitMemory(addr, size)
             0x08 => {
-                self.heap_base = (a0 + 3) & !3;
-                self.heap_cursor = self.heap_base;
-                self.heap_end = a0.wrapping_add(a1);
+                self.kheap_base = (a0 + 3) & !3;
+                self.kheap_cursor = self.kheap_base;
+                self.kheap_end = a0.wrapping_add(a1);
                 host.regs_mut()[2] = 1;
             }
             // ChangeClearRCnt(t, flag): flag!=0 -> BIOS auto-clears IRQ,
@@ -2065,6 +2113,22 @@ impl KernelState {
     // -------------------------------------------------------------------------
     // File I/O (`cdrom:`, `bu00:`, `bu10:`, `tty:`) and Heap Allocator
     // -------------------------------------------------------------------------
+
+    fn kheap_alloc(&mut self, size: u32) -> u32 {
+        let aligned = (size.max(4) + 3) & !3;
+        if self.kheap_base == 0 {
+            self.kheap_base = 0x8000_8000;
+            self.kheap_cursor = self.kheap_base;
+            self.kheap_end = 0x8000_E000;
+        }
+        let next = self.kheap_cursor.saturating_add(aligned);
+        if next > self.kheap_end {
+            return 0;
+        }
+        let ptr = self.kheap_cursor;
+        self.kheap_cursor = next;
+        ptr
+    }
 
     fn heap_alloc(&mut self, size: u32) -> u32 {
         let aligned = (size.max(4) + 3) & !3;

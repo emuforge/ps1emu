@@ -1201,6 +1201,20 @@ impl BiosHost for BusHostView<'_> {
         self.sio0.memcards.get(port).is_some_and(Option::is_some)
     }
 
+    fn memcard_is_fresh(&self, port: usize) -> bool {
+        self.sio0
+            .memcards
+            .get(port)
+            .and_then(Option::as_ref)
+            .is_some_and(|mc| (mc.flag & 0x08) != 0)
+    }
+
+    fn memcard_clear_fresh(&mut self, port: usize) {
+        if let Some(Some(mc)) = self.sio0.memcards.get_mut(port) {
+            mc.flag &= !0x08;
+        }
+    }
+
     fn memcard_read_frame(&self, port: usize, frame: usize, dst: &mut [u8; 128]) -> bool {
         let Some(Some(mc)) = self.sio0.memcards.get(port) else {
             return false;

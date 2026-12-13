@@ -76,6 +76,12 @@ pub trait BiosHost {
 
     /// Returns `true` if a memory card is present in `port` (`0` or `1`).
     fn memcard_present(&self, port: usize) -> bool;
+    /// Returns `true` if the memory card in `port` still has its fresh-insert flag (FLAG bit 3) set.
+    fn memcard_is_fresh(&self, _port: usize) -> bool {
+        false
+    }
+    /// Clear the memory card's fresh-insert flag (FLAG bit 3) on `port`.
+    fn memcard_clear_fresh(&mut self, _port: usize) {}
     /// Read a 128-byte frame (`0..1024`) from memory card `port`.
     fn memcard_read_frame(&self, port: usize, frame: usize, dst: &mut [u8; 128]) -> bool;
     /// Write a 128-byte frame (`0..1024`) to memory card `port`.
@@ -215,6 +221,8 @@ mod tests {
         ram: Vec<u8>,
         i_stat: u16,
         i_mask: u16,
+        mc_present: [bool; 2],
+        mc_fresh: [bool; 2],
         tty: Vec<u8>,
     }
 
@@ -231,6 +239,8 @@ mod tests {
                 ram: vec![0u8; 2 * 1024 * 1024],
                 i_stat: 0,
                 i_mask: 0,
+                mc_present: [false, false],
+                mc_fresh: [true, true],
                 tty: Vec::new(),
             }
         }
@@ -307,14 +317,32 @@ mod tests {
         fn pad_poll(&self, port: usize) -> Option<(u8, u16, [u8; 4])> {
             if port == 0 { Some((0x41, 0xBFFF, [0x80; 4])) } else { None }
         }
-        fn memcard_present(&self, _port: usize) -> bool {
-            false
+        fn memcard_present(&self, port: usize) -> bool {
+            self.mc_present.get(port).copied().unwrap_or(false)
         }
-        fn memcard_read_frame(&self, _port: usize, _frame: usize, _dst: &mut [u8; 128]) -> bool {
-            false
+        fn memcard_is_fresh(&self, port: usize) -> bool {
+            self.mc_fresh.get(port).copied().unwrap_or(false)
         }
-        fn memcard_write_frame(&mut self, _port: usize, _frame: usize, _src: &[u8; 128]) -> bool {
-            false
+        fn memcard_clear_fresh(&mut self, port: usize) {
+            if let Some(f) = self.mc_fresh.get_mut(port) {
+                *f = false;
+            }
+        }
+        fn memcard_read_frame(&self, port: usize, _frame: usize, dst: &mut [u8; 128]) -> bool {
+            if self.memcard_present(port) {
+                dst.fill(0);
+                true
+            } else {
+                false
+            }
+        }
+        fn memcard_write_frame(&mut self, port: usize, _frame: usize, _src: &[u8; 128]) -> bool {
+            if self.memcard_present(port) {
+                self.mc_fresh[port] = false;
+                true
+            } else {
+                false
+            }
         }
         fn tty_write(&mut self, byte: u8) {
             self.tty.push(byte);
@@ -511,5 +539,76 @@ mod tests {
         let target = ((w70 & 0xFFFF) << 16).wrapping_add(w74 & 0xFFFF);
         assert_eq!(target, rom::RAM_PATCH_SCRATCH);
         assert!((0x8000_0000..0x8001_0000).contains(&target));
+    }
+
+    #[test]
+    fn card_info_transitions_from_new_to_ioe_and_separates_sw_hw_events() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        host.mc_present[0] = true;
+        host.mc_fresh[0] = true;
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        let open_enable = |bios: &mut Bios, host: &mut MockHost, class: u32, spec: u32| -> u32 {
+            host.regs[4] = class;
+            host.regs[5] = spec;
+            host.regs[6] = 0x2000;
+            host.regs[7] = 0;
+            assert!(bios.handle_trap(host, rom::TRAP_B0_BASE + 0x08));
+            let h = host.regs[2];
+            host.regs[4] = h;
+            assert!(bios.handle_trap(host, rom::TRAP_B0_BASE + 0x0C));
+            h
+        };
+        let test_ev = |bios: &mut Bios, host: &mut MockHost, h: u32| -> u32 {
+            host.regs[4] = h;
+            assert!(bios.handle_trap(host, rom::TRAP_B0_BASE + 0x0B));
+            host.regs[2]
+        };
+        let tick_vblank = |bios: &mut Bios, host: &mut MockHost| {
+            host.i_stat = 1 << 0;
+            host.i_mask = 1 << 0;
+            host.cause = 0;
+            assert!(bios.handle_trap(host, rom::TRAP_EXC_ENTER));
+            assert!(bios.handle_trap(host, rom::TRAP_EXC_NEXT));
+        };
+
+        let sw_ioe = open_enable(&mut bios, &mut host, 0xF400_0001, 0x0004);
+        let sw_new = open_enable(&mut bios, &mut host, 0xF400_0001, 0x2000);
+        let sw_to = open_enable(&mut bios, &mut host, 0xF400_0001, 0x8000);
+        let hw_ioe = open_enable(&mut bios, &mut host, 0xF000_0011, 0x0004);
+        let hw_new = open_enable(&mut bios, &mut host, 0xF000_0011, 0x2000);
+
+        // 1. Fresh card: _card_info(0x00) delivers SwCARD NEW on next VBlank, not HwCARD.
+        host.regs[4] = 0x00;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0xAB));
+        assert_eq!(host.regs[2], 1);
+        assert_eq!(test_ev(&mut bios, &mut host, sw_new), 0); // async until VBlank
+        tick_vblank(&mut bios, &mut host);
+        assert_eq!(test_ev(&mut bios, &mut host, sw_new), 1);
+        assert_eq!(test_ev(&mut bios, &mut host, hw_new), 0);
+
+        // 2. _card_write(0x00, 63, buf) clears fresh flag and delivers HwCARD IOE only.
+        host.regs[4] = 0x00;
+        host.regs[5] = 63;
+        host.regs[6] = 0x8001_0000;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x4E));
+        assert_eq!(host.regs[2], 1);
+        tick_vblank(&mut bios, &mut host);
+        assert_eq!(test_ev(&mut bios, &mut host, hw_ioe), 1);
+        assert_eq!(test_ev(&mut bios, &mut host, sw_ioe), 0);
+
+        // 3. Subsequent _card_info(0x00) delivers SwCARD IOE (not NEW again).
+        host.regs[4] = 0x00;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0xAB));
+        tick_vblank(&mut bios, &mut host);
+        assert_eq!(test_ev(&mut bios, &mut host, sw_ioe), 1);
+        assert_eq!(test_ev(&mut bios, &mut host, sw_new), 0);
+
+        // 4. Multitap subslot (0x01) delivers TIMEOUT instead of aliasing slot 0x00.
+        host.regs[4] = 0x01;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0xAB));
+        tick_vblank(&mut bios, &mut host);
+        assert_eq!(test_ev(&mut bios, &mut host, sw_to), 1);
     }
 }
