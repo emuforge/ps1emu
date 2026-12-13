@@ -9,6 +9,7 @@
 # Design
 
 - [Architecture](architecture.md)
+- [Performance](performance.md)
 - [How it was made](how-it-was-made.md)
 
 # Hardware and formats

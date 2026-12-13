@@ -115,6 +115,7 @@ cargo build --release -p ps1emu-dev --features firmware
 
 - External CPU tests (`SingleStepTests/r3000`, MIT, pinned commit `51e227447d0b93882a8f13c87c6cee72819efdd3`) run automatically via `cargo test -p ps1-r3000 --test single_step --release` when `PS1_R3000_TESTS` points to the `v1/` directory (passing with a note when absent).
 - External hardware test EXEs (`JaCzekanski/ps1-tests`, MIT, release `build-158/tests.zip`, SHA-256 `5de0e82854c1a511697a7ade381c2d778ec4b2fff4a7d7ac79e8098c35eb859b`) run directly with `ps1emu-dev run-exe`.
+- Reproducible performance measurements, `perf stat` commands, and equivalence verification live in [Performance](performance.md).
 
 ## The lab (`ps1emu-lab`)
 
