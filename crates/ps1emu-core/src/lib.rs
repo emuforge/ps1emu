@@ -140,6 +140,7 @@ impl System {
 
     /// Run the console until one full video frame completes.
     pub fn step_frame(&mut self) {
+        self.bus.audio_samples.clear();
         let start_frame = self.bus.frame_count;
         let max_cycles = u64::from(self.bus.lines_per_frame())
             * BusState::cycles_per_line_for(self.bus.region)
@@ -151,7 +152,8 @@ impl System {
                 self.bus.service_events(self.cpu.cycles);
             }
         }
-        self.bus.spu.catch_up(self.cpu.cycles, &mut self.bus.audio_samples);
+        self.bus.current_cycle = self.cpu.cycles;
+        self.bus.catch_up_spu();
     }
 
     /// Drain captured TTY console bytes produced by `printf`/`putchar` or DUART TX.
@@ -207,5 +209,38 @@ mod tests {
 
         sys.run_cycles(150);
         assert_ne!(sys.bus.i_stat & Irq::Timer2.mask(), 0);
+    }
+
+    #[test]
+    fn dma4_spu_roundtrips_main_ram_through_spu_ram() {
+        let mut sys = System::default();
+        // Fill 16 bytes at Main RAM 0x2000.
+        for i in 0u32..4 {
+            sys.bus.write32(0x0000_2000 + i * 4, 0xCAFE_0000 | i);
+        }
+        // Enable DMA4 master bit in DPCR (bit 19).
+        sys.bus.write32(0x1F80_10F0, 0x0008_0000);
+        // Set SPU transfer address to 0x1000 (0x0200 * 8) and SPUCNT DMA write mode (bits 5:4 = 2).
+        sys.bus.write16(0x1F80_1DA6, 0x0200);
+        sys.bus.write16(0x1F80_1DAA, 0xC020);
+        // DMA4 RAM -> SPU: 1 block of 4 words.
+        sys.bus.write32(0x1F80_10C0, 0x0000_2000);
+        sys.bus.write32(0x1F80_10C4, 0x0001_0004);
+        sys.bus.write32(0x1F80_10C8, 0x0100_0201);
+        assert_ne!(sys.bus.read32(0x1F80_10C8) & (1 << 24), 0);
+        sys.run_cycles(128);
+        assert_eq!(sys.bus.read32(0x1F80_10C8) & (1 << 24), 0);
+
+        // Read back from SPU RAM 0x1000 into Main RAM 0x3000 via DMA4 SPU -> RAM.
+        sys.bus.write16(0x1F80_1DA6, 0x0200);
+        sys.bus.write16(0x1F80_1DAA, 0xC030);
+        sys.bus.write32(0x1F80_10C0, 0x0000_3000);
+        sys.bus.write32(0x1F80_10C4, 0x0001_0004);
+        sys.bus.write32(0x1F80_10C8, 0x0100_0200);
+        sys.run_cycles(128);
+
+        for i in 0u32..4 {
+            assert_eq!(sys.bus.read32(0x0000_3000 + i * 4), 0xCAFE_0000 | i);
+        }
     }
 }

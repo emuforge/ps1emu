@@ -197,8 +197,11 @@ impl Dma {
             return false;
         }
         match ch.sync_mode() {
-            // Burst mode requires bit 28 (trigger) to start immediately.
-            0 => ch.trigger(),
+            // Burst mode starts on bit 28 (trigger), or immediately when a DREQ-capable
+            // peripheral (CD-ROM / SPU) already asserts its transfer request.
+            0 => {
+                ch.trigger() || idx == DmaChannel::Spu as usize || idx == DmaChannel::Cdrom as usize
+            }
             // Slice and Linked-list start as soon as bit 24 is set.
             1 | 2 => true,
             _ => false,

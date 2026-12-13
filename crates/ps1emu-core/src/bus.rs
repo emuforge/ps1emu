@@ -77,6 +77,8 @@ pub struct BusState {
     pub next_scanline_cycle: u64,
     /// Cached earliest CPU cycle across all scheduled peripheral events.
     pub next_event_cycle: u64,
+    /// Scheduled CPU cycle when an active slice-mode DMA4 (SPU) transfer completes.
+    pub spu_dma_done_cycle: u64,
     /// Total completed frames since reset.
     pub frame_count: u64,
     /// Audio buffer filled lazily by SPU catch-up.
@@ -125,6 +127,7 @@ impl BusState {
             scanline: 0,
             next_scanline_cycle: Self::cycles_per_line_for(region),
             next_event_cycle: Self::cycles_per_line_for(region),
+            spu_dma_done_cycle: u64::MAX,
             frame_count: 0,
             audio_samples: Vec::with_capacity(4096),
             power_on,
@@ -151,6 +154,7 @@ impl BusState {
         self.current_cycle = 0;
         self.scanline = 0;
         self.next_scanline_cycle = Self::cycles_per_line_for(self.region);
+        self.spu_dma_done_cycle = u64::MAX;
         self.frame_count = 0;
         self.audio_samples.clear();
         self.recompute_next_event();
@@ -183,17 +187,33 @@ impl BusState {
         }
     }
 
-    /// Recompute the single `next_event_cycle` horizon across scanlines, timers, and CD-ROM.
+    /// Recompute the single `next_event_cycle` horizon across scanlines, timers, DMA4, and CD-ROM.
     #[inline]
     pub fn recompute_next_event(&mut self) {
-        self.next_event_cycle =
-            self.next_scanline_cycle.min(self.timers.next_event()).min(self.cdrom.next_event());
+        self.next_event_cycle = self
+            .next_scanline_cycle
+            .min(self.timers.next_event())
+            .min(self.cdrom.next_event())
+            .min(self.spu_dma_done_cycle);
     }
 
     /// Latch a hardware IRQ line into `I_STAT`.
     #[inline]
     pub fn raise_irq(&mut self, irq: Irq) {
         self.i_stat |= irq.mask();
+    }
+
+    /// Lazily catch up SPU audio mixing to `current_cycle` and propagate IRQ9.
+    #[inline]
+    pub fn catch_up_spu(&mut self) {
+        // Keep the audio scratch buffer bounded during headless multi-second runs.
+        if self.audio_samples.len() > 32_768 {
+            self.audio_samples.clear();
+        }
+        self.spu.catch_up(self.current_cycle, &mut self.audio_samples);
+        if self.spu.take_irq() {
+            self.raise_irq(Irq::Spu);
+        }
     }
 
     /// Service all scheduled peripheral events up to CPU cycle `now`.
@@ -232,6 +252,13 @@ impl BusState {
         self.cdrom.step_to(now);
         if self.cdrom.take_irq() {
             self.raise_irq(Irq::Cdrom);
+        }
+        if now >= self.spu_dma_done_cycle {
+            self.spu_dma_done_cycle = u64::MAX;
+            self.dma.finish_channel(DmaChannel::Spu as usize);
+            if self.dma.take_irq() {
+                self.raise_irq(Irq::Dma);
+            }
         }
         if self.gpu.take_irq() {
             self.raise_irq(Irq::Gpu);
@@ -387,12 +414,38 @@ impl BusState {
                         self.ram_write32(addr, word);
                         addr = addr.wrapping_add_signed(step) & 0x00FF_FFFC;
                     }
+                } else if ch_idx == DmaChannel::Spu as usize {
+                    self.catch_up_spu();
+                    if ch.from_ram() {
+                        for _ in 0..words {
+                            let word = self.ram_read32(addr);
+                            self.spu.write_dma_word(word);
+                            addr = addr.wrapping_add_signed(step) & 0x00FF_FFFC;
+                        }
+                    } else {
+                        for _ in 0..words {
+                            let word = self.spu.read_dma_word();
+                            self.ram_write32(addr, word);
+                            addr = addr.wrapping_add_signed(step) & 0x00FF_FFFC;
+                        }
+                    }
+                    if self.spu.take_irq() {
+                        self.raise_irq(Irq::Spu);
+                    }
                 }
                 if ch.sync_mode() == 1 {
                     self.dma.channels[ch_idx].madr = addr;
                     self.dma.channels[ch_idx].bcr &= 0xFFFF;
                 }
-                self.dma.finish_channel(ch_idx);
+                if ch_idx == DmaChannel::Spu as usize && ch.sync_mode() == 1 {
+                    // Hardware DMA4 slice transfers pace at ~16 CPU cycles per 32-bit word
+                    // (~4 cycles/byte), allowing CPU execution between blocks.
+                    let delay = u64::from(words).saturating_mul(16).max(16);
+                    self.spu_dma_done_cycle = self.current_cycle.saturating_add(delay);
+                    self.recompute_next_event();
+                } else {
+                    self.dma.finish_channel(ch_idx);
+                }
 
                 if ch_idx == DmaChannel::MdecIn as usize
                     && self.mdec.has_output()
@@ -436,6 +489,7 @@ impl BusState {
             0x1F80_1820 => self.mdec.read_data(),
             0x1F80_1824 => self.mdec.read_status(),
             0x1F80_1C00..=0x1F80_1FFF => {
+                self.catch_up_spu();
                 let off = (phys_addr - 0x1F80_1C00) as u16;
                 let lo = u32::from(self.spu.read16(off));
                 let hi = u32::from(self.spu.read16(off + 2));
@@ -481,9 +535,13 @@ impl BusState {
             0x1F80_1820 => self.mdec.write_command(value),
             0x1F80_1824 => self.mdec.write_control(value),
             0x1F80_1C00..=0x1F80_1FFF => {
+                self.catch_up_spu();
                 let off = (phys_addr - 0x1F80_1C00) as u16;
                 self.spu.write16(off, value as u16);
                 self.spu.write16(off + 2, (value >> 16) as u16);
+                if self.spu.take_irq() {
+                    self.raise_irq(Irq::Spu);
+                }
             }
             // DEV8 DUART TX debug output (`0x1F80_2023`) or POST (`0x1F80_2041`)
             0x1F80_2023 => self.kernel.tty.push(value as u8),
@@ -540,6 +598,7 @@ impl Bus for BusState {
             return u16::from_le_bytes([rom[idx], rom[idx + 1]]);
         }
         if (0x1F80_1C00..=0x1F80_1FFF).contains(&phys_addr) {
+            self.catch_up_spu();
             return self.spu.read16((phys_addr - 0x1F80_1C00) as u16);
         }
         let word = self.read_io32(phys_addr & !3);
@@ -602,7 +661,11 @@ impl Bus for BusState {
             return;
         }
         if (0x1F80_1C00..=0x1F80_1FFF).contains(&phys_addr) {
+            self.catch_up_spu();
             self.spu.write16((phys_addr - 0x1F80_1C00) as u16, value);
+            if self.spu.take_irq() {
+                self.raise_irq(Irq::Spu);
+            }
             return;
         }
         let aligned = phys_addr & !3;
