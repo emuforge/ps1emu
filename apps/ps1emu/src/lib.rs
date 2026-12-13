@@ -187,18 +187,27 @@ fn port2_kind(choice: i32) -> ControllerKind {
     }
 }
 
+/// Radial gain modeling a physical PlayStation DualShock (SCPH-1200) stick potentiometer,
+/// which saturates to `0x00`/`0xFF` before hitting its circular collar so cardinals and
+/// 45-degree diagonals reach full deflection on modern unit-circle gamepads.
+const DUALSHOCK_STICK_GAIN: f32 = 1.33;
+
 /// Convert a signed `forge-app` X axis (`-32767..=32767`, right > 0) to PS1 DualShock byte
-/// (`0x00` left, `0x80` center, `0xFF` right).
+/// (`0x00` left, `0x80` center, `0xFF` right) using DualShock radial scaling and rounding
+/// so Linux `evdev` `-32768` (`-32766` via `gilrs`) reaches `0x00` symmetrically with `0xFF`.
 #[inline]
 fn axis_x_to_ps1(v: i16) -> u8 {
-    (128 + (i32::from(v) * 128) / 32_767).clamp(0, 255) as u8
+    let scaled = ((f32::from(v) / 32_767.0) * 128.0 * DUALSHOCK_STICK_GAIN).round() as i32;
+    (128 + scaled).clamp(0, 255) as u8
 }
 
 /// Convert a signed `forge-app` Y axis (`-32767..=32767`, up > 0) to PS1 DualShock byte
-/// (`0x00` up, `0x80` center, `0xFF` down).
+/// (`0x00` up, `0x80` center, `0xFF` down) using DualShock radial scaling and rounding
+/// so Linux `evdev` `-32768` (`+32766` via `gilrs`) reaches `0x00` symmetrically with `0xFF`.
 #[inline]
 fn axis_y_to_ps1(v: i16) -> u8 {
-    (128 - (i32::from(v) * 128) / 32_767).clamp(0, 255) as u8
+    let scaled = ((f32::from(v) / 32_767.0) * 128.0 * DUALSHOCK_STICK_GAIN).round() as i32;
+    (128 - scaled).clamp(0, 255) as u8
 }
 
 struct Game {
@@ -647,5 +656,28 @@ mod tests {
         assert_eq!(c.buttons & buttons::CROSS, 0);
         // Left stick (+X right, +Y up) -> (0xFF, 0x00); Right stick (-X left, -Y down) -> (0x00, 0xFF).
         assert_eq!(c.axes, [0x00, 0xFF, 0xFF, 0x00]);
+    }
+
+    #[test]
+    fn dualshock_stick_scaling_hits_endpoints_for_evdev_and_circular_diagonals() {
+        // Exact center stays 0x80.
+        assert_eq!(axis_x_to_ps1(0), 0x80);
+        assert_eq!(axis_y_to_ps1(0), 0x80);
+
+        // Linux evdev -32768 arrives via gilrs/controls as +/-32766 and must reach 0x00.
+        assert_eq!(axis_x_to_ps1(-32_766), 0x00);
+        assert_eq!(axis_y_to_ps1(32_766), 0x00);
+        assert_eq!(axis_x_to_ps1(32_767), 0xFF);
+        assert_eq!(axis_y_to_ps1(-32_767), 0xFF);
+
+        // Half tilt stays proportional inside the analog walk range.
+        assert_eq!(axis_x_to_ps1(16_384), 0xD5);
+        assert_eq!(axis_y_to_ps1(16_384), 0x2B);
+
+        // 45-degree full circular diagonal (~0.707 * 32767 = 23170) reaches near-corner deflection.
+        assert!(axis_x_to_ps1(-23_170) <= 0x0A);
+        assert!(axis_y_to_ps1(23_170) <= 0x0A);
+        assert!(axis_x_to_ps1(23_170) >= 0xF5);
+        assert!(axis_y_to_ps1(-23_170) >= 0xF5);
     }
 }
