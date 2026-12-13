@@ -17,6 +17,7 @@ publish = false
 
 [workspace.dependencies]
 forge-disc = { git = "https://github.com/emuforge/forge", rev = "ca9eb44292e6daf4ded39697b2b24617327c2b89" }
+forge-firmware = { git = "https://github.com/emuforge/forge", rev = "ca9eb44292e6daf4ded39697b2b24617327c2b89" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

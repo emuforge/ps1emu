@@ -9,7 +9,15 @@ repository.workspace = true
 homepage.workspace = true
 publish.workspace = true
 
+[features]
+# For developers only, off by default and never enabled in published builds:
+# watches a developer's own PlayStation BIOS dump at its boundary via forge-firmware
+# (https://github.com/emuforge/harness/blob/main/guides/firmware.md).
+firmware = ["dep:forge-firmware"]
+
 [dependencies]
+forge-firmware = { workspace = true, optional = true }
+ps1-bios = { path = "../../crates/ps1-bios" }
 ps1-cdrom = { path = "../../crates/ps1-cdrom" }
 ps1emu-core = { path = "../../crates/ps1emu-core" }
 

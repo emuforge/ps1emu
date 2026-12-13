@@ -31,6 +31,7 @@ fn main() -> ExitCode {
         }
         "run-exe" => run_exe(&args[1..]),
         "disc-info" => disc_info(&args[1..]),
+        "boot-disc" => boot_disc(&args[1..]),
         other => {
             eprintln!("ps1emu-dev: unknown command '{other}'");
             print_usage();
@@ -49,6 +50,16 @@ fn print_usage() {
     println!("    --dump-screen <out.ppm>               Write active display RGB PPM at end");
     println!(
         "  disc-info <file.chd|.cue|.zip|.disk1>   Inspect tracks, ISO-9660 volume, and SYSTEM.CNF"
+    );
+    println!(
+        "  boot-disc [disc] [options]              Boot a disc from reset (built-in BIOS by default)"
+    );
+    println!("    --frames N                            Number of frames to run (default 300)");
+    println!("    --dump-vram <out.ppm>                 Write 1024x512 RGB PPM of VRAM at end");
+    println!("    --dump-screen <out.ppm>               Write active display RGB PPM at end");
+    #[cfg(feature = "firmware")]
+    println!(
+        "    --firmware <bios.bin>                 Local dev only: run developer's own 512 KiB BIOS dump"
     );
 }
 
@@ -265,5 +276,154 @@ fn disc_info(args: &[String]) -> ExitCode {
             }
         }
     }
+    ExitCode::SUCCESS
+}
+
+fn boot_disc(args: &[String]) -> ExitCode {
+    let mut disc_path: Option<&str> = None;
+    let mut frames: u32 = 300;
+    let mut dump_vram: Option<&str> = None;
+    let mut dump_screen: Option<&str> = None;
+    #[cfg(feature = "firmware")]
+    let mut firmware_path: Option<&str> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--frames" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--frames requires a value");
+                    return ExitCode::FAILURE;
+                }
+                match args[i].parse::<u32>() {
+                    Ok(n) => frames = n,
+                    Err(_) => {
+                        eprintln!("invalid --frames value '{}'", args[i]);
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "--dump-vram" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--dump-vram requires a path");
+                    return ExitCode::FAILURE;
+                }
+                dump_vram = Some(&args[i]);
+            }
+            "--dump-screen" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--dump-screen requires a path");
+                    return ExitCode::FAILURE;
+                }
+                dump_screen = Some(&args[i]);
+            }
+            #[cfg(feature = "firmware")]
+            "--firmware" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--firmware requires a path");
+                    return ExitCode::FAILURE;
+                }
+                firmware_path = Some(&args[i]);
+            }
+            path if !path.starts_with('-') => disc_path = Some(path),
+            other => {
+                eprintln!("unknown flag '{other}'");
+                return ExitCode::FAILURE;
+            }
+        }
+        i += 1;
+    }
+
+    let mut sys = System::new(Region::Ntsc, Default::default());
+
+    if let Some(path_str) = disc_path {
+        let disc = match open_disc_any(Path::new(path_str)) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("failed to open disc '{path_str}': {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        sys.insert_disc(disc);
+    }
+
+    #[cfg(feature = "firmware")]
+    if let Some(fw_path) = firmware_path {
+        let bytes = match std::fs::read(fw_path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("failed to read firmware '{fw_path}': {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if bytes.len() != ps1_bios::BIOS_ROM_BYTES {
+            eprintln!(
+                "firmware size mismatch: got {} bytes, expected {} bytes",
+                bytes.len(),
+                ps1_bios::BIOS_ROM_BYTES
+            );
+            return ExitCode::FAILURE;
+        }
+        let _ = forge_firmware::identify(&bytes, &[]);
+        sys.bus.bios.rom_mut().copy_from_slice(&bytes);
+        eprintln!("boot-disc: loaded local developer firmware dump ({} KiB)", bytes.len() / 1024);
+    }
+
+    let mut stdout = std::io::stdout().lock();
+    let start = std::time::Instant::now();
+    for _ in 0..frames {
+        sys.step_frame();
+        let tty = sys.take_tty();
+        if !tty.is_empty() {
+            let _ = stdout.write_all(&tty);
+            let _ = stdout.flush();
+        }
+    }
+    let elapsed = start.elapsed();
+
+    let mut screen_rgb = Vec::new();
+    let (w, h) = sys.bus.gpu.read_display_rgb24(&mut screen_rgb);
+    let non_black = screen_rgb.as_chunks::<3>().0.iter().filter(|p| **p != [0, 0, 0]).count();
+    let vram_non_zero = sys.bus.gpu.vram().iter().filter(|&&px| px != 0).count();
+    let fps = f64::from(frames) / elapsed.as_secs_f64().max(1e-9);
+    eprintln!(
+        "ran {frames} frames in {:.2}s ({fps:.1} fps): pc=0x{:08X} sp=0x{:08X} sr=0x{:08X} istat=0x{:04X} imask=0x{:04X} display={w}x{h} non_black={non_black} vram_nz={vram_non_zero} audio_last_frame={}",
+        elapsed.as_secs_f64(),
+        sys.cpu.pc,
+        sys.cpu.regs[29],
+        sys.cpu.cop0.sr,
+        sys.bus.i_stat,
+        sys.bus.i_mask,
+        sys.bus.audio_samples.len() / 2,
+    );
+
+    if let Some(out_path) = dump_vram {
+        let vram = sys.bus.gpu.vram();
+        let mut rgb = Vec::with_capacity(vram.len() * 3);
+        for &px in vram {
+            let r = ((px & 0x1F) << 3) as u8;
+            let g = (((px >> 5) & 0x1F) << 3) as u8;
+            let b = (((px >> 10) & 0x1F) << 3) as u8;
+            rgb.push(r | (r >> 5));
+            rgb.push(g | (g >> 5));
+            rgb.push(b | (b >> 5));
+        }
+        if let Err(e) = write_ppm(out_path, 1024, 512, &rgb) {
+            eprintln!("failed to write VRAM PPM '{out_path}': {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    if let Some(out_path) = dump_screen
+        && let Err(e) = write_ppm(out_path, w, h, &screen_rgb)
+    {
+        eprintln!("failed to write screen PPM '{out_path}': {e}");
+        return ExitCode::FAILURE;
+    }
+
     ExitCode::SUCCESS
 }
