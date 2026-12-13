@@ -773,9 +773,8 @@ impl Cdrom {
                 let prev_int = self.hintsts & 0x07;
                 self.hintsts &= !(value & 0x1F);
                 if prev_int != 0 && (self.hintsts & 0x07) == 0 {
-                    // Acknowledging the HC05 INT drains any unread result FIFO bytes.
-                    self.result_len = 0;
-                    self.result_pos = 0;
+                    // Preserve unread Result FIFO bytes until drained by CPU reads or replaced
+                    // by the next HC05 response (PsyQ CD_intr acknowledges HINTSTS before reading RESULT).
                     if !self.response_queue.is_empty() {
                         self.promote_due_cycle =
                             self.current_cycle.saturating_add(IRQ_PROMOTE_CYCLES);
@@ -1891,5 +1890,29 @@ mod tests {
         cd.write8(0, 0);
         cd.write8(3, 0x80);
         assert_eq!(cd.read8(2), 0x22);
+    }
+
+    #[test]
+    fn hclrctl_ack_preserves_result_fifo_until_read() {
+        let mut cd = Cdrom::new();
+        cd.insert_memory_disc(
+            vec![Track { number: 1, kind: TrackKind::Data, pause: 0, start: 0, end: 1 }],
+            vec![make_mode2_sector(0, 0x00)],
+        );
+
+        // Issue Nop (0x01) -> INT3(stat = 0x02).
+        cd.write8(0, 0);
+        cd.write8(1, 0x01);
+        cd.step_to(30_000);
+
+        // Acknowledge HINTSTS BEFORE reading RESULT (early PsyQ CD_intr order).
+        cd.write8(0, 1);
+        assert_eq!(cd.read8(3) & 0x07, 3);
+        cd.write8(3, 0x07);
+
+        // RSLRRDY (HSTS bit 5) must remain set and RESULT must still yield 0x02.
+        assert_ne!(cd.read8(0) & 0x20, 0, "RSLRRDY must stay set after HCLRCTL ack");
+        assert_eq!(cd.read8(1), 0x02);
+        assert_eq!(cd.read8(0) & 0x20, 0, "RSLRRDY clears once all result bytes are read");
     }
 }
