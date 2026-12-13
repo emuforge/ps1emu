@@ -87,6 +87,10 @@ pub struct BusState {
     pub audio_samples: Vec<i16>,
     /// Power-on configuration.
     pub power_on: PowerOn,
+    /// Developer-only: when true, record data reads from BIOS ROM (`0x1FC0_0000..0x1FC8_0000`).
+    pub watch_bios_reads: bool,
+    /// Developer-only: recorded BIOS ROM byte offsets read while `watch_bios_reads` is active.
+    pub watched_bios_reads: Vec<u32>,
 }
 
 forge_state::state_struct!(BusState {
@@ -114,7 +118,7 @@ forge_state::state_struct!(BusState {
     spu_dma_done_cycle,
     frame_count,
     power_on,
-} skip { audio_samples });
+} skip { audio_samples, watch_bios_reads, watched_bios_reads });
 
 impl BusState {
     /// Allocate and reset all PlayStation memories and peripherals.
@@ -161,6 +165,8 @@ impl BusState {
             frame_count: 0,
             audio_samples: Vec::with_capacity(4096),
             power_on,
+            watch_bios_reads: false,
+            watched_bios_reads: Vec::new(),
         };
         bus.cdrom.set_region(match region {
             Region::Ntsc => CdRegion::NtscU,
@@ -194,6 +200,41 @@ impl BusState {
         self.frame_count = 0;
         self.audio_samples.clear();
         self.recompute_next_event();
+    }
+
+    /// Clone full motherboard state while sharing the underlying CD-ROM disc handle
+    /// (for developer `forge-firmware` boundary comparison).
+    #[must_use]
+    pub fn clone_shared(&self) -> Self {
+        Self {
+            ram: self.ram.clone(),
+            scratchpad: self.scratchpad.clone(),
+            bios: self.bios.clone(),
+            gte: self.gte.clone(),
+            gpu: self.gpu.clone(),
+            spu: self.spu.clone(),
+            cdrom: self.cdrom.clone_shared(),
+            mdec: self.mdec.clone(),
+            dma: self.dma.clone(),
+            sio0: self.sio0.clone(),
+            timers: self.timers.clone(),
+            kernel: self.kernel.clone(),
+            i_stat: self.i_stat,
+            i_mask: self.i_mask,
+            mem_ctrl: self.mem_ctrl,
+            ram_size: self.ram_size,
+            region: self.region,
+            current_cycle: self.current_cycle,
+            scanline: self.scanline,
+            next_scanline_cycle: self.next_scanline_cycle,
+            next_event_cycle: self.next_event_cycle,
+            spu_dma_done_cycle: self.spu_dma_done_cycle,
+            frame_count: self.frame_count,
+            audio_samples: Vec::new(),
+            power_on: self.power_on,
+            watch_bios_reads: false,
+            watched_bios_reads: Vec::new(),
+        }
     }
 
     /// CPU cycles per scanline for `region`.
@@ -679,7 +720,11 @@ impl Bus for BusState {
             return self.scratchpad[(phys_addr & 0x3FF) as usize];
         }
         if (0x1FC0_0000..0x1FC8_0000).contains(&phys_addr) {
-            return self.bios.rom()[(phys_addr & 0x0007_FFFF) as usize];
+            let off = phys_addr & 0x0007_FFFF;
+            if self.watch_bios_reads {
+                self.watched_bios_reads.push(off);
+            }
+            return self.bios.rom()[off as usize];
         }
         if phys_addr == 0x1F80_1040 {
             self.sio0.step_to(self.current_cycle);
@@ -708,7 +753,12 @@ impl Bus for BusState {
             return u16::from_le_bytes([self.scratchpad[idx], self.scratchpad[idx + 1]]);
         }
         if (0x1FC0_0000..0x1FC8_0000).contains(&phys_addr) {
-            let idx = (phys_addr & 0x0007_FFFE) as usize;
+            let off = phys_addr & 0x0007_FFFE;
+            if self.watch_bios_reads {
+                self.watched_bios_reads.push(off);
+                self.watched_bios_reads.push(off + 1);
+            }
+            let idx = off as usize;
             let rom = self.bios.rom();
             return u16::from_le_bytes([rom[idx], rom[idx + 1]]);
         }
@@ -739,7 +789,13 @@ impl Bus for BusState {
             return u32::from_le_bytes(self.scratchpad[idx..idx + 4].try_into().unwrap());
         }
         if (0x1FC0_0000..0x1FC8_0000).contains(&phys_addr) {
-            let idx = (phys_addr & 0x0007_FFFC) as usize;
+            let off = phys_addr & 0x0007_FFFC;
+            if self.watch_bios_reads {
+                for b in 0..4 {
+                    self.watched_bios_reads.push(off + b);
+                }
+            }
+            let idx = off as usize;
             return u32::from_le_bytes(self.bios.rom()[idx..idx + 4].try_into().unwrap());
         }
         self.read_io32(phys_addr)

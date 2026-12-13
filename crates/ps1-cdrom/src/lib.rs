@@ -61,10 +61,11 @@ impl CdRegion {
     }
 }
 
-/// Disc backend: either a real `forge-disc` image (`.chd`/`.cue`/`.zip`) or an
-/// in-memory disc used for unit tests.
+/// Disc backend: either a real `forge-disc` image (`.chd`/`.cue`/`.zip`), a shared
+/// cloneable handle for developer boundary comparison, or an in-memory disc for unit tests.
 enum DiscImage {
     Forge(Disc),
+    Shared { disc: std::sync::Arc<std::sync::Mutex<Disc>>, tracks: Vec<Track>, sectors: u32 },
     Memory { tracks: Vec<Track>, sectors: Vec<[u8; SECTOR]> },
 }
 
@@ -72,6 +73,9 @@ impl std::fmt::Debug for DiscImage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Forge(d) => f.debug_tuple("Forge").field(d).finish(),
+            Self::Shared { tracks, sectors, .. } => {
+                f.debug_struct("Shared").field("tracks", tracks).field("sectors", sectors).finish()
+            }
             Self::Memory { tracks, sectors } => f
                 .debug_struct("Memory")
                 .field("tracks", tracks)
@@ -85,6 +89,7 @@ impl DiscImage {
     fn tracks(&self) -> &[Track] {
         match self {
             Self::Forge(d) => d.tracks(),
+            Self::Shared { tracks, .. } => tracks,
             Self::Memory { tracks, .. } => tracks,
         }
     }
@@ -92,6 +97,7 @@ impl DiscImage {
     fn sectors(&self) -> u32 {
         match self {
             Self::Forge(d) => d.sectors(),
+            Self::Shared { sectors, .. } => *sectors,
             Self::Memory { tracks, sectors } => {
                 tracks.last().map_or(sectors.len() as u32, |t| t.end)
             }
@@ -109,6 +115,7 @@ impl DiscImage {
     fn read(&mut self, lba: u32, buf: &mut [u8; SECTOR]) -> bool {
         match self {
             Self::Forge(d) => d.read(lba, buf).is_ok(),
+            Self::Shared { disc, .. } => disc.lock().expect("disc lock").read(lba, buf).is_ok(),
             Self::Memory { sectors, .. } => {
                 if let Some(sec) = sectors.get(lba as usize) {
                     buf.copy_from_slice(sec);
@@ -117,6 +124,20 @@ impl DiscImage {
                     false
                 }
             }
+        }
+    }
+
+    fn clone_shared(&self) -> Option<Self> {
+        match self {
+            Self::Shared { disc, tracks, sectors } => Some(Self::Shared {
+                disc: std::sync::Arc::clone(disc),
+                tracks: tracks.clone(),
+                sectors: *sectors,
+            }),
+            Self::Memory { tracks, sectors } => {
+                Some(Self::Memory { tracks: tracks.clone(), sectors: sectors.clone() })
+            }
+            Self::Forge(_) => None,
         }
     }
 }
@@ -1483,6 +1504,81 @@ impl Cdrom {
             (0x01, 0x01, rmm, rss, rff, amm, ass, asect)
         }
     }
+    /// Insert a shared cloneable `forge-disc` image (for developer firmware boundary watching).
+    pub fn insert_shared_disc(&mut self, disc: std::sync::Arc<std::sync::Mutex<Disc>>) {
+        let (tracks, sectors) = {
+            let guard = disc.lock().expect("disc lock");
+            (guard.tracks().to_vec(), guard.sectors())
+        };
+        self.disc = Some(DiscImage::Shared { disc, tracks, sectors });
+        self.shell_open = false;
+        self.motor_on = true;
+    }
+
+    /// Clone controller state while sharing the underlying disc handle (when inserted via
+    /// [`Cdrom::insert_shared_disc`] or [`Cdrom::insert_memory_disc`]).
+    #[must_use]
+    pub fn clone_shared(&self) -> Self {
+        Self {
+            disc: self.disc.as_ref().and_then(DiscImage::clone_shared),
+            region: self.region,
+            shell_open: self.shell_open,
+            shell_was_open: self.shell_was_open,
+            index: self.index,
+            hintmsk: self.hintmsk,
+            hintsts: self.hintsts,
+            hchpctl: self.hchpctl,
+            adpctl: self.adpctl,
+            soundmap_ci: self.soundmap_ci,
+            soundmap_buf: self.soundmap_buf.clone(),
+            atv_pending: self.atv_pending,
+            atv_active: self.atv_active,
+            param_fifo: self.param_fifo.clone(),
+            result_fifo: self.result_fifo,
+            result_len: self.result_len,
+            result_pos: self.result_pos,
+            pending_sector: self.pending_sector,
+            has_pending_sector: self.has_pending_sector,
+            data_fifo: self.data_fifo,
+            data_len: self.data_len,
+            data_pos: self.data_pos,
+            mode: self.mode,
+            effective_whole_sector: self.effective_whole_sector,
+            filter_file: self.filter_file,
+            filter_channel: self.filter_channel,
+            muted: self.muted,
+            motor_on: self.motor_on,
+            seeking: self.seeking,
+            drive_mode: self.drive_mode,
+            xa_playing: self.xa_playing,
+            current_lba: self.current_lba,
+            setloc_lba: self.setloc_lba,
+            setloc_pending: self.setloc_pending,
+            play_track: self.play_track,
+            last_header: self.last_header,
+            has_last_header: self.has_last_header,
+            report_peak_right: self.report_peak_right,
+            current_cycle: self.current_cycle,
+            pending_cmd: self.pending_cmd,
+            cmd_due_cycle: self.cmd_due_cycle,
+            second_stage: self.second_stage,
+            second_due_cycle: self.second_due_cycle,
+            sector_due_cycle: self.sector_due_cycle,
+            promote_due_cycle: self.promote_due_cycle,
+            response_queue: self.response_queue.clone(),
+            irq_line: self.irq_line,
+            irq_requested: self.irq_requested,
+            xa: self.xa.clone(),
+            audio_out: self.audio_out.clone(),
+        }
+    }
+
+    /// Current 0-based disc head LBA (`0` = MSF `00:02:00`).
+    #[inline]
+    pub const fn current_lba(&self) -> u32 {
+        self.current_lba
+    }
+
     /// Format a compact diagnostic summary of CD-ROM controller state.
     pub fn debug_summary(&self) -> String {
         format!(

@@ -2,6 +2,9 @@
 //! benchmarks, and diagnostics.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "firmware")]
+mod compare;
+
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -32,6 +35,9 @@ fn main() -> ExitCode {
         "run-exe" => run_exe(&args[1..]),
         "disc-info" => disc_info(&args[1..]),
         "boot-disc" => boot_disc(&args[1..]),
+        "sweep-compare" => sweep_compare(&args[1..]),
+        #[cfg(feature = "firmware")]
+        "compare-bios" => compare_bios(&args[1..]),
         other => {
             eprintln!("ps1emu-dev: unknown command '{other}'");
             print_usage();
@@ -60,6 +66,19 @@ fn print_usage() {
     #[cfg(feature = "firmware")]
     println!(
         "    --firmware <bios.bin>                 Local dev only: run developer's own 512 KiB BIOS dump"
+    );
+    println!(
+        "  sweep-compare <dir> [options]           Multi-threaded telemetry sweep with scripted inputs"
+    );
+    println!("    --threads N                           Worker thread count (default 12)");
+    println!("    --frames N                            Game frames per disc (default 1800)");
+    #[cfg(feature = "firmware")]
+    println!(
+        "    --firmware <bios.bin>                 Local dev only: compare side-by-side against BIOS dump"
+    );
+    #[cfg(feature = "firmware")]
+    println!(
+        "  compare-bios <disc> --firmware <bios>   Watch BIOS calls via forge-firmware (local dev only)"
     );
 }
 
@@ -594,5 +613,546 @@ fn boot_disc(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    ExitCode::SUCCESS
+}
+
+#[derive(Clone, Debug)]
+struct Telemetry {
+    nb_frames: u32,
+    unique_frames: u32,
+    final_nb: usize,
+    final_res: (usize, usize),
+    audio_active_frames: u32,
+    audio_peak: u16,
+    audio_clipped: u64,
+    spu_nz: usize,
+    lba_moves: u32,
+    final_lba: u32,
+    irqs_per_frame: f64,
+    faults: u64,
+    final_pc: u32,
+    tty_timeouts: u32,
+    tty_sample: String,
+    unimpl_bios: Vec<u16>,
+    fps: f64,
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+fn format_bios_code(code: u16) -> String {
+    let tbl = match code >> 8 {
+        0 => "A0",
+        1 => "B0",
+        _ => "C0",
+    };
+    format!("{tbl}:{:02X}", code & 0xFF)
+}
+
+fn scripted_buttons(game_frame: u32) -> u16 {
+    if game_frame < 300 {
+        return 0;
+    }
+    let phase = (game_frame - 300) % 120;
+    let mut pressed = 0u16;
+    if phase < 15 {
+        pressed |= ps1emu_core::buttons::START;
+    } else if (40..55).contains(&phase) {
+        pressed |= ps1emu_core::buttons::CROSS;
+    } else if (80..95).contains(&phase) {
+        pressed |= ps1emu_core::buttons::START;
+    }
+    if game_frame >= 1200 {
+        if (20..60).contains(&phase) {
+            pressed |= ps1emu_core::buttons::UP;
+        } else if (65..105).contains(&phase) {
+            pressed |= ps1emu_core::buttons::RIGHT;
+        }
+    }
+    pressed
+}
+
+fn run_game_telemetry(
+    path: &Path,
+    game_frames: u32,
+    firmware: Option<&[u8]>,
+) -> Result<Telemetry, String> {
+    let mut disc = open_disc_any(path)?;
+    let region = ps1emu_core::detect_disc_region(&mut disc).unwrap_or(Region::Ntsc);
+    let mut sys = System::new(region, Default::default());
+    sys.bus.cdrom.set_region(match region {
+        Region::Ntsc => ps1_cdrom::CdRegion::NtscU,
+        Region::Pal => ps1_cdrom::CdRegion::Pal,
+    });
+    sys.insert_disc(disc);
+
+    let boot_offset = if let Some(fw) = firmware {
+        sys.bus.bios.rom_mut().copy_from_slice(fw);
+        sys.bus.bios.disable_traps();
+        600u32
+    } else {
+        0u32
+    };
+
+    let total_frames = boot_offset + game_frames;
+    let mut rgb = Vec::new();
+    let mut seen_hashes = std::collections::HashSet::<u64>::new();
+    let mut nb_frames = 0u32;
+    let mut audio_active_frames = 0u32;
+    let mut audio_peak = 0u16;
+    let mut audio_clipped = 0u64;
+    let mut lba_moves = 0u32;
+    let mut last_lba = sys.bus.cdrom.current_lba();
+    let mut tty_buf = Vec::<u8>::new();
+
+    let start = std::time::Instant::now();
+    for frame in 0..total_frames {
+        let gframe = frame.saturating_sub(boot_offset);
+        let pressed = if frame >= boot_offset { scripted_buttons(gframe) } else { 0 };
+        sys.set_controller_state(0, !pressed, [0x80; 4]);
+        sys.step_frame();
+
+        if frame < boot_offset {
+            let _ = sys.take_tty();
+            continue;
+        }
+
+        let tty = sys.take_tty();
+        if !tty.is_empty() && tty_buf.len() < 4096 {
+            tty_buf.extend_from_slice(&tty);
+        }
+
+        let audio = sys.audio();
+        let pk = audio.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        audio_peak = audio_peak.max(pk);
+        if pk > 32 {
+            audio_active_frames += 1;
+        }
+        audio_clipped += audio.iter().filter(|&&s| s == i16::MAX || s == i16::MIN).count() as u64;
+
+        if gframe % 60 == 59 || gframe + 1 == game_frames {
+            let cur_lba = sys.bus.cdrom.current_lba();
+            if cur_lba != last_lba {
+                lba_moves += 1;
+                last_lba = cur_lba;
+            }
+            let _ = sys.read_display_rgb24(&mut rgb);
+            let nb = rgb.as_chunks::<3>().0.iter().filter(|p| **p != [0, 0, 0]).count();
+            if nb > 200 {
+                nb_frames += 1;
+                seen_hashes.insert(fnv1a_64(&rgb));
+            }
+        }
+    }
+    let elapsed = start.elapsed().as_secs_f64().max(1e-9);
+    let final_res = sys.read_display_rgb24(&mut rgb);
+    let final_nb = rgb.as_chunks::<3>().0.iter().filter(|p| **p != [0, 0, 0]).count();
+    let spu_nz = sys.bus.spu.ram().iter().filter(|&&b| b != 0).count();
+    let exc = sys.bus.bios.exc_counts();
+    let tty_str = String::from_utf8_lossy(&tty_buf);
+    let mut tty_timeouts = 0u32;
+    let mut tty_sample = String::new();
+    for line in tty_str.lines() {
+        let lower = line.to_ascii_lowercase();
+        let is_hw_error = lower.contains("vsync: timeout")
+            || lower.contains("intr timeout")
+            || lower.contains("cd timeout")
+            || lower.contains("sector error")
+            || lower.contains("cdread: error")
+            || lower.contains("disk error")
+            || lower.contains("read error")
+            || lower.contains("fatal")
+            || lower.contains("panic");
+        if is_hw_error {
+            tty_timeouts += 1;
+            if tty_sample.is_empty() {
+                tty_sample = line.trim().chars().take(60).collect();
+            }
+        }
+    }
+
+    Ok(Telemetry {
+        nb_frames,
+        unique_frames: seen_hashes.len() as u32,
+        final_nb,
+        final_res,
+        audio_active_frames,
+        audio_peak,
+        audio_clipped,
+        spu_nz,
+        lba_moves,
+        final_lba: sys.bus.cdrom.current_lba(),
+        irqs_per_frame: exc[2] as f64 / f64::from(game_frames.max(1)),
+        faults: exc[3],
+        final_pc: sys.cpu.pc,
+        tty_timeouts,
+        tty_sample,
+        unimpl_bios: sys.bus.bios.unimpl_calls().to_vec(),
+        fps: f64::from(total_frames) / elapsed,
+    })
+}
+
+fn is_healthy(t: &Telemetry, frames: u32) -> bool {
+    let stalled_pc = t.final_pc == 0 || t.final_pc == ps1_bios::rom::IDLE_LOOP_PC;
+    let audio_pct = (t.audio_active_frames * 100) / frames.max(1);
+    t.nb_frames >= 5
+        && t.unique_frames >= 4
+        && t.faults == 0
+        && t.tty_timeouts == 0
+        && !stalled_pc
+        && audio_pct >= 10
+}
+
+fn sweep_compare(args: &[String]) -> ExitCode {
+    let mut dir: Option<&str> = None;
+    let mut threads: usize = 12;
+    let mut frames: u32 = 1800;
+    #[cfg(feature = "firmware")]
+    let mut firmware_path: Option<&str> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--threads" => {
+                i += 1;
+                threads = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(12).max(1);
+            }
+            "--frames" => {
+                i += 1;
+                frames = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(1800).max(60);
+            }
+            #[cfg(feature = "firmware")]
+            "--firmware" => {
+                i += 1;
+                firmware_path = args.get(i).map(String::as_str);
+            }
+            p if !p.starts_with('-') => dir = Some(p),
+            other => {
+                eprintln!("sweep-compare: unknown flag '{other}'");
+                return ExitCode::FAILURE;
+            }
+        }
+        i += 1;
+    }
+
+    let Some(dir_str) = dir else {
+        eprintln!(
+            "usage: ps1emu-dev sweep-compare <dir> [--threads 12] [--frames 1800] [--firmware <path>]"
+        );
+        return ExitCode::FAILURE;
+    };
+
+    let mut discs: Vec<std::path::PathBuf> = match std::fs::read_dir(dir_str) {
+        Ok(rd) => rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("chd")
+                            || ext.eq_ignore_ascii_case("cue")
+                            || ext.eq_ignore_ascii_case("disk1")
+                            || ext.eq_ignore_ascii_case("disk2")
+                    })
+            })
+            .collect(),
+        Err(e) => {
+            eprintln!("failed to read directory '{dir_str}': {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    discs.sort();
+    if discs.is_empty() {
+        eprintln!("no disc images found in '{dir_str}'");
+        return ExitCode::FAILURE;
+    }
+
+    #[cfg(feature = "firmware")]
+    let fw_bytes: Option<Vec<u8>> = if let Some(fp) = firmware_path {
+        let bytes = match std::fs::read(fp) {
+            Ok(b) if b.len() == ps1_bios::BIOS_ROM_BYTES => b,
+            Ok(b) => {
+                eprintln!("firmware size mismatch: got {} bytes", b.len());
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("failed to read firmware '{fp}': {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let _ = forge_firmware::identify(&bytes, &[]);
+        Some(bytes)
+    } else {
+        None
+    };
+    #[cfg(not(feature = "firmware"))]
+    let fw_bytes: Option<Vec<u8>> = None;
+
+    let total = discs.len();
+    let workers = threads.min(total);
+    eprintln!(
+        "sweep-compare: {total} discs, {frames} frames/game, {workers} threads, compare_ref={}",
+        fw_bytes.is_some()
+    );
+
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let done_cnt = std::sync::atomic::AtomicUsize::new(0);
+    type SweepRow = (String, Result<Telemetry, String>, Option<Result<Telemetry, String>>);
+    let results: std::sync::Mutex<Vec<SweepRow>> = std::sync::Mutex::new(Vec::with_capacity(total));
+    let t0 = std::time::Instant::now();
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= total {
+                    break;
+                }
+                let path = &discs[idx];
+                let name = path
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let ours = run_game_telemetry(path, frames, None);
+                let ref_res = fw_bytes.as_deref().map(|fw| run_game_telemetry(path, frames, Some(fw)));
+                let done = done_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                let tag = match (&ours, &ref_res) {
+                    (Ok(o), Some(Ok(r))) => {
+                        let oh = is_healthy(o, frames);
+                        let rh = is_healthy(r, frames);
+                        if oh {
+                            "OK"
+                        } else if rh && !oh {
+                            "BIOS_GAP"
+                        } else if !rh && !oh {
+                            "HW_BUG"
+                        } else {
+                            "WARN"
+                        }
+                    }
+                    (Ok(o), None) => {
+                        if is_healthy(o, frames) { "OK" } else { "WARN" }
+                    }
+                    _ => "ERR",
+                };
+                if let Ok(o) = &ours {
+                    let aud = (o.audio_active_frames * 100) / frames.max(1);
+                    let ref_info = match &ref_res {
+                        Some(Ok(r)) => format!(
+                            " | ref: nb={} uniq={} aud={}% lba={} to={}",
+                            r.nb_frames,
+                            r.unique_frames,
+                            (r.audio_active_frames * 100) / frames.max(1),
+                            r.lba_moves,
+                            r.tty_timeouts
+                        ),
+                        _ => String::new(),
+                    };
+                    eprintln!(
+                        "[{done:2}/{total}] {tag:8} {name:<44} nb={:2} uniq={:2} aud={:3}% spu={:3}K lba={:2} irq={:4.1}/f to={:2} pc=0x{:08X} ({:.0}fps){ref_info}",
+                        o.nb_frames,
+                        o.unique_frames,
+                        aud,
+                        o.spu_nz / 1024,
+                        o.lba_moves,
+                        o.irqs_per_frame,
+                        o.tty_timeouts,
+                        o.final_pc,
+                        o.fps,
+                    );
+                }
+                results.lock().unwrap().push((name, ours, ref_res));
+            });
+        }
+    });
+
+    let mut rows = results.into_inner().unwrap();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut ok_n = 0usize;
+    let mut bios_gaps = Vec::<String>::new();
+    let mut hw_bugs = Vec::<String>::new();
+    let mut warns = Vec::<String>::new();
+    let mut unimpl_freq = std::collections::BTreeMap::<u16, usize>::new();
+
+    for (name, ours, ref_res) in &rows {
+        let Ok(o) = ours else {
+            warns.push(format!("{name}: open/run error"));
+            continue;
+        };
+        for &c in &o.unimpl_bios {
+            *unimpl_freq.entry(c).or_default() += 1;
+        }
+        let oh = is_healthy(o, frames);
+        let aud = (o.audio_active_frames * 100) / frames.max(1);
+        let unimpl_str: Vec<String> = o.unimpl_bios.iter().map(|&c| format_bios_code(c)).collect();
+        let detail = format!(
+            "{name}: nb={} uniq={} fin={} aud={aud}% pk={} clip={} spu={}K lba={}(@{}) irq={:.1}/f faults={} to={} ({}) pc=0x{:08X} res={}x{} unimpl=[{}]",
+            o.nb_frames,
+            o.unique_frames,
+            o.final_nb,
+            o.audio_peak,
+            o.audio_clipped,
+            o.spu_nz / 1024,
+            o.lba_moves,
+            o.final_lba,
+            o.irqs_per_frame,
+            o.faults,
+            o.tty_timeouts,
+            o.tty_sample,
+            o.final_pc,
+            o.final_res.0,
+            o.final_res.1,
+            unimpl_str.join(","),
+        );
+        match ref_res {
+            Some(Ok(r)) => {
+                let rh = is_healthy(r, frames);
+                let r_aud = (r.audio_active_frames * 100) / frames.max(1);
+                if oh {
+                    ok_n += 1;
+                } else if rh {
+                    bios_gaps.push(format!(
+                        "{detail} || REF(nb={} uniq={} aud={r_aud}% lba={} to={} pc=0x{:08X})",
+                        r.nb_frames, r.unique_frames, r.lba_moves, r.tty_timeouts, r.final_pc
+                    ));
+                } else {
+                    hw_bugs.push(format!(
+                        "{detail} || REF(nb={} uniq={} aud={r_aud}% lba={} to={} pc=0x{:08X} {})",
+                        r.nb_frames,
+                        r.unique_frames,
+                        r.lba_moves,
+                        r.tty_timeouts,
+                        r.final_pc,
+                        r.tty_sample
+                    ));
+                }
+            }
+            _ => {
+                if oh {
+                    ok_n += 1;
+                } else {
+                    warns.push(detail);
+                }
+            }
+        }
+    }
+
+    println!("\n=== SWEEP SUMMARY ({total} discs in {:.1}s) ===", t0.elapsed().as_secs_f64());
+    println!(
+        "OK: {ok_n}  |  BIOS_GAP (ref ok, ours fail): {}  |  HW_BUG (both fail): {}  |  WARN: {}",
+        bios_gaps.len(),
+        hw_bugs.len(),
+        warns.len()
+    );
+    if !bios_gaps.is_empty() {
+        println!("\n--- BIOS_GAP ({}) ---", bios_gaps.len());
+        for line in &bios_gaps {
+            println!("  {line}");
+        }
+    }
+    if !hw_bugs.is_empty() {
+        println!("\n--- HW_BUG ({}) ---", hw_bugs.len());
+        for line in &hw_bugs {
+            println!("  {line}");
+        }
+    }
+    if !warns.is_empty() {
+        println!("\n--- WARN ({}) ---", warns.len());
+        for line in &warns {
+            println!("  {line}");
+        }
+    }
+    if !unimpl_freq.is_empty() {
+        let mut ranked: Vec<(u16, usize)> = unimpl_freq.into_iter().collect();
+        ranked.sort_by_key(|a| std::cmp::Reverse(a.1));
+        println!("\n--- TOP UNIMPLEMENTED BIOS CALLS ---");
+        for (code, cnt) in ranked.iter().take(20) {
+            println!("  {} : {cnt} games", format_bios_code(*code));
+        }
+    }
+
+    ExitCode::SUCCESS
+}
+
+#[cfg(feature = "firmware")]
+fn compare_bios(args: &[String]) -> ExitCode {
+    let mut disc_path: Option<&str> = None;
+    let mut fw_path: Option<&str> = None;
+    let mut boot_frames: usize = 600;
+    let mut frames: usize = 300;
+    let mut detail: usize = 5;
+    let mut only: Option<u32> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--firmware" => {
+                i += 1;
+                fw_path = args.get(i).map(String::as_str);
+            }
+            "--boot-frames" => {
+                i += 1;
+                boot_frames = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(600);
+            }
+            "--frames" => {
+                i += 1;
+                frames = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(300);
+            }
+            "--detail" => {
+                i += 1;
+                detail = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(5);
+            }
+            "--only" => {
+                i += 1;
+                only = args
+                    .get(i)
+                    .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok());
+            }
+            p if !p.starts_with('-') => disc_path = Some(p),
+            other => {
+                eprintln!("compare-bios: unknown flag '{other}'");
+                return ExitCode::FAILURE;
+            }
+        }
+        i += 1;
+    }
+
+    let (Some(disc_str), Some(fw_str)) = (disc_path, fw_path) else {
+        eprintln!(
+            "usage: ps1emu-dev compare-bios <disc> --firmware <bios.bin> [--boot-frames 600] [--frames 300] [--only 0xA043]"
+        );
+        return ExitCode::FAILURE;
+    };
+    let disc = match open_disc_any(Path::new(disc_str)) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("failed to open disc '{disc_str}': {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let fw = match std::fs::read(fw_str) {
+        Ok(b) if b.len() == ps1_bios::BIOS_ROM_BYTES => b,
+        Ok(b) => {
+            eprintln!("firmware size mismatch: got {} bytes", b.len());
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("failed to read firmware '{fw_str}': {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let _ = forge_firmware::identify(&fw, &[]);
+    if let Err(e) = compare::run(disc, &fw, boot_frames, frames, detail, only) {
+        eprintln!("compare-bios failed: {e}");
+        return ExitCode::FAILURE;
+    }
     ExitCode::SUCCESS
 }

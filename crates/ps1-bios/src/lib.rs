@@ -126,6 +126,18 @@ impl Bios {
         self.traps_enabled
     }
 
+    /// Exception counters `[syscall, hook_entry_int, irq, fault]` recorded by `ps1-bios`.
+    #[inline]
+    pub fn exc_counts(&self) -> [u64; 4] {
+        self.kernel.exc_counts
+    }
+
+    /// Deduplicated unimplemented BIOS calls `(table << 8) | func` (`0=A0, 1=B0, 2=C0`).
+    #[inline]
+    pub fn unimpl_calls(&self) -> &[u16] {
+        &self.kernel.unimpl_calls
+    }
+
     /// Format a summary of `A0`/`B0`/`C0` and exception call counts for diagnostics.
     pub fn format_call_summary(&self) -> String {
         let mut out = format!(

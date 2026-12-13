@@ -215,6 +215,8 @@ pub struct KernelState {
     pub exc_counts: [u64; 4],
     /// Recent diagnostic log lines (capped to 40 entries).
     pub diag_log: Vec<String>,
+    /// Deduplicated unimplemented BIOS calls `(table << 8) | func` (`0=A0, 1=B0, 2=C0`).
+    pub unimpl_calls: Vec<u16>,
 }
 
 forge_state::state_struct!(KernelState {
@@ -245,7 +247,7 @@ forge_state::state_struct!(KernelState {
     dir_entries,
     dir_cursor,
     cwd,
-} skip { a0_counts, b0_counts, c0_counts, exc_counts, diag_log });
+} skip { a0_counts, b0_counts, c0_counts, exc_counts, diag_log, unimpl_calls });
 
 impl Default for KernelState {
     fn default() -> Self {
@@ -268,7 +270,7 @@ impl KernelState {
             pending_callbacks: VecDeque::new(),
             waiting_event: 0,
             exec_stack: Vec::new(),
-            rcnt_auto_clear: [true, true, true, false],
+            rcnt_auto_clear: [true, true, true, true],
             pad_auto_clear: false,
             vblank_counter: 0,
             pad_started: false,
@@ -292,6 +294,7 @@ impl KernelState {
             c0_counts: [0; 256],
             exc_counts: [0; 4],
             diag_log: Vec::new(),
+            unimpl_calls: Vec::new(),
         }
     }
 
@@ -537,9 +540,17 @@ impl KernelState {
         // Save full thread context into the active TCB (*RAM_PCB_SLOT).
         self.save_current_tcb(host);
 
-        // Non-IRQ unhandled CPU exception: skip faulting instruction to avoid hard lockup.
+        // Non-IRQ CPU exception: log and skip if unhandled.
         if exc_code != 0 {
             self.exc_counts[3] += 1;
+            if self.diag_log.len() < 40 {
+                self.diag_log.push(format!(
+                    "FAULT exc={exc_code} epc=0x{:08X} cause=0x{:08X} sr=0x{:08X}",
+                    host.epc(),
+                    cause,
+                    host.sr(),
+                ));
+            }
             let tcb = read_ram32(host.ram(), RAM_PCB_SLOT);
             let next_epc = host.epc().wrapping_add(4);
             write_ram32(host.ram_mut(), tcb + 0x88, next_epc);
@@ -550,10 +561,10 @@ impl KernelState {
 
         // Hardware IRQ: switch to kernel exception stack and run
         // SysIntRP -> BuiltInIrqs -> EvCB callbacks -> (HookEntryInt or ReturnFromException).
+        // Keep any queued EvCB callbacks (e.g. from _card_info / _card_load / DeliverEvent).
         self.exc_counts[2] += 1;
         host.regs_mut()[29] = KERNEL_EXC_STACK;
         host.regs_mut()[28] = 0;
-        self.pending_callbacks.clear();
         self.exc_phase = self.find_first_sysintrp(host.ram(), 0);
     }
 
@@ -1464,6 +1475,10 @@ impl KernelState {
                 };
             }
             _ => {
+                let code = u16::from(func);
+                if !self.unimpl_calls.contains(&code) && self.unimpl_calls.len() < 32 {
+                    self.unimpl_calls.push(code);
+                }
                 host.regs_mut()[2] = 0;
             }
         }
@@ -1678,12 +1693,12 @@ impl KernelState {
                 self.pad_started = false;
                 if a0 != 0 && a1 > 0 {
                     for i in 0..a1 {
-                        write_ram8(host.ram_mut(), a0.wrapping_add(i), 0xFF);
+                        write_ram8(host.ram_mut(), a0.wrapping_add(i), 0x00);
                     }
                 }
                 if a2 != 0 && a3 > 0 {
                     for i in 0..a3 {
-                        write_ram8(host.ram_mut(), a2.wrapping_add(i), 0xFF);
+                        write_ram8(host.ram_mut(), a2.wrapping_add(i), 0x00);
                     }
                 }
                 host.regs_mut()[2] = 1;
@@ -1876,7 +1891,13 @@ impl KernelState {
             }
             // _card_status(slot) / _card_wait(slot)
             0x5C | 0x5D => host.regs_mut()[2] = 1,
-            _ => host.regs_mut()[2] = 0,
+            _ => {
+                let code = 0x0100 | u16::from(func);
+                if !self.unimpl_calls.contains(&code) && self.unimpl_calls.len() < 32 {
+                    self.unimpl_calls.push(code);
+                }
+                host.regs_mut()[2] = 0;
+            }
         }
     }
 
@@ -1945,7 +1966,15 @@ impl KernelState {
                 self.rcnt_auto_clear[t] = a1 != 0;
                 host.regs_mut()[2] = u32::from(prev);
             }
-            _ => host.regs_mut()[2] = 0,
+            // Retail BIOS returns 0 for DTL-H2000 dev_sio_* calls C(0Eh..=11h).
+            0x0E..=0x11 => host.regs_mut()[2] = 0,
+            _ => {
+                let code = 0x0200 | u16::from(func);
+                if !self.unimpl_calls.contains(&code) && self.unimpl_calls.len() < 32 {
+                    self.unimpl_calls.push(code);
+                }
+                host.regs_mut()[2] = 0;
+            }
         }
     }
 

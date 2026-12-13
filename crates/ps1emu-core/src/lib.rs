@@ -171,6 +171,26 @@ impl System {
         core::mem::take(&mut self.bus.kernel.tty)
     }
 
+    /// Execute one CPU instruction and service any due peripheral events.
+    /// Returns `true` if the CPU entered a hardware exception vector (`0x8000_0080` or `0xBFC0_0180`).
+    pub fn step_instruction(&mut self) -> bool {
+        let prev_pc = self.cpu.pc;
+        self.cpu.step(&mut self.bus);
+        if self.cpu.cycles >= self.bus.next_event() {
+            self.bus.service_events(self.cpu.cycles);
+        }
+        let pc = self.cpu.pc;
+        (pc == ps1_r3000::EXCEPTION_VECTOR_RAM || pc == ps1_r3000::EXCEPTION_VECTOR_ROM)
+            && prev_pc != pc
+    }
+
+    /// Clone full console state while sharing the underlying CD-ROM disc handle
+    /// (for developer `forge-firmware` boundary comparison).
+    #[must_use]
+    pub fn clone_shared(&self) -> Self {
+        Self { cpu: self.cpu.clone(), bus: self.bus.clone_shared() }
+    }
+
     /// Exact video frame rate in Hz matching CPU cycles per frame and `44_100 Hz` SPU timing.
     #[must_use]
     pub fn frame_rate(&self) -> f64 {
