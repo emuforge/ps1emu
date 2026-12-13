@@ -171,6 +171,7 @@ pub struct KernelState {
 
     // Exception dispatch state machine
     exc_phase: ExcPhase,
+    exc_skip_hook: bool,
     pending_callbacks: VecDeque<u32>,
     waiting_event: u32,
     exec_stack: Vec<u32>,
@@ -225,6 +226,7 @@ forge_state::state_struct!(KernelState {
     stack_top,
     hook_entry_int,
     exc_phase,
+    exc_skip_hook,
     pending_callbacks,
     waiting_event,
     exec_stack,
@@ -267,6 +269,7 @@ impl KernelState {
             stack_top: 0x801F_FF00,
             hook_entry_int: 0,
             exc_phase: ExcPhase::Done,
+            exc_skip_hook: false,
             pending_callbacks: VecDeque::new(),
             waiting_event: 0,
             exec_stack: Vec::new(),
@@ -544,10 +547,17 @@ impl KernelState {
         if exc_code != 0 {
             self.exc_counts[3] += 1;
             if self.diag_log.len() < 40 {
+                let epc = host.epc();
+                let insn = read_ram32(host.ram(), epc);
+                let rs = ((insn >> 21) & 31) as usize;
+                let rt = ((insn >> 16) & 31) as usize;
+                let regs = host.regs();
                 self.diag_log.push(format!(
-                    "FAULT exc={exc_code} epc=0x{:08X} cause=0x{:08X} sr=0x{:08X}",
-                    host.epc(),
-                    cause,
+                    "FAULT exc={exc_code} epc=0x{epc:08X} insn=0x{insn:08X} rs({rs})=0x{:08X} rt({rt})=0x{:08X} sp=0x{:08X} ra=0x{:08X} sr=0x{:08X}",
+                    regs[rs],
+                    regs[rt],
+                    regs[29],
+                    regs[31],
                     host.sr(),
                 ));
             }
@@ -563,6 +573,7 @@ impl KernelState {
         // SysIntRP -> BuiltInIrqs -> EvCB callbacks -> (HookEntryInt or ReturnFromException).
         // Keep any queued EvCB callbacks (e.g. from _card_info / _card_load / DeliverEvent).
         self.exc_counts[2] += 1;
+        self.exc_skip_hook = false;
         host.regs_mut()[29] = KERNEL_EXC_STACK;
         host.regs_mut()[28] = 0;
         self.exc_phase = self.find_first_sysintrp(host.ram(), 0);
@@ -614,7 +625,7 @@ impl KernelState {
                     }
                 }
                 ExcPhase::BuiltInIrqs => {
-                    self.handle_builtin_irqs(host);
+                    self.exc_skip_hook = self.handle_builtin_irqs(host);
                     self.exc_phase = ExcPhase::EventCallbacks;
                 }
                 ExcPhase::EventCallbacks => {
@@ -625,7 +636,7 @@ impl KernelState {
                         }
                     } else {
                         self.exc_phase = ExcPhase::Done;
-                        if self.hook_entry_int != 0 {
+                        if self.hook_entry_int != 0 && !self.exc_skip_hook {
                             self.enter_hook_entry_int(host);
                             return;
                         }
@@ -659,14 +670,58 @@ impl KernelState {
         }
     }
 
-    fn handle_builtin_irqs<H: BiosHost>(&mut self, host: &mut H) {
+    fn handle_builtin_irqs<H: BiosHost>(&mut self, host: &mut H) -> bool {
         let active = host.i_stat() & host.i_mask();
         if active == 0 {
-            return;
+            return false;
         }
         let has_hook = self.hook_entry_int != 0;
 
-        // IRQ0: VBlank
+        if has_hook {
+            // Per PS1 kernel spec (ChangeClearRCnt / ChangeClearPAD):
+            // When auto-clear is enabled for an active VBlank or Root Counter IRQ, the BIOS
+            // handler delivers the event, acknowledges that I_STAT bit, and returns early
+            // from exception (skipping HookEntryInt). If any other IRQ remains pending,
+            // hardware immediately re-enters the exception handler after RFE.
+            if (active & (1 << 0)) != 0 && (self.pad_auto_clear || self.rcnt_auto_clear[3]) {
+                self.vblank_counter = self.vblank_counter.wrapping_add(1);
+                if self.pad_started {
+                    self.poll_pads_into_ram(host);
+                }
+                self.deliver_event(host, EV_CLASS_VBLANK, EV_SPEC_IRQ);
+                self.deliver_event(host, EV_CLASS_RCNT3, EV_SPEC_IRQ);
+                host.set_i_stat(host.i_stat() & !(1 << 0));
+                return true;
+            }
+            for t in 0..3u16 {
+                let bit = 1u16 << (4 + t);
+                if (active & bit) != 0 && self.rcnt_auto_clear[usize::from(t)] {
+                    self.deliver_event(host, EV_CLASS_RCNT0 + u32::from(t), EV_SPEC_IRQ);
+                    host.set_i_stat(host.i_stat() & !bit);
+                    return true;
+                }
+            }
+
+            // No auto-clear IRQ claimed early exit: deliver events without acknowledging
+            // I_STAT bits so HookEntryInt (PsyQ ResetCallback / custom ISR) handles them.
+            if (active & (1 << 0)) != 0 {
+                self.vblank_counter = self.vblank_counter.wrapping_add(1);
+                if self.pad_started {
+                    self.poll_pads_into_ram(host);
+                }
+                self.deliver_event(host, EV_CLASS_VBLANK, EV_SPEC_IRQ);
+                self.deliver_event(host, EV_CLASS_RCNT3, EV_SPEC_IRQ);
+            }
+            for t in 0..3u16 {
+                let bit = 1u16 << (4 + t);
+                if (active & bit) != 0 {
+                    self.deliver_event(host, EV_CLASS_RCNT0 + u32::from(t), EV_SPEC_IRQ);
+                }
+            }
+            return false;
+        }
+
+        // No HookEntryInt installed: BIOS handles and acknowledges all active IRQs.
         if (active & (1 << 0)) != 0 {
             self.vblank_counter = self.vblank_counter.wrapping_add(1);
             if self.pad_started {
@@ -674,42 +729,32 @@ impl KernelState {
             }
             self.deliver_event(host, EV_CLASS_VBLANK, EV_SPEC_IRQ);
             self.deliver_event(host, EV_CLASS_RCNT3, EV_SPEC_IRQ);
-            if !has_hook || self.pad_auto_clear || self.rcnt_auto_clear[3] {
-                host.set_i_stat(host.i_stat() & !(1 << 0));
-            }
+            host.set_i_stat(host.i_stat() & !(1 << 0));
         }
-
-        // IRQ4..6: Root counters 0..2
         for t in 0..3u16 {
             let bit = 1u16 << (4 + t);
             if (active & bit) != 0 {
                 self.deliver_event(host, EV_CLASS_RCNT0 + u32::from(t), EV_SPEC_IRQ);
-                if !has_hook || self.rcnt_auto_clear[usize::from(t)] {
-                    host.set_i_stat(host.i_stat() & !bit);
-                }
+                host.set_i_stat(host.i_stat() & !bit);
             }
         }
-
-        // When HookEntryInt is installed (PsyQ ResetCallback / PSn00bSDK), leave CD-ROM,
-        // DMA, GPU, SPU, and SIO0 bits in I_STAT for the game's custom ISR to acknowledge.
-        if !has_hook {
-            if (active & (1 << 2)) != 0 {
-                self.deliver_event(host, EV_CLASS_CDROM, EV_SPEC_IRQ);
-                host.set_i_stat(host.i_stat() & !(1 << 2));
-            }
-            if (active & (1 << 3)) != 0 {
-                self.deliver_event(host, EV_CLASS_DMA, EV_SPEC_IRQ);
-                host.set_i_stat(host.i_stat() & !(1 << 3));
-            }
-            if (active & (1 << 7)) != 0 {
-                self.deliver_event(host, EV_CLASS_HW_CARD, EV_SPEC_IOE);
-                host.set_i_stat(host.i_stat() & !(1 << 7));
-            }
-            let still_active = host.i_stat() & host.i_mask();
-            if still_active != 0 {
-                host.set_i_stat(host.i_stat() & !still_active);
-            }
+        if (active & (1 << 2)) != 0 {
+            self.deliver_event(host, EV_CLASS_CDROM, EV_SPEC_IRQ);
+            host.set_i_stat(host.i_stat() & !(1 << 2));
         }
+        if (active & (1 << 3)) != 0 {
+            self.deliver_event(host, EV_CLASS_DMA, EV_SPEC_IRQ);
+            host.set_i_stat(host.i_stat() & !(1 << 3));
+        }
+        if (active & (1 << 7)) != 0 {
+            self.deliver_event(host, EV_CLASS_HW_CARD, EV_SPEC_IOE);
+            host.set_i_stat(host.i_stat() & !(1 << 7));
+        }
+        let still_active = host.i_stat() & host.i_mask();
+        if still_active != 0 {
+            host.set_i_stat(host.i_stat() & !still_active);
+        }
+        false
     }
 
     fn save_current_tcb<H: BiosHost>(&self, host: &mut H) {
@@ -1265,6 +1310,20 @@ impl KernelState {
             }
             0x3F => {
                 let formatted = format_printf(host, a0, 1);
+                if formatted.contains("VSync") && self.diag_log.len() < 40 {
+                    self.diag_log.push(format!(
+                        "A0_printf({formatted:?}) vb={} istat=0x{:04X} imask=0x{:04X} sr=0x{:08X} hook=0x{:08X} rcnt_ac={:?} pad_ac={} t1_cnt=0x{:04X} t1_mode=0x{:04X}",
+                        self.vblank_counter,
+                        host.i_stat(),
+                        host.i_mask(),
+                        host.sr(),
+                        self.hook_entry_int,
+                        self.rcnt_auto_clear,
+                        self.pad_auto_clear,
+                        host.io_read32(0x1F80_1110) & 0xFFFF,
+                        host.io_read32(0x1F80_1114) & 0xFFFF,
+                    ));
+                }
                 for &b in formatted.as_bytes() {
                     host.tty_write(b);
                 }
@@ -1296,6 +1355,8 @@ impl KernelState {
             0x43 => {
                 let pc = read_ram32(host.ram(), a0);
                 let gp = read_ram32(host.ram(), a0 + 4);
+                let bss_addr = read_ram32(host.ram(), a0 + 0x18);
+                let bss_size = read_ram32(host.ram(), a0 + 0x1C);
                 let sp_base = read_ram32(host.ram(), a0 + 0x20);
                 let sp_off = read_ram32(host.ram(), a0 + 0x24);
                 let sp = sp_base.wrapping_add(sp_off);
@@ -1307,6 +1368,12 @@ impl KernelState {
                 write_ram32(ram, a0 + 0x30, caller[30]); // fp
                 write_ram32(ram, a0 + 0x34, caller[28]); // gp
                 write_ram32(ram, a0 + 0x38, caller[16]); // s0
+                // Zero-fill the memfill (BSS) region specified in headerbuf per PS1 BIOS Exec spec.
+                if bss_addr != 0 && bss_size > 0 && bss_size <= 0x20_0000 {
+                    for i in 0..bss_size {
+                        write_ram8(ram, bss_addr.wrapping_add(i), 0);
+                    }
+                }
                 self.exec_stack.push(a0);
 
                 let regs = host.regs_mut();
@@ -1396,18 +1463,13 @@ impl KernelState {
             0x56 | 0x72 => host.regs_mut()[2] = 1,
             // AddCDROMDevice / AddMemCardDevice / AddDummyTtyDevice
             0x96 | 0x97 | 0x99 => host.regs_mut()[2] = 1,
-            // SetMem(megabytes)
-            0x9C => {
-                let val = if a0 == 2 { 0x0000_0888 } else { 0x0000_0B88 };
-                host.io_write32(0x1F80_1060, val);
-            }
             // SetConf(num_evcb, num_tcb, stacktop)
-            0x9E => {
+            0x9C => {
                 self.stack_top = a2;
                 self.install_ram_kernel(host.ram_mut(), a1, a0);
             }
             // GetConf(evcb_out, tcb_out, sp_out)
-            0x9F => {
+            0x9D => {
                 let ram = host.ram_mut();
                 if a0 != 0 {
                     write_ram32(ram, a0, self.num_evcb);
@@ -1418,6 +1480,13 @@ impl KernelState {
                 if a2 != 0 {
                     write_ram32(ram, a2, self.stack_top);
                 }
+            }
+            // SetCdromIrqAutoAbort(type, flag)
+            0x9E => host.regs_mut()[2] = 0,
+            // SetMem(megabytes)
+            0x9F => {
+                let val = if a0 == 2 { 0x0000_0B88 } else { 0x0000_0888 };
+                host.io_write32(0x1F80_1060, val);
             }
             // _boot()
             0xA0 => self.cold_boot(host),
@@ -1564,7 +1633,7 @@ impl KernelState {
             }
             // DeliverEvent(class, spec)
             0x07 => {
-                if self.diag_log.len() < 40 {
+                if self.diag_log.len() < 12 {
                     self.diag_log.push(format!("DeliverEvent(cls=0x{a0:08X}, spec=0x{a1:04X})"));
                 }
                 self.deliver_event(host, a0, a1);
@@ -1866,8 +1935,13 @@ impl KernelState {
             0x50 => host.regs_mut()[2] = 0,
             // Krom2RawAdd(shiftjis_code)
             0x51 => {
-                let idx = a0 & 0xFF;
-                host.regs_mut()[2] = ROM_FONT_BASE + (idx % 128) * 15;
+                host.regs_mut()[2] = krom2_raw_add(a0 & 0xFFFF);
+            }
+            // Krom2Offset(shiftjis_code)
+            0x53 => {
+                let raw = krom2_raw_add(a0 & 0xFFFF);
+                host.regs_mut()[2] =
+                    if raw == 0xFFFF_FFFF { 0xFFFF_FFFF } else { raw.wrapping_sub(ROM_FONT_BASE) };
             }
             // GetLastError / GetLastFileError
             0x54 | 0x55 => host.regs_mut()[2] = self.last_error,
@@ -2515,6 +2589,30 @@ fn write_direntry(ram: &mut [u8], addr: u32, entry: &DirEntry) {
     write_ram32(ram, addr + 0x14, if entry.is_dir { 0x10 } else { 0x00 });
     write_ram32(ram, addr + 0x18, entry.size);
     write_ram32(ram, addr + 0x20, entry.lba);
+}
+
+/// Map a 16-bit Shift-JIS code to its 16x15 (30-byte) glyph address in BIOS ROM
+/// (`0xBFC6_6000` for Charset 2 `0x8140..=0x84BE`, `0xBFC6_9D68` for Charset 3
+/// `0x889F..=0x9872`, or `0xFFFF_FFFF` for out-of-range codes).
+fn krom2_raw_add(sjis: u32) -> u32 {
+    let hi = (sjis >> 8) & 0xFF;
+    let lo = sjis & 0xFF;
+    if !(0x40..=0xFC).contains(&lo) || lo == 0x7F {
+        return 0xFFFF_FFFF;
+    }
+    let lo_idx = if lo < 0x7F { lo - 0x40 } else { lo - 0x41 };
+    if (0x8140..=0x84BE).contains(&sjis) {
+        let idx = (hi - 0x81) * 0xBC + lo_idx;
+        let off = (idx * 30).min(0x3D40);
+        ROM_FONT_BASE + off
+    } else if (0x889F..=0x9872).contains(&sjis) {
+        let raw_idx = (hi - 0x88) * 0xBC + lo_idx;
+        let idx = raw_idx.saturating_sub(0x9F - 0x41);
+        let off = (idx * 30).min(0x1_5B50);
+        0xBFC6_9D68 + off
+    } else {
+        0xFFFF_FFFF
+    }
 }
 
 /// Load a `PS-X EXE` buffer into Main RAM, returning `(initial_pc, initial_gp, initial_sp)`.

@@ -409,4 +409,81 @@ mod tests {
         let stored = u32::from_le_bytes(host.ram[0x9000..0x9004].try_into().unwrap());
         assert_eq!(stored, 0xFFFF_FFBF);
     }
+
+    #[test]
+    fn set_mem_a0_9f_does_not_clobber_ram_and_get_conf_is_a0_9d() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // Sentinel bytes at address 0x0000..0x0010 must remain untouched by A(9Fh) SetMem(2).
+        host.ram[0..16].fill(0xAA);
+        host.regs[4] = 2;
+        host.regs[5] = 0x8000_0004;
+        host.regs[6] = 0x8000_0008;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x9F));
+        assert_eq!(&host.ram[0..16], &[0xAA; 16]);
+
+        // A(9Dh) GetConf writes (num_evcb, num_tcb, stack_top) to the provided pointers.
+        host.regs[4] = 0x8001_0000;
+        host.regs[5] = 0x8001_0004;
+        host.regs[6] = 0x8001_0008;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x9D));
+        assert_eq!(u32::from_le_bytes(host.ram[0x10000..0x10004].try_into().unwrap()), 16);
+        assert_eq!(u32::from_le_bytes(host.ram[0x10004..0x10008].try_into().unwrap()), 4);
+        assert_eq!(u32::from_le_bytes(host.ram[0x10008..0x1000C].try_into().unwrap()), 0x801F_FF00);
+    }
+
+    #[test]
+    fn change_clear_rcnt_auto_clear_skips_hook_entry_int() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // Install a HookEntryInt jump buffer at 0x8001_1000 pointing to 0x8002_0000.
+        host.ram[0x11000..0x11004].copy_from_slice(&0x8002_0000u32.to_le_bytes());
+        host.ram[0x11004..0x11008].copy_from_slice(&0x8001_2000u32.to_le_bytes());
+        host.regs[4] = 0x8001_1000;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x19));
+
+        // Timer 1 (t=1) defaults to auto-clear=true: IRQ5 should ack I_STAT and skip HookEntryInt.
+        host.i_stat = 1 << 5;
+        host.i_mask = 1 << 5;
+        host.cause = 0;
+        host.pc = rom::EXC_HANDLER_PC;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_ENTER));
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_NEXT));
+        assert_eq!(host.i_stat, 0);
+        assert_eq!(host.regs[8], 0); // $t0 == 0 -> exit via TRAP_EXC_RFE
+        assert_ne!(host.pc, 0x8002_0000);
+
+        // Disable auto-clear for VBlank (t=3) via C(0Ah): IRQ0 must stay set and enter HookEntryInt.
+        host.regs[4] = 3;
+        host.regs[5] = 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_C0_BASE + 0x0A));
+        assert_eq!(host.regs[2], 1); // previous flag was 1
+        host.i_stat = 1 << 0;
+        host.i_mask = 1 << 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_ENTER));
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_NEXT));
+        assert_eq!(host.i_stat, 1 << 0);
+        assert_eq!(host.pc, 0x8002_0000);
+    }
+
+    #[test]
+    fn krom2_raw_add_returns_even_charset_addresses_and_neg_one_out_of_range() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        host.regs[4] = 0x8140;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x51));
+        assert_eq!(host.regs[2], 0xBFC6_6000);
+
+        host.regs[4] = 0x8141;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x51));
+        assert_eq!(host.regs[2], 0xBFC6_6000 + 30);
+
+        host.regs[4] = 0x0041; // ASCII out of Shift-JIS range
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x51));
+        assert_eq!(host.regs[2], 0xFFFF_FFFF);
+    }
 }

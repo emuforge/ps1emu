@@ -32,8 +32,8 @@ pub const STUBS_BASE_PC: u32 = ROM_BASE + 0x10000;
 /// Stride in bytes of each service stub (`break; jr $ra; nop` = 12 bytes).
 pub const STUB_STRIDE: u32 = 12;
 
-/// ROM address of the original 1-bpp bitmap font (`0xBFC6_4000`).
-pub const ROM_FONT_BASE: u32 = ROM_BASE + 0x64000;
+/// ROM address of the original 1-bpp bitmap font (`0xBFC6_6000`, Charset 2 base per PS1 ROM layout).
+pub const ROM_FONT_BASE: u32 = ROM_BASE + 0x66000;
 /// ROM address of the `ps1-bios` ASCII version string (`0xBFC7_FF32`).
 pub const ROM_VERSION_STR: u32 = ROM_BASE + 0x7FF32;
 

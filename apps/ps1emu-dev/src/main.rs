@@ -587,6 +587,16 @@ fn boot_disc(args: &[String]) -> ExitCode {
     );
     if trace_bios {
         eprint!("{}", sys.bus.bios.format_call_summary());
+        let base = sys.cpu.pc.saturating_sub(16) & !3;
+        if (0x8000_0000..0x8020_0000).contains(&base) || base < 0x0020_0000 {
+            eprint!("code@0x{base:08X}:");
+            for off in (0..40u32).step_by(4) {
+                let a = ((base.wrapping_add(off)) & 0x1F_FFFF) as usize;
+                let w = u32::from_le_bytes(sys.bus.ram[a..a + 4].try_into().unwrap());
+                eprint!(" {:08X}", w);
+            }
+            eprintln!();
+        }
     }
 
     if let Some(out_path) = dump_vram {
