@@ -948,6 +948,7 @@ impl Bus for BusState {
             let mut view = BusHostView {
                 cpu,
                 ram: &mut self.ram,
+                scratchpad: &mut self.scratchpad,
                 gpu: &mut self.gpu,
                 spu: &mut self.spu,
                 cdrom: &mut self.cdrom,
@@ -973,6 +974,7 @@ impl Bus for BusState {
 struct BusHostView<'a> {
     cpu: &'a mut Cpu,
     ram: &'a mut [u8; MAIN_RAM_BYTES],
+    scratchpad: &'a mut [u8; SCRATCHPAD_BYTES],
     gpu: &'a mut Gpu,
     spu: &'a mut Spu,
     cdrom: &'a mut Cdrom,
@@ -1056,6 +1058,16 @@ impl BiosHost for BusHostView<'_> {
     #[inline]
     fn ram_mut(&mut self) -> &mut [u8] {
         &mut self.ram[..]
+    }
+
+    #[inline]
+    fn scratchpad(&self) -> &[u8] {
+        &self.scratchpad[..]
+    }
+
+    #[inline]
+    fn scratchpad_mut(&mut self) -> &mut [u8] {
+        &mut self.scratchpad[..]
     }
 
     #[inline]

@@ -47,6 +47,60 @@ pub trait BiosHost {
     fn ram(&self) -> &[u8];
     /// Mutable view of 2 MiB Main RAM.
     fn ram_mut(&mut self) -> &mut [u8];
+    /// Immutable view of 1 KiB Scratchpad SRAM (`0x1F80_0000..0x1F80_03FF`).
+    fn scratchpad(&self) -> &[u8];
+    /// Mutable view of 1 KiB Scratchpad SRAM (`0x1F80_0000..0x1F80_03FF`).
+    fn scratchpad_mut(&mut self) -> &mut [u8];
+
+    /// Read a byte from virtual address `addr`, routing Scratchpad (`0x1F80_0000..0x1F80_03FF`)
+    /// instead of aliasing it onto Main RAM `0x0000_0000..0x0000_03FF`.
+    #[inline]
+    fn mem_read8(&self, addr: u32) -> u8 {
+        let phys = addr & 0x1FFF_FFFF;
+        if (0x1F80_0000..0x1F80_0400).contains(&phys) {
+            self.scratchpad()[(phys & 0x3FF) as usize]
+        } else {
+            self.ram()[(phys & 0x001F_FFFF) as usize]
+        }
+    }
+
+    /// Write a byte to virtual address `addr`, routing Scratchpad (`0x1F80_0000..0x1F80_03FF`)
+    /// instead of clobbering kernel vectors/tables in Main RAM `0x0000_0000..0x0000_03FF`.
+    #[inline]
+    fn mem_write8(&mut self, addr: u32, val: u8) {
+        let phys = addr & 0x1FFF_FFFF;
+        if (0x1F80_0000..0x1F80_0400).contains(&phys) {
+            self.scratchpad_mut()[(phys & 0x3FF) as usize] = val;
+        } else {
+            self.ram_mut()[(phys & 0x001F_FFFF) as usize] = val;
+        }
+    }
+
+    /// Read a little-endian 32-bit word from virtual address `addr` (Scratchpad-aware).
+    #[inline]
+    fn mem_read32(&self, addr: u32) -> u32 {
+        let phys = addr & 0x1FFF_FFFF;
+        if (0x1F80_0000..0x1F80_0400).contains(&phys) {
+            let idx = (phys & 0x3FC) as usize;
+            u32::from_le_bytes(self.scratchpad()[idx..idx + 4].try_into().unwrap())
+        } else {
+            let idx = (phys & 0x001F_FFFC) as usize;
+            u32::from_le_bytes(self.ram()[idx..idx + 4].try_into().unwrap())
+        }
+    }
+
+    /// Write a little-endian 32-bit word to virtual address `addr` (Scratchpad-aware).
+    #[inline]
+    fn mem_write32(&mut self, addr: u32, val: u32) {
+        let phys = addr & 0x1FFF_FFFF;
+        if (0x1F80_0000..0x1F80_0400).contains(&phys) {
+            let idx = (phys & 0x3FC) as usize;
+            self.scratchpad_mut()[idx..idx + 4].copy_from_slice(&val.to_le_bytes());
+        } else {
+            let idx = (phys & 0x001F_FFFC) as usize;
+            self.ram_mut()[idx..idx + 4].copy_from_slice(&val.to_le_bytes());
+        }
+    }
 
     /// Read `I_STAT` (`0x1F80_1070`).
     fn i_stat(&self) -> u16;
@@ -219,6 +273,7 @@ mod tests {
         cause: u32,
         epc: u32,
         ram: Vec<u8>,
+        scratchpad: Vec<u8>,
         i_stat: u16,
         i_mask: u16,
         mc_present: [bool; 2],
@@ -238,6 +293,7 @@ mod tests {
                 cause: 0,
                 epc: 0,
                 ram: vec![0u8; 2 * 1024 * 1024],
+                scratchpad: vec![0u8; 1024],
                 i_stat: 0,
                 i_mask: 0,
                 mc_present: [false, false],
@@ -289,6 +345,12 @@ mod tests {
         }
         fn ram_mut(&mut self) -> &mut [u8] {
             &mut self.ram
+        }
+        fn scratchpad(&self) -> &[u8] {
+            &self.scratchpad
+        }
+        fn scratchpad_mut(&mut self) -> &mut [u8] {
+            &mut self.scratchpad
         }
         fn i_stat(&self) -> u16 {
             self.i_stat
@@ -812,5 +874,37 @@ mod tests {
         host.regs[4] = 0x8001_0200;
         assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x43));
         assert_eq!(host.regs[2], 0);
+    }
+
+    #[test]
+    fn libc_memory_ops_route_scratchpad_without_clobbering_a0_table() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        let a0_22_before = host.mem_read32(rom::RAM_A0_TABLE + 0x22 * 4);
+        assert_eq!(a0_22_before, rom::stub_addr(0, 0x22));
+
+        // memset(0x1F80_0288, 0xAB, 16) -> must touch Scratchpad 0x288, NOT Main RAM A0[0x22]!
+        host.regs[4] = 0x1F80_0288;
+        host.regs[5] = 0xAB;
+        host.regs[6] = 16;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x2B));
+        assert_eq!(host.mem_read32(rom::RAM_A0_TABLE + 0x22 * 4), a0_22_before);
+        assert!(host.scratchpad[0x288..0x298].iter().all(|&b| b == 0xAB));
+
+        // memcpy(0x8002_0000, 0x1F80_0288, 16) -> copies from Scratchpad into Main RAM.
+        host.regs[4] = 0x8002_0000;
+        host.regs[5] = 0x1F80_0288;
+        host.regs[6] = 16;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x2A));
+        assert!(host.ram[0x2_0000..0x2_0010].iter().all(|&b| b == 0xAB));
+
+        // bzero(0x9F80_0288, 16) (KSEG0 scratchpad mirror) -> clears Scratchpad without touching RAM.
+        host.regs[4] = 0x9F80_0288;
+        host.regs[5] = 16;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x28));
+        assert!(host.scratchpad[0x288..0x298].iter().all(|&b| b == 0));
+        assert_eq!(host.mem_read32(rom::RAM_A0_TABLE + 0x22 * 4), a0_22_before);
     }
 }
