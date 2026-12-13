@@ -1144,6 +1144,9 @@ impl Cpu {
         if vaddr == 0xFFFE_0130 {
             return self.icache.control as u8;
         }
+        if phys >= 0x1F80_1000 {
+            bus.set_cycle(self.cycles);
+        }
         bus.read8(phys)
     }
 
@@ -1164,6 +1167,9 @@ impl Cpu {
         }
         if vaddr == 0xFFFE_0130 {
             return self.icache.control as u16;
+        }
+        if phys >= 0x1F80_1000 {
+            bus.set_cycle(self.cycles);
         }
         bus.read16(phys)
     }
@@ -1186,6 +1192,9 @@ impl Cpu {
         if vaddr == 0xFFFE_0130 {
             return self.icache.control;
         }
+        if phys >= 0x1F80_1000 {
+            bus.set_cycle(self.cycles);
+        }
         bus.read32(phys)
     }
 
@@ -1203,6 +1212,9 @@ impl Cpu {
         if vaddr == 0xFFFE_0130 {
             self.icache.control = (self.icache.control & !0xFF) | u32::from(val);
             return;
+        }
+        if phys >= 0x1F80_1000 {
+            bus.set_cycle(self.cycles);
         }
         bus.write8(phys, val);
     }
@@ -1222,6 +1234,9 @@ impl Cpu {
             self.icache.control = (self.icache.control & !0xFFFF) | u32::from(val);
             return;
         }
+        if phys >= 0x1F80_1000 {
+            bus.set_cycle(self.cycles);
+        }
         bus.write16(phys, val);
     }
 
@@ -1239,6 +1254,9 @@ impl Cpu {
         if vaddr == 0xFFFE_0130 {
             self.icache.control = val;
             return;
+        }
+        if phys >= 0x1F80_1000 {
+            bus.set_cycle(self.cycles);
         }
         bus.write32(phys, val);
     }

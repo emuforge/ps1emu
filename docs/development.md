@@ -23,11 +23,14 @@ settings in the menu, and how to build `ps1emu-libretro` and `ps1emu-wasm` once 
 
 ## Without a window (`ps1emu-dev`)
 
-Document only the subcommands, flags, and Cargo features that `ps1emu-dev` actually implements
-(`run`, `core`, `verify`, `reload`, `shot`, and comparing two builds with `forge`'s
-`tools/builds.py`). If this console has a BIOS, boot ROM, or firmware replacement and `ps1emu-dev`
-implements the opt-in `firmware` Cargo feature (`--features firmware` with `compare`), document
-that here per [the harness's firmware rules](https://github.com/emuforge/harness/blob/main/guides/firmware.md).
+```
+cargo run --release -p ps1emu-dev -- info
+cargo run --release -p ps1emu-dev -- run-exe path/to/test.exe --frames 60
+```
+
+External CPU tests (`SingleStepTests/r3000`, MIT, pinned commit `51e227447d0b93882a8f13c87c6cee72819efdd3`) run automatically via `cargo test -p ps1-r3000 --test single_step --release` when `PS1_R3000_TESTS` points to the `v1/` directory (passing with a note when absent).
+
+External hardware test EXEs (`JaCzekanski/ps1-tests`, MIT, release `build-158/tests.zip`, SHA-256 `5de0e82854c1a511697a7ade381c2d778ec4b2fff4a7d7ac79e8098c35eb859b`) run directly with `ps1emu-dev run-exe`.
 
 ## The lab (`ps1emu-lab`)
 

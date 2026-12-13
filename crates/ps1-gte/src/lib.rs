@@ -540,12 +540,13 @@ impl Gte {
     }
 
     /// Store `MAC1..=MAC3` (`idx` in `0..3`) after 44-bit check and shift `sf`.
+    /// Returns the stored 32-bit signed `MAC` value (which feeds `IR` clamping).
     #[inline(always)]
     fn set_mac123(&mut self, idx: usize, val: i64, sf: u32) -> i64 {
         let wrapped = self.check_mac123(idx, val);
-        let shifted = wrapped >> sf;
-        self.mac[idx + 1] = shifted as i32;
-        shifted
+        let mac = (wrapped >> sf) as i32;
+        self.mac[idx + 1] = mac;
+        i64::from(mac)
     }
 
     /// Saturate and store `IR1..=IR3` (`idx` in `0..3`).
@@ -710,20 +711,20 @@ impl Gte {
         let mut raw_z = 0i64;
         for i in 0..3 {
             let raw = self.mac_row(i, self.tr[i], self.rt[i], v);
-            let shifted = raw >> sf;
-            self.mac[i + 1] = shifted as i32;
+            let mac = (raw >> sf) as i32;
+            self.mac[i + 1] = mac;
             if i < 2 {
-                self.set_ir123(i, shifted, lm);
+                self.set_ir123(i, i64::from(mac), lm);
             } else {
                 raw_z = raw;
                 // Hardware quirk for RTPS/RTPT IR3: FLAG.22 checks (raw >> 12) with lm = 0,
-                // while stored IR3 clamps `shifted` with the opcode's `lm` bit.
+                // while stored IR3 clamps `MAC3` with the opcode's `lm` bit.
                 let flag_val = raw >> 12;
                 if !(-0x8000..=0x7FFF).contains(&flag_val) {
                     self.flag |= 1 << 22;
                 }
                 let min = if lm { 0 } else { -0x8000 };
-                self.ir[3] = shifted.clamp(min, 0x7FFF) as i16;
+                self.ir[3] = i64::from(mac).clamp(min, 0x7FFF) as i16;
             }
         }
 
@@ -808,9 +809,9 @@ impl Gte {
                     i64::from(matrix[i][1]) * i64::from(vec[1])
                         + i64::from(matrix[i][2]) * i64::from(vec[2]),
                 );
-                let shifted = tail >> sf;
-                self.mac[i + 1] = shifted as i32;
-                self.set_ir123(i, shifted, lm);
+                let mac = (tail >> sf) as i32;
+                self.mac[i + 1] = mac;
+                self.set_ir123(i, i64::from(mac), lm);
             }
             return;
         }
@@ -823,9 +824,9 @@ impl Gte {
 
         for i in 0..3 {
             let raw = self.mac_row(i, tx[i], matrix[i], vec);
-            let shifted = raw >> sf;
-            self.mac[i + 1] = shifted as i32;
-            self.set_ir123(i, shifted, lm);
+            let mac = (raw >> sf) as i32;
+            self.mac[i + 1] = mac;
+            self.set_ir123(i, i64::from(mac), lm);
         }
     }
 
@@ -883,16 +884,16 @@ impl Gte {
         let v = self.v[v_idx];
         for i in 0..3 {
             let raw = self.mac_row(i, 0, self.llm[i], v);
-            let shifted = raw >> sf;
-            self.mac[i + 1] = shifted as i32;
-            self.set_ir123(i, shifted, lm);
+            let mac = (raw >> sf) as i32;
+            self.mac[i + 1] = mac;
+            self.set_ir123(i, i64::from(mac), lm);
         }
         let ir_vec = [self.ir[1], self.ir[2], self.ir[3]];
         for i in 0..3 {
             let raw = self.mac_row(i, self.bk[i], self.lcm[i], ir_vec);
-            let shifted = raw >> sf;
-            self.mac[i + 1] = shifted as i32;
-            self.set_ir123(i, shifted, lm);
+            let mac = (raw >> sf) as i32;
+            self.mac[i + 1] = mac;
+            self.set_ir123(i, i64::from(mac), lm);
         }
         self.push_color_from_mac();
     }
@@ -901,9 +902,9 @@ impl Gte {
         let v = self.v[v_idx];
         for i in 0..3 {
             let raw = self.mac_row(i, 0, self.llm[i], v);
-            let shifted = raw >> sf;
-            self.mac[i + 1] = shifted as i32;
-            self.set_ir123(i, shifted, lm);
+            let mac = (raw >> sf) as i32;
+            self.mac[i + 1] = mac;
+            self.set_ir123(i, i64::from(mac), lm);
         }
         self.cc(sf, lm);
     }
@@ -912,9 +913,9 @@ impl Gte {
         let v = self.v[v_idx];
         for i in 0..3 {
             let raw = self.mac_row(i, 0, self.llm[i], v);
-            let shifted = raw >> sf;
-            self.mac[i + 1] = shifted as i32;
-            self.set_ir123(i, shifted, lm);
+            let mac = (raw >> sf) as i32;
+            self.mac[i + 1] = mac;
+            self.set_ir123(i, i64::from(mac), lm);
         }
         self.cdp(sf, lm);
     }
@@ -923,14 +924,14 @@ impl Gte {
         let ir_vec = [self.ir[1], self.ir[2], self.ir[3]];
         for i in 0..3 {
             let raw = self.mac_row(i, self.bk[i], self.lcm[i], ir_vec);
-            let shifted = raw >> sf;
-            self.mac[i + 1] = shifted as i32;
-            self.set_ir123(i, shifted, lm);
+            let mac = (raw >> sf) as i32;
+            self.mac[i + 1] = mac;
+            self.set_ir123(i, i64::from(mac), lm);
         }
         for i in 0..3 {
             let prod = (i64::from(self.rgbc[i]) * i64::from(self.ir[i + 1])) << 4;
-            let shifted = self.set_mac123(i, prod, sf);
-            self.set_ir123(i, shifted, lm);
+            let mac = self.set_mac123(i, prod, sf);
+            self.set_ir123(i, mac, lm);
         }
         self.push_color_from_mac();
     }
@@ -939,9 +940,9 @@ impl Gte {
         let ir_vec = [self.ir[1], self.ir[2], self.ir[3]];
         for i in 0..3 {
             let raw = self.mac_row(i, self.bk[i], self.lcm[i], ir_vec);
-            let shifted = raw >> sf;
-            self.mac[i + 1] = shifted as i32;
-            self.set_ir123(i, shifted, lm);
+            let mac = (raw >> sf) as i32;
+            self.mac[i + 1] = mac;
+            self.set_ir123(i, i64::from(mac), lm);
         }
         for i in 0..3 {
             let prod = (i64::from(self.rgbc[i]) * i64::from(self.ir[i + 1])) << 4;

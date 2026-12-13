@@ -8,8 +8,8 @@ on ps1emu belongs in its compatibility database on emuforge.org, and never here.
 | Subsystem | Crate | State |
 |---|---|---|
 | MIPS R3000A CPU, COP0, I-cache | `crates/ps1-r3000` | Implemented; passes all 55,000 `SingleStepTests/r3000` cases and unit tests |
-| Geometry Transformation Engine (COP2) | `crates/ps1-gte` | Implemented (all 23 commands, 64 registers, UNR division); unit-tested, `ps1-tests/gte` verification next |
-| Bus, RAM, IRQ, Timers, DMA, SIO0 | `crates/ps1emu-core` | Scaffolded; bus and memory map next |
+| Geometry Transformation Engine (COP2) | `crates/ps1-gte` | Implemented; passes 1150/1150 `ps1-tests/gte/test-all` tests |
+| Bus, RAM, IRQ, Timers, DMA | `crates/ps1emu-core` | Implemented; passes 15/15 `ps1-tests/dma/otc-test` tests and PS-X EXE sideloading |
 | GPU (exact 1x software rasterizer) | `crates/ps1-gpu` | Scaffolded |
 | SPU (24 voices, ADPCM, reverb) | `crates/ps1-spu` | Scaffolded |
 | MDEC (macroblock decoder) | `crates/ps1-mdec` | Scaffolded |

@@ -16,4 +16,5 @@
 - [The hardware](hw/README.md)
   - [MIPS R3000A CPU](hw/cpu.md)
   - [Geometry Transformation Engine (GTE)](hw/gte.md)
+  - [DMA, Interrupts and Timers](hw/dma-timers.md)
   - [The BIOS](hw/bios.md)

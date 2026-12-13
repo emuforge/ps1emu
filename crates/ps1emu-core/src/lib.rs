@@ -7,13 +7,15 @@
 //! give the same output on every machine.
 #![forbid(unsafe_code)]
 
-use ps1_bios::Bios;
-use ps1_cdrom::Cdrom;
-use ps1_gpu::Gpu;
-use ps1_gte::Gte;
-use ps1_mdec::Mdec;
-use ps1_r3000::Cpu;
-use ps1_spu::Spu;
+pub mod bus;
+pub mod dma;
+pub mod exe;
+pub mod timers;
+
+pub use bus::BusState;
+pub use exe::PsxExeHeader;
+
+use ps1_r3000::{Bus, Cpu};
 
 /// Main RAM size in bytes (2 MiB).
 pub const MAIN_RAM_BYTES: usize = 2 * 1024 * 1024;
@@ -101,26 +103,8 @@ pub struct PowerOn {
 pub struct System {
     /// MIPS R3000A CPU.
     pub cpu: Cpu,
-    /// Geometry Transformation Engine (COP2).
-    pub gte: Gte,
-    /// PlayStation GPU and 1 MiB VRAM.
-    pub gpu: Gpu,
-    /// Sound Processing Unit and 512 KiB SPU RAM.
-    pub spu: Spu,
-    /// CD-ROM controller.
-    pub cdrom: Cdrom,
-    /// Macroblock decoder.
-    pub mdec: Mdec,
-    /// Built-in BIOS ROM and kernel state.
-    pub bios: Bios,
-    /// 2 MiB Main RAM.
-    pub ram: Box<[u8; MAIN_RAM_BYTES]>,
-    /// 1 KiB Scratchpad SRAM.
-    pub scratchpad: Box<[u8; SCRATCHPAD_BYTES]>,
-    /// Video timing region.
-    pub region: Region,
-    /// Power-on deterministic configuration.
-    pub power_on: PowerOn,
+    /// System bus owning RAM, scratchpad, GTE, GPU, SPU, CD-ROM, MDEC, DMA, Timers, and BIOS.
+    pub bus: BusState,
 }
 
 impl Default for System {
@@ -132,37 +116,47 @@ impl Default for System {
 impl System {
     /// Allocate and reset a PlayStation console instance.
     pub fn new(region: Region, power_on: PowerOn) -> Self {
-        Self {
-            cpu: Cpu::new(),
-            gte: Gte::new(),
-            gpu: Gpu::new(),
-            spu: Spu::new(),
-            cdrom: Cdrom::new(),
-            mdec: Mdec::new(),
-            bios: Bios::new(),
-            ram: vec![power_on.ram_fill; MAIN_RAM_BYTES]
-                .into_boxed_slice()
-                .try_into()
-                .expect("exact Main RAM size"),
-            scratchpad: vec![0u8; SCRATCHPAD_BYTES]
-                .into_boxed_slice()
-                .try_into()
-                .expect("exact scratchpad size"),
-            region,
-            power_on,
-        }
+        Self { cpu: Cpu::new(), bus: BusState::new(region, power_on) }
     }
 
     /// Reset all subsystems back to power-on state without reallocating buffers.
     pub fn reset(&mut self) {
         self.cpu.reset();
-        self.gte.reset();
-        self.gpu.reset();
-        self.spu.reset();
-        self.cdrom.reset();
-        self.mdec.reset();
-        self.ram.fill(self.power_on.ram_fill);
-        self.scratchpad.fill(0);
+        self.bus.reset();
+    }
+
+    /// Run the console for at least `cycles` CPU cycles, servicing peripheral events
+    /// at the single `next_event` horizon.
+    pub fn run_cycles(&mut self, cycles: u64) {
+        let target = self.cpu.cycles.saturating_add(cycles);
+        while self.cpu.cycles < target {
+            self.cpu.run_until(&mut self.bus, target);
+            if self.cpu.cycles >= self.bus.next_event() {
+                self.bus.service_events(self.cpu.cycles);
+            }
+        }
+        self.bus.service_events(self.cpu.cycles);
+    }
+
+    /// Run the console until one full video frame completes.
+    pub fn step_frame(&mut self) {
+        let start_frame = self.bus.frame_count;
+        let max_cycles = u64::from(self.bus.lines_per_frame())
+            * BusState::cycles_per_line_for(self.bus.region)
+            + 10_000;
+        let deadline = self.cpu.cycles.saturating_add(max_cycles);
+        while self.bus.frame_count == start_frame && self.cpu.cycles < deadline {
+            self.cpu.run_until(&mut self.bus, deadline);
+            if self.cpu.cycles >= self.bus.next_event() {
+                self.bus.service_events(self.cpu.cycles);
+            }
+        }
+        self.bus.spu.catch_up(self.cpu.cycles, &mut self.bus.audio_samples);
+    }
+
+    /// Drain captured TTY console bytes produced by `printf`/`putchar` or DUART TX.
+    pub fn take_tty(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.bus.kernel.tty)
     }
 }
 
@@ -178,12 +172,40 @@ mod tests {
     #[test]
     fn system_allocates_exact_hardware_memories() {
         let sys = System::default();
-        assert_eq!(sys.ram.len(), MAIN_RAM_BYTES);
-        assert_eq!(sys.scratchpad.len(), SCRATCHPAD_BYTES);
-        assert_eq!(sys.gpu.vram().len(), ps1_gpu::VRAM_HALFWORD_COUNT);
-        assert_eq!(sys.spu.ram().len(), ps1_spu::SPU_RAM_BYTES);
-        assert_eq!(sys.bios.rom().len(), ps1_bios::BIOS_ROM_BYTES);
+        assert_eq!(sys.bus.ram.len(), MAIN_RAM_BYTES);
+        assert_eq!(sys.bus.scratchpad.len(), SCRATCHPAD_BYTES);
+        assert_eq!(sys.bus.gpu.vram().len(), ps1_gpu::VRAM_HALFWORD_COUNT);
+        assert_eq!(sys.bus.spu.ram().len(), ps1_spu::SPU_RAM_BYTES);
+        assert_eq!(sys.bus.bios.rom().len(), ps1_bios::BIOS_ROM_BYTES);
         assert_eq!(Irq::VBlank.mask(), 1 << 0);
         assert_eq!(Irq::Lightpen.mask(), 1 << 10);
+    }
+
+    #[test]
+    fn dma6_otc_builds_reverse_linked_list_ending_with_ffffff() {
+        let mut sys = System::default();
+        // Enable DMA6 master bit in DPCR, then write 4 entries down from 0x100C -> 0x1000.
+        sys.bus.write32(0x1F80_10F0, 0x0800_0000);
+        sys.bus.write32(0x1F80_10E0, 0x0000_100C); // D6_MADR
+        sys.bus.write32(0x1F80_10E4, 4); // D6_BCR = 4 words
+        sys.bus.write32(0x1F80_10E8, 0x1100_0002); // D6_CHCR start + trigger
+
+        assert_eq!(sys.bus.read32(0x0000_100C), 0x0000_1008);
+        assert_eq!(sys.bus.read32(0x0000_1008), 0x0000_1004);
+        assert_eq!(sys.bus.read32(0x0000_1004), 0x0000_1000);
+        assert_eq!(sys.bus.read32(0x0000_1000), 0x00FF_FFFF);
+        assert_eq!(sys.bus.read32(0x1F80_10E8) & (1 << 24), 0);
+    }
+
+    #[test]
+    fn timer2_counts_sysclk_and_raises_irq6_on_target() {
+        let mut sys = System::default();
+        // Target = 100, ZRET=1 (bit 3), CMP IRQ=1 (bit 4), free-run sysclk.
+        sys.bus.write32(0x1F80_1128, 100);
+        sys.bus.write32(0x1F80_1124, (1 << 3) | (1 << 4));
+        sys.bus.write32(0x1F80_1074, u32::from(Irq::Timer2.mask()));
+
+        sys.run_cycles(150);
+        assert_ne!(sys.bus.i_stat & Irq::Timer2.mask(), 0);
     }
 }

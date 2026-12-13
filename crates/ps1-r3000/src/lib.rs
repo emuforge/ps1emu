@@ -91,6 +91,10 @@ pub trait Bus {
         u64::MAX
     }
 
+    /// Synchronize the bus's current CPU cycle counter before an MMIO access.
+    #[inline]
+    fn set_cycle(&mut self, _cycle: u64) {}
+
     /// Read a COP2 (GTE) data register (`0..=31`).
     #[inline]
     fn cop2_read_data(&mut self, _reg: u8) -> u32 {

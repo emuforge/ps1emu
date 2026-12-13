@@ -36,4 +36,10 @@ impl Bios {
     pub fn rom(&self) -> &[u8; BIOS_ROM_BYTES] {
         &self.rom
     }
+
+    /// Mutable view of the 512 KiB BIOS ROM bytes (for emitting boot/kernel stubs).
+    #[inline]
+    pub fn rom_mut(&mut self) -> &mut [u8; BIOS_ROM_BYTES] {
+        &mut self.rom
+    }
 }
