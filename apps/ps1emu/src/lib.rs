@@ -583,10 +583,10 @@ impl Console for Game {
 /// The core as a front end takes it: PS-X EXEs are read whole, and discs are opened.
 pub static CORE: Core = Core { emulator: &EMULATOR, opens: Opens::Discs(Game::load_disc) };
 
-/// Desktop metadata (desktop entry; icon added once logo is chosen).
+/// Desktop metadata (icon and desktop entry).
 pub const DESKTOP: forge_app::desktop::App = forge_app::desktop::App {
     id: "ps1emu",
-    icon: None,
+    icon: Some(include_bytes!("../../../packaging/linux/ps1emu.png")),
     entry: Some(include_str!("../../../packaging/linux/ps1emu.desktop")),
 };
 

@@ -28,7 +28,7 @@ const ASSETS: Assets = Assets {
     system_name: "Sony PlayStation",
     controller_svg: None,
     controller_layout: None,
-    icon_png: None,
+    icon_png: Some(include_bytes!("../../../packaging/linux/ps1emu.png")),
     license: "MPL-2.0",
     repository: "emuforge/ps1emu",
     identify: Some(identify),
