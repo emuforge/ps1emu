@@ -2143,6 +2143,8 @@ impl KernelState {
                 self.pad_started = true;
                 host.set_i_mask(host.i_mask() | 1);
                 self.poll_pads_into_ram(host);
+                // Returns with interrupts enabled, whatever SR it was entered with.
+                host.set_sr(host.sr() | 0x0401);
                 host.regs_mut()[2] = 2;
             }
             // OutdatedPadGetButtons() / PAD_dr()
