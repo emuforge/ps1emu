@@ -18,21 +18,25 @@ pub const VRAM_HEIGHT: usize = 512;
 /// Total VRAM size in 16-bit halfwords (`512 * 1024 = 524_288`, 1 MiB).
 pub const VRAM_HALFWORD_COUNT: usize = VRAM_WIDTH * VRAM_HEIGHT;
 
-/// Precomputed 15-bit RGB555 (`0..32768`) to 32-bit `RGBA8888` lookup table.
-///
-/// Matches `r = ((px & 0x1F) << 3) as u8; r | (r >> 5)` bit-for-bit for all 32,768 colors.
-static RGB555_TO_RGBA: [[u8; 4]; 32768] = {
-    let mut lut = [[0u8; 4]; 32768];
-    let mut i = 0usize;
-    while i < 32768 {
-        let r = ((i & 0x1F) << 3) as u8;
-        let g = (((i >> 5) & 0x1F) << 3) as u8;
-        let b = (((i >> 10) & 0x1F) << 3) as u8;
-        lut[i] = [r | (r >> 5), g | (g >> 5), b | (b >> 5), 255];
-        i += 1;
-    }
-    lut
-};
+/// Convert a 15-bit `RGB555` halfword into `RGBA8888` using pure shift/or bit
+/// replication, matching `((c << 3) | (c >> 2))` for every 5-bit channel and
+/// auto-vectorizing cleanly without a 128 KiB lookup table.
+#[inline(always)]
+const fn rgb555_to_rgba(px: u16) -> [u8; 4] {
+    let r5 = (px & 0x1F) as u8;
+    let g5 = ((px >> 5) & 0x1F) as u8;
+    let b5 = ((px >> 10) & 0x1F) as u8;
+    [(r5 << 3) | (r5 >> 2), (g5 << 3) | (g5 >> 2), (b5 << 3) | (b5 >> 2), 255]
+}
+
+/// Convert a 15-bit `RGB555` halfword into `RGB888`.
+#[inline(always)]
+const fn rgb555_to_rgb24(px: u16) -> [u8; 3] {
+    let r5 = (px & 0x1F) as u8;
+    let g5 = ((px >> 5) & 0x1F) as u8;
+    let b5 = ((px >> 10) & 0x1F) as u8;
+    [(r5 << 3) | (r5 >> 2), (g5 << 3) | (g5 >> 2), (b5 << 3) | (b5 >> 2)]
+}
 
 /// Active GP0 receive state.
 #[derive(Clone, Debug)]
@@ -1184,8 +1188,7 @@ impl Gpu {
                     let src = &self.vram[row + base_x..row + base_x + width];
                     let dst = &mut dst_pixels[y * width..(y + 1) * width];
                     for (&px, out_px) in src.iter().zip(dst.iter_mut()) {
-                        let c = RGB555_TO_RGBA[usize::from(px & 0x7FFF)];
-                        *out_px = [c[0], c[1], c[2]];
+                        *out_px = rgb555_to_rgb24(px);
                     }
                 }
             } else {
@@ -1197,13 +1200,11 @@ impl Gpu {
                     for (&px, out_px) in
                         self.vram[row + base_x..row + VRAM_WIDTH].iter().zip(&mut dst[..first])
                     {
-                        let c = RGB555_TO_RGBA[usize::from(px & 0x7FFF)];
-                        *out_px = [c[0], c[1], c[2]];
+                        *out_px = rgb555_to_rgb24(px);
                     }
                     for (&px, out_px) in self.vram[row..row + second].iter().zip(&mut dst[first..])
                     {
-                        let c = RGB555_TO_RGBA[usize::from(px & 0x7FFF)];
-                        *out_px = [c[0], c[1], c[2]];
+                        *out_px = rgb555_to_rgb24(px);
                     }
                 }
             }
@@ -1217,6 +1218,15 @@ impl Gpu {
     pub fn read_display_rgba(&self, out: &mut Vec<u8>) -> (usize, usize) {
         let (width, height) = self.display_resolution();
         out.resize(width * height * 4, 0);
+        self.read_display_rgba_into(out)
+    }
+
+    /// Render the active display region directly into a caller-provided `RGBA8888` slice
+    /// of length at least `width * height * 4`, returning `(width, height)`.
+    pub fn read_display_rgba_into(&self, out: &mut [u8]) -> (usize, usize) {
+        let (width, height) = self.display_resolution();
+        let needed = width * height * 4;
+        let out = &mut out[..needed];
         if self.display_disabled {
             for px in out.as_chunks_mut::<4>().0 {
                 *px = [0, 0, 0, 255];
@@ -1275,7 +1285,7 @@ impl Gpu {
                     let src = &self.vram[row + base_x..row + base_x + width];
                     let dst = &mut dst_pixels[y * width..(y + 1) * width];
                     for (&px, out_px) in src.iter().zip(dst.iter_mut()) {
-                        *out_px = RGB555_TO_RGBA[usize::from(px & 0x7FFF)];
+                        *out_px = rgb555_to_rgba(px);
                     }
                 }
             } else {
@@ -1287,11 +1297,11 @@ impl Gpu {
                     for (&px, out_px) in
                         self.vram[row + base_x..row + VRAM_WIDTH].iter().zip(&mut dst[..first])
                     {
-                        *out_px = RGB555_TO_RGBA[usize::from(px & 0x7FFF)];
+                        *out_px = rgb555_to_rgba(px);
                     }
                     for (&px, out_px) in self.vram[row..row + second].iter().zip(&mut dst[first..])
                     {
-                        *out_px = RGB555_TO_RGBA[usize::from(px & 0x7FFF)];
+                        *out_px = rgb555_to_rgba(px);
                     }
                 }
             }
@@ -1496,7 +1506,8 @@ mod tests {
             let g = (((px >> 5) & 0x1F) << 3) as u8;
             let b = (((px >> 10) & 0x1F) << 3) as u8;
             let expected = [r | (r >> 5), g | (g >> 5), b | (b >> 5), 255];
-            assert_eq!(RGB555_TO_RGBA[(px & 0x7FFF) as usize], expected);
+            assert_eq!(rgb555_to_rgba(px as u16), expected);
+            assert_eq!(rgb555_to_rgb24(px as u16), [expected[0], expected[1], expected[2]]);
         }
     }
 

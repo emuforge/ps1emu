@@ -419,13 +419,14 @@ impl Console for Game {
     }
 
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
-        let (w, h) = self.system.read_display_rgba(&mut self.frame_buf);
-
         if !self.video_postprocess_active() {
+            let (w, h) = self.system.display_resolution();
             let dst = screen.pixels(w as u32, h as u32);
-            dst.copy_from_slice(&self.frame_buf);
+            self.system.read_display_rgba_into(dst);
             return Ok(());
         }
+
+        let (w, h) = self.system.read_display_rgba(&mut self.frame_buf);
 
         #[cfg(feature = "ntsc")]
         if !self.ntsc_mode.is_off() {

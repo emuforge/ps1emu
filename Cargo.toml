@@ -41,5 +41,5 @@ opt-level = 1
 
 [profile.release]
 lto = "thin"
-codegen-units = 4
+codegen-units = 1
 debug = "line-tables-only"

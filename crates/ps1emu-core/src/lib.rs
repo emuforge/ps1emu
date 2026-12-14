@@ -211,9 +211,21 @@ impl System {
         &self.bus.audio_samples
     }
 
+    /// Active display resolution `(width, height)` in pixels.
+    #[must_use]
+    pub const fn display_resolution(&self) -> (usize, usize) {
+        self.bus.gpu.display_resolution()
+    }
+
     /// Render the active display region into `out` as `RGBA8888`, returning `(width, height)`.
     pub fn read_display_rgba(&self, out: &mut Vec<u8>) -> (usize, usize) {
         self.bus.gpu.read_display_rgba(out)
+    }
+
+    /// Render the active display region directly into a caller-provided `RGBA8888` slice
+    /// of length at least `width * height * 4`, returning `(width, height)`.
+    pub fn read_display_rgba_into(&self, out: &mut [u8]) -> (usize, usize) {
+        self.bus.gpu.read_display_rgba_into(out)
     }
 
     /// Render the active display region into `out` as `RGB888`, returning `(width, height)`.
