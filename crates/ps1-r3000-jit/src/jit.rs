@@ -1443,6 +1443,10 @@ fn emit_pgxp_gpr_move(
         emit_pgxp_commit_pending(asm, stubs, pending_load, track);
         return;
     }
+    if track.is_clean(src) {
+        emit_pgxp_gpr_invalidate(asm, stubs, dst, pending_load, track);
+        return;
+    }
     let mask = track.reg_bit(dst) | track.reg_bit(src) | track.pending_mask(pending_load);
     if mask != 0 {
         asm.test32_mi(Reg::Rbp, OFF_PGXP_MASK, mask);
@@ -1474,6 +1478,10 @@ fn emit_pgxp_gpr_shift(
         emit_pgxp_commit_pending(asm, stubs, pending_load, track);
         return;
     }
+    if track.is_clean(src) {
+        emit_pgxp_gpr_invalidate(asm, stubs, dst, pending_load, track);
+        return;
+    }
     let mask = track.reg_bit(dst) | track.reg_bit(src) | track.pending_mask(pending_load);
     if mask != 0 {
         asm.test32_mi(Reg::Rbp, OFF_PGXP_MASK, mask);
@@ -1502,6 +1510,10 @@ fn emit_pgxp_gpr_flag_op(
 ) {
     if dst == 0 {
         emit_pgxp_commit_pending(asm, stubs, pending_load, track);
+        return;
+    }
+    if track.is_clean(src_a) && track.is_clean(src_b) {
+        emit_pgxp_gpr_invalidate(asm, stubs, dst, pending_load, track);
         return;
     }
     let mask = track.reg_bit(dst)
@@ -1535,6 +1547,10 @@ fn emit_pgxp_gpr_add_op(
 ) {
     if dst == 0 {
         emit_pgxp_commit_pending(asm, stubs, pending_load, track);
+        return;
+    }
+    if track.is_clean(src_a) && track.is_clean(src_b) {
+        emit_pgxp_gpr_invalidate(asm, stubs, dst, pending_load, track);
         return;
     }
     let mask = track.reg_bit(dst)
