@@ -733,6 +733,18 @@ mod tests {
         assert_eq!(call(&mut host, 0x33, 0x120, 0), a);
     }
 
+    /// A game that tests the halfword at address 0 through a pointer it has not set yet
+    /// must find it non-zero, as on a console, or it takes memory at 0 for a free buffer.
+    #[test]
+    fn ram_at_address_zero_is_not_empty_after_boot() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        host.ram[0..4].fill(0);
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+        assert_ne!(u16::from_le_bytes(host.ram[0..2].try_into().unwrap()), 0);
+        assert_ne!(u32::from_le_bytes(host.ram[0..4].try_into().unwrap()), 0);
+    }
+
     #[test]
     fn bzero_and_memset_write_nothing_for_a_negative_length_or_a_null_pointer() {
         let mut bios = Bios::new();
