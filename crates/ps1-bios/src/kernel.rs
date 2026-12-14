@@ -1832,6 +1832,14 @@ impl KernelState {
             0x54 | 0x71 | 0x95 => host.regs_mut()[2] = 1,
             0x55 | 0x70 => {
                 self.card_started = true;
+                // A console's `_bu_init` reads the directory of the card in each slot, and
+                // first writes frame 63 of a card that reports itself as new, which clears
+                // that report: `_card_info` after it finds a card that is not new.
+                for port in 0..2 {
+                    if host.memcard_present(port) {
+                        host.memcard_clear_fresh(port);
+                    }
+                }
                 host.regs_mut()[2] = 1;
             }
             0x56 | 0x72 => host.regs_mut()[2] = 1,
@@ -2653,6 +2661,7 @@ impl KernelState {
         let path = read_cstr_host(host, path_ptr);
         let lower = path.to_ascii_lowercase();
         let mut is_async_card = false;
+        let mut card_file_missing = false;
         let entry = if lower.starts_with("tty") {
             Some(OpenFile::Tty)
         } else if let Some((port, fname)) = parse_memcard_path(&path) {
@@ -2681,7 +2690,9 @@ impl KernelState {
                     None
                 }
             } else {
-                find_memcard_file(host, port, fname).map(|(blk, size)| {
+                let found = find_memcard_file(host, port, fname);
+                card_file_missing = found.is_none();
+                found.map(|(blk, size)| {
                     let blocks = collect_memcard_blocks(host, port, blk);
                     OpenFile::MemCard { port, blocks, size, pos: 0, async_io: is_async_card }
                 })
@@ -2699,7 +2710,10 @@ impl KernelState {
             if self.last_error == 0 {
                 self.last_error = 2; // ENOENT
             }
-            if is_async_card {
+            // A console answers an open of a file that a formatted card does not hold from
+            // the directory it already has: the call returns at once and no card event
+            // follows, so the card is free for the call after it.
+            if is_async_card && !card_file_missing {
                 self.queue_card_event(EV_CLASS_SW_CARD, EV_SPEC_ERROR);
             }
             host.regs_mut()[2] = 0xFFFF_FFFF;

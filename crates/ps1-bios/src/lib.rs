@@ -1045,6 +1045,100 @@ mod tests {
         assert!((0x8000_0000..0x8001_0000).contains(&target));
     }
 
+    /// An open of a file that a formatted card does not hold returns -1 and starts nothing, as
+    /// on a console: no card event follows it, and `_card_info` straight after it is taken.
+    #[test]
+    fn open_of_a_missing_card_file_leaves_the_card_free() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        host.mc_present[0] = true;
+        host.mc_fresh[0] = false;
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        let name = b"bu00:\0";
+        host.ram[0x1_0000..0x1_0000 + name.len()].copy_from_slice(name);
+        host.regs[4] = 0x8001_0000;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x41));
+        assert_eq!(host.regs[2], 1);
+
+        let open_enable = |bios: &mut Bios, host: &mut MockHost, spec: u32| -> u32 {
+            host.regs[4] = 0xF400_0001;
+            host.regs[5] = spec;
+            host.regs[6] = 0x2000;
+            host.regs[7] = 0;
+            assert!(bios.handle_trap(host, rom::TRAP_B0_BASE + 0x08));
+            let h = host.regs[2];
+            host.regs[4] = h;
+            assert!(bios.handle_trap(host, rom::TRAP_B0_BASE + 0x0C));
+            h
+        };
+        let sw_ioe = open_enable(&mut bios, &mut host, 0x0004);
+        let sw_error = open_enable(&mut bios, &mut host, 0x8000);
+
+        let name = b"bu00:NOSUCHFILE\0";
+        host.ram[0x1_0000..0x1_0000 + name.len()].copy_from_slice(name);
+        host.regs[4] = 0x8001_0000;
+        host.regs[5] = 0x8001;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x32));
+        assert_eq!(host.regs[2], 0xFFFF_FFFF);
+
+        host.regs[4] = 0x00;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0xAB));
+        assert_eq!(host.regs[2], 1);
+        host.i_stat = 1 << 0;
+        host.i_mask = 1 << 0;
+        host.cause = 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_ENTER));
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_NEXT));
+        for (h, want) in [(sw_error, 0), (sw_ioe, 1)] {
+            host.regs[4] = h;
+            assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x0B));
+            assert_eq!(host.regs[2], want);
+        }
+    }
+
+    /// `_bu_init` (`A(70h)`) leaves a card that was new no longer new, as a console's does by
+    /// writing the card's frame 63: `_card_info` after it reports `EvSpIOE`, not `EvSpNEW`.
+    #[test]
+    fn bu_init_leaves_a_new_card_not_new() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        host.mc_present[0] = true;
+        host.mc_fresh[0] = true;
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        let open_enable = |bios: &mut Bios, host: &mut MockHost, spec: u32| -> u32 {
+            host.regs[4] = 0xF400_0001;
+            host.regs[5] = spec;
+            host.regs[6] = 0x2000;
+            host.regs[7] = 0;
+            assert!(bios.handle_trap(host, rom::TRAP_B0_BASE + 0x08));
+            let h = host.regs[2];
+            host.regs[4] = h;
+            assert!(bios.handle_trap(host, rom::TRAP_B0_BASE + 0x0C));
+            h
+        };
+        let sw_ioe = open_enable(&mut bios, &mut host, 0x0004);
+        let sw_new = open_enable(&mut bios, &mut host, 0x2000);
+
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x70));
+        assert!(!host.mc_fresh[0]);
+
+        host.regs[4] = 0x00;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0xAB));
+        assert_eq!(host.regs[2], 1);
+        host.i_stat = 1 << 0;
+        host.i_mask = 1 << 0;
+        host.cause = 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_ENTER));
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_NEXT));
+        for (h, want) in [(sw_new, 0), (sw_ioe, 1)] {
+            host.regs[4] = h;
+            assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x0B));
+            assert_eq!(host.regs[2], want);
+        }
+    }
+
     #[test]
     fn card_info_transitions_from_new_to_ioe_and_separates_sw_hw_events() {
         let mut bios = Bios::new();
