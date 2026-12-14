@@ -1640,6 +1640,22 @@ impl KernelState {
                 host.regs_mut()[2] = formatted.len() as u32;
             }
             // sprintf(dst, fmt, ...) -> A(2Bh) is memset; sprintf is A(3Bh)? Wait: A(12h) is atob, sprintf is A(3Bh) in some docs; safe to leave 0x3F as printf.
+            // LoadTest(filename, headerbuf): reads the header alone, and loads nothing.
+            0x41 => {
+                let name = read_cstr(host.ram(), a0);
+                let clean = &self.cdrom_path(&name);
+                let mut ok = 0;
+                if let Some(head) = read_iso_file_head(host, clean)
+                    && &head[..8] == b"PS-X EXE"
+                {
+                    let ram = host.ram_mut();
+                    for i in 0..0x3Cu32 {
+                        write_ram8(ram, a1.wrapping_add(i), head[0x10 + i as usize]);
+                    }
+                    ok = 1;
+                }
+                host.regs_mut()[2] = ok;
+            }
             // Load(filename, headerbuf)
             0x42 => {
                 let name = read_cstr(host.ram(), a0);
@@ -3187,6 +3203,22 @@ fn read_iso_file<H: BiosHost>(host: &mut H, path: &str) -> Option<Vec<u8>> {
         let take = remain.min(2048);
         out.extend_from_slice(&raw[start..start + take]);
     }
+    Some(out)
+}
+
+/// The first sector of a file, for a caller that wants its header only.
+fn read_iso_file_head<H: BiosHost>(host: &mut H, path: &str) -> Option<[u8; 2048]> {
+    let entry = find_iso_entry(host, path)?;
+    if entry.is_dir || entry.size < 2048 {
+        return None;
+    }
+    let mut raw = [0u8; 2352];
+    if !host.cdrom_read_raw_sector(entry.lba, &mut raw) {
+        return None;
+    }
+    let start = if raw[15] == 1 { 16 } else { 24 };
+    let mut out = [0u8; 2048];
+    out.copy_from_slice(&raw[start..start + 2048]);
     Some(out)
 }
 

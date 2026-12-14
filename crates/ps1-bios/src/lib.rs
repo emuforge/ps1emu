@@ -1200,4 +1200,49 @@ mod tests {
         assert_eq!(host.regs[2], 0x1234);
         assert_eq!(host.regs[26], 0x8004_0004);
     }
+
+    #[test]
+    fn load_test_copies_the_header_and_loads_nothing() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // A disc with one file, GAME.EXE;1, of one sector of header and one of code.
+        let mut pvd = [0u8; 2048];
+        pvd[0] = 1;
+        pvd[1..6].copy_from_slice(b"CD001");
+        pvd[156 + 2..156 + 6].copy_from_slice(&18u32.to_le_bytes());
+        pvd[156 + 10..156 + 14].copy_from_slice(&2048u32.to_le_bytes());
+        let mut dir = [0u8; 2048];
+        let name = b"GAME.EXE;1";
+        dir[0] = 33 + name.len() as u8;
+        dir[2..6].copy_from_slice(&20u32.to_le_bytes());
+        dir[10..14].copy_from_slice(&4096u32.to_le_bytes());
+        dir[32] = name.len() as u8;
+        dir[33..33 + name.len()].copy_from_slice(name);
+        let mut head = [0u8; 2048];
+        head[..8].copy_from_slice(b"PS-X EXE");
+        head[0x10..0x14].copy_from_slice(&0x8001_0000u32.to_le_bytes());
+        head[0x18..0x1C].copy_from_slice(&0x8001_0000u32.to_le_bytes());
+        head[0x1C..0x20].copy_from_slice(&2048u32.to_le_bytes());
+        head[0x30..0x34].copy_from_slice(&0x801F_FF00u32.to_le_bytes());
+        host.disc = vec![(16, pvd), (18, dir), (20, head), (21, [0xEE; 2048])];
+
+        let path = b"cdrom:\\GAME.EXE;1\0";
+        host.ram[0x2000..0x2000 + path.len()].copy_from_slice(path);
+        host.ram[0x1_0000..0x1_0800].fill(0x5A);
+        host.regs[4] = 0x8000_2000;
+        host.regs[5] = 0x8000_3000;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x41));
+        assert_eq!(host.regs[2], 1);
+        assert_eq!(host.ram[0x3000..0x303C], head[0x10..0x4C]);
+        // The code stays on the disc.
+        assert!(host.ram[0x1_0000..0x1_0800].iter().all(|&b| b == 0x5A));
+
+        // A file that is not there.
+        let missing = b"cdrom:\\NONE.EXE;1\0";
+        host.ram[0x2000..0x2000 + missing.len()].copy_from_slice(missing);
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x41));
+        assert_eq!(host.regs[2], 0);
+    }
 }
