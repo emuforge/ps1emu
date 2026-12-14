@@ -30,8 +30,8 @@ use core::cell::Cell;
 
 use ash::vk;
 use ps1_gpu::{
-    ColorPrecision, DisplayInfo, GpuBackend, GpuDrawCmd, RenderConfig, VRAM_HALFWORD_COUNT,
-    VRAM_HEIGHT, VRAM_WIDTH,
+    ColorPrecision, DisplayInfo, GpuBackend, GpuDrawCmd, PostDeinterlaceMode, PostNtscMode,
+    RenderConfig, VRAM_HALFWORD_COUNT, VRAM_HEIGHT, VRAM_WIDTH,
 };
 
 use crate::cmd::{
@@ -127,6 +127,20 @@ struct FrameSlot {
     in_flight: bool,
 }
 
+/// Precomputed post-processing pipeline plan for a single presented frame.
+#[derive(Clone, Copy)]
+struct PostPassPlan {
+    out_w: u32,
+    out_h: u32,
+    downsample: bool,
+    eff_scale: u32,
+    do_deint: bool,
+    deint_seed_only: bool,
+    do_fxaa: bool,
+    do_ntsc: bool,
+    ntsc_phase: u32,
+}
+
 /// Active PlayStation Vulkan 1.1 GPU backend.
 pub struct VulkanGpu {
     vk: VkContext,
@@ -139,6 +153,8 @@ pub struct VulkanGpu {
     pipe_downsample: ComputePipeline,
     pipe_display: ComputePipeline,
     pipe_fxaa: ComputePipeline,
+    pipe_ntsc: ComputePipeline,
+    pipe_deinterlace: ComputePipeline,
 
     // Hardware graphics pipelines (present whenever the Vulkan device exposes a graphics queue).
     hw_pipes: Option<GraphicsPipelineSet>,
@@ -167,11 +183,21 @@ pub struct VulkanGpu {
     hires_tiles_cpu: TileMask,
     hires_mask_dirty: Cell<bool>,
 
-    // Host-visible staging/readback buffers.
+    // Host-visible staging/readback and GPU post-processing ping-pong / history buffers.
     vram_staging: Buffer,
     display_out: Buffer,
-    fxaa_tmp: Buffer,
+    post_tmp_a: Buffer,
+    post_tmp_b: Buffer,
+    deint_hist: Buffer,
+    deint_prev: Buffer,
     display_cap_bytes: u64,
+    post_tmp_b_cap_bytes: u64,
+    deint_hist_cap_bytes: u64,
+    deint_prev_cap_bytes: u64,
+    deint_dims: (u32, u32, u32),
+    deint_has_history: bool,
+    deint_has_prev: bool,
+    ntsc_frame_phase: u32,
 
     // Double-buffered frame slots (direct mapped zero-copy staging + async submission).
     frames: [FrameSlot; FRAMES_IN_FLIGHT],
@@ -180,11 +206,16 @@ pub struct VulkanGpu {
     hw_vert_cap: usize,
     upload_cap_halfs: usize,
 
-    // Persistent display/downsample descriptor sets.
+    // Persistent display/downsample/post-process descriptor sets.
     ds_downsample: vk::DescriptorSet,
     ds_display: vk::DescriptorSet,
-    ds_display_to_fxaa: vk::DescriptorSet,
-    ds_fxaa: vk::DescriptorSet,
+    ds_display_to_a: vk::DescriptorSet,
+    ds_display_to_b: vk::DescriptorSet,
+    ds_post2_a_to_out: vk::DescriptorSet,
+    ds_post2_b_to_a: vk::DescriptorSet,
+    ds_deint_a_to_out: vk::DescriptorSet,
+    ds_deint_a_to_b: vk::DescriptorSet,
+    ds_deint_b_to_a: vk::DescriptorSet,
 
     // Active frame's queued GPU operations (payload bytes live directly in `frames[cur_frame]`).
     prim_count: u32,
@@ -259,6 +290,8 @@ impl VulkanGpu {
             28,
         )?;
         let pipe_fxaa = vk.create_compute_pipeline(shaders::FXAA, 2, 16)?;
+        let pipe_ntsc = vk.create_compute_pipeline(shaders::NTSC, 2, 20)?;
+        let pipe_deinterlace = vk.create_compute_pipeline(shaders::DEINTERLACE, 4, 24)?;
 
         let (hw_pipes, mask_init_pipe) = if let Some(ds_fmt) = vk.depth_stencil_format() {
             let hp = vk.create_hw_graphics_pipelines(
@@ -329,7 +362,10 @@ impl VulkanGpu {
 
         let init_disp_bytes = (640 * 512 * 4) as u64;
         let display_out = vk.create_buffer(init_disp_bytes, storage_rw, BufferMem::HostReadback)?;
-        let fxaa_tmp = vk.create_buffer(init_disp_bytes, storage_rw, BufferMem::DeviceLocal)?;
+        let post_tmp_a = vk.create_buffer(init_disp_bytes, storage_rw, BufferMem::DeviceLocal)?;
+        let post_tmp_b = vk.create_buffer(64, storage_rw, BufferMem::DeviceLocal)?;
+        let deint_hist = vk.create_buffer(64, storage_rw, BufferMem::DeviceLocal)?;
+        let deint_prev = vk.create_buffer(64, storage_rw, BufferMem::DeviceLocal)?;
 
         let ds_mask_init = if let Some(mp) = mask_init_pipe.as_ref() {
             vk.alloc_and_update_descriptor_set_mixed(
@@ -439,15 +475,38 @@ impl VulkanGpu {
                 DescResource::Buffer(&display_out),
             ],
         )?;
-        let ds_display_to_fxaa = vk.alloc_and_update_descriptor_set_mixed(
+        let ds_display_to_a = vk.alloc_and_update_descriptor_set_mixed(
             pipe_display.desc_layout,
             &[
                 DescResource::Buffer(&vram_1x),
                 DescResource::StorageImage(&vram_hi),
-                DescResource::Buffer(&fxaa_tmp),
+                DescResource::Buffer(&post_tmp_a),
             ],
         )?;
-        let ds_fxaa = vk.alloc_and_update_descriptor_set(&pipe_fxaa, &[&fxaa_tmp, &display_out])?;
+        let ds_display_to_b = vk.alloc_and_update_descriptor_set_mixed(
+            pipe_display.desc_layout,
+            &[
+                DescResource::Buffer(&vram_1x),
+                DescResource::StorageImage(&vram_hi),
+                DescResource::Buffer(&post_tmp_b),
+            ],
+        )?;
+        let ds_post2_a_to_out =
+            vk.alloc_and_update_descriptor_set(&pipe_fxaa, &[&post_tmp_a, &display_out])?;
+        let ds_post2_b_to_a =
+            vk.alloc_and_update_descriptor_set(&pipe_fxaa, &[&post_tmp_b, &post_tmp_a])?;
+        let ds_deint_a_to_out = vk.alloc_and_update_descriptor_set(
+            &pipe_deinterlace,
+            &[&post_tmp_a, &display_out, &deint_hist, &deint_prev],
+        )?;
+        let ds_deint_a_to_b = vk.alloc_and_update_descriptor_set(
+            &pipe_deinterlace,
+            &[&post_tmp_a, &post_tmp_b, &deint_hist, &deint_prev],
+        )?;
+        let ds_deint_b_to_a = vk.alloc_and_update_descriptor_set(
+            &pipe_deinterlace,
+            &[&post_tmp_b, &post_tmp_a, &deint_hist, &deint_prev],
+        )?;
 
         // Initialize 1x1 dummy images into GENERAL / DEPTH_STENCIL_ATTACHMENT_OPTIMAL once.
         let _ = vk.submit_sync(None, None, |rec| {
@@ -506,6 +565,8 @@ impl VulkanGpu {
             pipe_downsample,
             pipe_display,
             pipe_fxaa,
+            pipe_ntsc,
+            pipe_deinterlace,
             hw_pipes,
             mask_init_pipe,
             ds_mask_init,
@@ -529,8 +590,18 @@ impl VulkanGpu {
             hires_mask_dirty: Cell::new(false),
             vram_staging,
             display_out,
-            fxaa_tmp,
+            post_tmp_a,
+            post_tmp_b,
+            deint_hist,
+            deint_prev,
             display_cap_bytes: init_disp_bytes,
+            post_tmp_b_cap_bytes: 0,
+            deint_hist_cap_bytes: 0,
+            deint_prev_cap_bytes: 0,
+            deint_dims: (0, 0, 0),
+            deint_has_history: false,
+            deint_has_prev: false,
+            ntsc_frame_phase: 0,
             frames,
             cur_frame: 0,
             prim_cap: INITIAL_PRIM_CAP,
@@ -538,8 +609,13 @@ impl VulkanGpu {
             upload_cap_halfs: INITIAL_UPLOAD_HALFS,
             ds_downsample,
             ds_display,
-            ds_display_to_fxaa,
-            ds_fxaa,
+            ds_display_to_a,
+            ds_display_to_b,
+            ds_post2_a_to_out,
+            ds_post2_b_to_a,
+            ds_deint_a_to_out,
+            ds_deint_a_to_b,
+            ds_deint_b_to_a,
             prim_count: 0,
             hw_vert_count: 0,
             hw_meta_count: 0,
@@ -1041,6 +1117,9 @@ impl VulkanGpu {
                 DescResource::Buffer(&self.hires_mask),
             ],
         );
+        self.rebind_post_sets();
+    }
+    fn rebind_post_sets(&self) {
         self.vk.update_descriptor_set_mixed(
             self.ds_display,
             &[
@@ -1050,15 +1129,45 @@ impl VulkanGpu {
             ],
         );
         self.vk.update_descriptor_set_mixed(
-            self.ds_display_to_fxaa,
+            self.ds_display_to_a,
             &[
                 DescResource::Buffer(&self.vram_1x),
                 DescResource::StorageImage(&self.vram_hi),
-                DescResource::Buffer(&self.fxaa_tmp),
+                DescResource::Buffer(&self.post_tmp_a),
             ],
         );
+        self.vk.update_descriptor_set_mixed(
+            self.ds_display_to_b,
+            &[
+                DescResource::Buffer(&self.vram_1x),
+                DescResource::StorageImage(&self.vram_hi),
+                DescResource::Buffer(&self.post_tmp_b),
+            ],
+        );
+        self.vk
+            .update_descriptor_set(self.ds_post2_a_to_out, &[&self.post_tmp_a, &self.display_out]);
+        self.vk.update_descriptor_set(self.ds_post2_b_to_a, &[&self.post_tmp_b, &self.post_tmp_a]);
+        self.vk.update_descriptor_set(
+            self.ds_deint_a_to_out,
+            &[&self.post_tmp_a, &self.display_out, &self.deint_hist, &self.deint_prev],
+        );
+        self.vk.update_descriptor_set(
+            self.ds_deint_a_to_b,
+            &[&self.post_tmp_a, &self.post_tmp_b, &self.deint_hist, &self.deint_prev],
+        );
+        self.vk.update_descriptor_set(
+            self.ds_deint_b_to_a,
+            &[&self.post_tmp_b, &self.post_tmp_a, &self.deint_hist, &self.deint_prev],
+        );
         #[cfg(unix)]
-        self.shared.rebind_sources(&self.vk, &self.vram_1x, &self.vram_hi, &self.fxaa_tmp);
+        self.shared.rebind_sources(
+            &self.vk,
+            &self.vram_1x,
+            &self.vram_hi,
+            &self.post_tmp_a,
+            &self.deint_hist,
+            &self.deint_prev,
+        );
     }
 
     fn ensure_display_capacity(&mut self, needed_bytes: u64) {
@@ -1071,34 +1180,71 @@ impl VulkanGpu {
         let storage_rw = vk::BufferUsageFlags::STORAGE_BUFFER
             | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST;
-        if let (Ok(new_out), Ok(new_fxaa)) = (
+        if let (Ok(new_out), Ok(new_a)) = (
             self.vk.create_buffer(alloc, storage_rw, BufferMem::HostReadback),
             self.vk.create_buffer(alloc, storage_rw, BufferMem::DeviceLocal),
         ) {
             let old_out = core::mem::replace(&mut self.display_out, new_out);
-            let old_fxaa = core::mem::replace(&mut self.fxaa_tmp, new_fxaa);
+            let old_a = core::mem::replace(&mut self.post_tmp_a, new_a);
             self.vk.destroy_buffer(old_out);
-            self.vk.destroy_buffer(old_fxaa);
+            self.vk.destroy_buffer(old_a);
             self.display_cap_bytes = alloc;
-            self.vk.update_descriptor_set_mixed(
-                self.ds_display,
-                &[
-                    DescResource::Buffer(&self.vram_1x),
-                    DescResource::StorageImage(&self.vram_hi),
-                    DescResource::Buffer(&self.display_out),
-                ],
-            );
-            self.vk.update_descriptor_set_mixed(
-                self.ds_display_to_fxaa,
-                &[
-                    DescResource::Buffer(&self.vram_1x),
-                    DescResource::StorageImage(&self.vram_hi),
-                    DescResource::Buffer(&self.fxaa_tmp),
-                ],
-            );
-            self.vk.update_descriptor_set(self.ds_fxaa, &[&self.fxaa_tmp, &self.display_out]);
-            #[cfg(unix)]
-            self.shared.rebind_sources(&self.vk, &self.vram_1x, &self.vram_hi, &self.fxaa_tmp);
+            self.rebind_post_sets();
+        }
+    }
+
+    fn ensure_post_tmp_b(&mut self, needed_bytes: u64) {
+        if self.post_tmp_b_cap_bytes >= needed_bytes {
+            return;
+        }
+        self.wait_all_in_flight();
+        self.vk.wait_idle();
+        let alloc = needed_bytes.next_multiple_of(4096);
+        let storage_rw = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
+        if let Ok(new_b) = self.vk.create_buffer(alloc, storage_rw, BufferMem::DeviceLocal) {
+            let old_b = core::mem::replace(&mut self.post_tmp_b, new_b);
+            self.vk.destroy_buffer(old_b);
+            self.post_tmp_b_cap_bytes = alloc;
+            self.rebind_post_sets();
+        }
+    }
+
+    fn ensure_deint_buffers(&mut self, needed_bytes: u64, need_prev: bool) {
+        let need_grow_hist = self.deint_hist_cap_bytes < needed_bytes;
+        let need_grow_prev = need_prev && self.deint_prev_cap_bytes < needed_bytes;
+        if !need_grow_hist && !need_grow_prev {
+            return;
+        }
+        self.wait_all_in_flight();
+        self.vk.wait_idle();
+        let alloc = needed_bytes.next_multiple_of(4096);
+        let storage_rw = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
+        let mut changed = false;
+        if need_grow_hist
+            && let Ok(new_hist) = self.vk.create_buffer(alloc, storage_rw, BufferMem::DeviceLocal)
+        {
+            let old = core::mem::replace(&mut self.deint_hist, new_hist);
+            self.vk.destroy_buffer(old);
+            self.deint_hist_cap_bytes = alloc;
+            self.deint_has_history = false;
+            self.deint_has_prev = false;
+            changed = true;
+        }
+        if need_grow_prev
+            && let Ok(new_prev) = self.vk.create_buffer(alloc, storage_rw, BufferMem::DeviceLocal)
+        {
+            let old = core::mem::replace(&mut self.deint_prev, new_prev);
+            self.vk.destroy_buffer(old);
+            self.deint_prev_cap_bytes = alloc;
+            self.deint_has_prev = false;
+            changed = true;
+        }
+        if changed {
+            self.rebind_post_sets();
         }
     }
 
@@ -1139,6 +1285,9 @@ impl VulkanGpu {
             );
         });
         self.hires_dirty = false;
+        self.deint_has_history = false;
+        self.deint_has_prev = false;
+        self.ntsc_frame_phase = 0;
     }
 
     #[inline]
@@ -1499,22 +1648,95 @@ impl VulkanGpu {
         }
     }
 
+    fn prepare_post_pass(&mut self, info: DisplayInfo) -> PostPassPlan {
+        let (out_w, out_h, downsample) = self.display_dimensions(info);
+        let needed_bytes = u64::from(out_w) * u64::from(out_h) * 4;
+        self.ensure_display_capacity(needed_bytes);
+        let eff_scale = if downsample { 1 } else { self.vram_hi_scale.max(1) };
+
+        let do_deint = if self.config.deinterlace == PostDeinterlaceMode::Off || info.disabled {
+            if !info.is_interlaced_480i() {
+                self.deint_has_history = false;
+                self.deint_has_prev = false;
+            }
+            false
+        } else if !info.is_interlaced_480i() {
+            self.deint_has_history = false;
+            self.deint_has_prev = false;
+            false
+        } else {
+            (out_h / eff_scale) >= 2
+        };
+
+        let do_fxaa = self.config.fxaa && !info.disabled;
+        let do_ntsc = self.config.ntsc != PostNtscMode::Off && !info.disabled;
+        let n_stages = usize::from(do_deint) + usize::from(do_fxaa) + usize::from(do_ntsc);
+        if n_stages >= 2 {
+            self.ensure_post_tmp_b(needed_bytes);
+        }
+
+        let mut deint_seed_only = false;
+        if do_deint {
+            match self.config.deinterlace {
+                PostDeinterlaceMode::Off | PostDeinterlaceMode::Bob => {}
+                PostDeinterlaceMode::Weave => {
+                    self.ensure_deint_buffers(needed_bytes, false);
+                    let dims_match =
+                        self.deint_has_history && self.deint_dims == (out_w, out_h, eff_scale);
+                    deint_seed_only = !dims_match;
+                }
+                PostDeinterlaceMode::Adaptive => {
+                    self.ensure_deint_buffers(needed_bytes, true);
+                    let dims_match = self.deint_has_history
+                        && self.deint_has_prev
+                        && self.deint_dims == (out_w, out_h, eff_scale);
+                    deint_seed_only = !dims_match;
+                }
+            }
+        }
+
+        PostPassPlan {
+            out_w,
+            out_h,
+            downsample,
+            eff_scale,
+            do_deint,
+            deint_seed_only,
+            do_fxaa,
+            do_ntsc,
+            ntsc_phase: self.ntsc_frame_phase,
+        }
+    }
+
+    fn finish_post_pass(&mut self, plan: PostPassPlan) {
+        if plan.do_deint && plan.deint_seed_only {
+            self.deint_dims = (plan.out_w, plan.out_h, plan.eff_scale);
+            self.deint_has_history = true;
+            self.deint_has_prev = self.config.deinterlace == PostDeinterlaceMode::Adaptive;
+        }
+        if plan.do_ntsc && self.config.ntsc == PostNtscMode::Composite {
+            self.ntsc_frame_phase = self.ntsc_frame_phase.wrapping_add(1);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn record_display_pass(
         &self,
         rec: &CmdRecorder<'_>,
         info: DisplayInfo,
+        plan: PostPassPlan,
+        dst_handle: vk::Buffer,
         display_set: vk::DescriptorSet,
-        fxaa_set: vk::DescriptorSet,
-        use_fxaa: bool,
+        post2_set: vk::DescriptorSet,
+        deint_set: vk::DescriptorSet,
     ) {
         if self.vram_hi_active {
             self.ensure_vram_hi_layout(rec, vk::ImageLayout::GENERAL);
         }
         let scale = self.vram_hi_scale;
-        let (out_w, out_h, downsample) = self.display_dimensions(info);
         let flags = u32::from(info.disabled)
             | (u32::from(info.rgb24) << 1)
-            | (u32::from(downsample) << 2)
+            | (u32::from(plan.downsample) << 2)
             | (u32::from(self.vram_hi_active) << 3);
         let disp_push = [
             u32::from(info.vram_x),
@@ -1523,18 +1745,84 @@ impl VulkanGpu {
             info.height as u32,
             scale,
             flags,
-            out_w,
+            plan.out_w,
         ];
-        let gx = out_w.div_ceil(16);
-        let gy = out_h.div_ceil(16);
+        let gx16 = plan.out_w.div_ceil(16);
+        let gy16 = plan.out_h.div_ceil(16);
+        let n_stages = u32::from(plan.do_deint) + u32::from(plan.do_fxaa) + u32::from(plan.do_ntsc);
 
-        if use_fxaa {
-            rec.dispatch(&self.pipe_display, self.ds_display_to_fxaa, &disp_push, gx, gy, 1);
-            rec.compute_barrier();
-            let fxaa_push = [out_w, out_h, out_w, out_w];
-            rec.dispatch(&self.pipe_fxaa, fxaa_set, &fxaa_push, gx, gy, 1);
-        } else {
-            rec.dispatch(&self.pipe_display, display_set, &disp_push, gx, gy, 1);
+        if n_stages == 0 {
+            rec.dispatch(&self.pipe_display, display_set, &disp_push, gx16, gy16, 1);
+            return;
+        }
+
+        // Route display output into ping-pong buffer so the final active stage always reads `post_tmp_a`.
+        let disp_target = if n_stages == 2 { self.ds_display_to_b } else { self.ds_display_to_a };
+        rec.dispatch(&self.pipe_display, disp_target, &disp_push, gx16, gy16, 1);
+        rec.compute_barrier();
+
+        if plan.do_deint {
+            let (in_handle, out_handle, ds_deint) = match n_stages {
+                1 => (self.post_tmp_a.handle, dst_handle, deint_set),
+                2 => (self.post_tmp_b.handle, self.post_tmp_a.handle, self.ds_deint_b_to_a),
+                _ => (self.post_tmp_a.handle, self.post_tmp_b.handle, self.ds_deint_a_to_b),
+            };
+            if plan.deint_seed_only {
+                let frame_bytes = u64::from(plan.out_w) * u64::from(plan.out_h) * 4;
+                rec.full_barrier();
+                rec.copy_buffer_handles(in_handle, self.deint_hist.handle, frame_bytes);
+                if self.config.deinterlace == PostDeinterlaceMode::Adaptive {
+                    rec.copy_buffer_handles(in_handle, self.deint_prev.handle, frame_bytes);
+                }
+                rec.copy_buffer_handles(in_handle, out_handle, frame_bytes);
+                rec.full_barrier();
+            } else {
+                let parity = u32::from(info.interlace_field);
+                let num_lines = plan.out_h / plan.eff_scale;
+                match self.config.deinterlace {
+                    PostDeinterlaceMode::Off => {}
+                    PostDeinterlaceMode::Bob => {
+                        let push = [plan.out_w, plan.out_h, plan.eff_scale, parity, 0, num_lines];
+                        rec.dispatch(&self.pipe_deinterlace, ds_deint, &push, gx16, gy16, 1);
+                    }
+                    PostDeinterlaceMode::Weave => {
+                        let push = [plan.out_w, plan.out_h, plan.eff_scale, parity, 1, num_lines];
+                        rec.dispatch(&self.pipe_deinterlace, ds_deint, &push, gx16, gy16, 1);
+                    }
+                    PostDeinterlaceMode::Adaptive => {
+                        let push1 = [plan.out_w, plan.out_h, plan.eff_scale, parity, 2, num_lines];
+                        rec.dispatch(&self.pipe_deinterlace, ds_deint, &push1, gx16, gy16, 1);
+                        rec.compute_barrier();
+                        let push2 = [plan.out_w, plan.out_h, plan.eff_scale, parity, 3, num_lines];
+                        rec.dispatch(&self.pipe_deinterlace, ds_deint, &push2, gx16, gy16, 1);
+                    }
+                }
+                if n_stages > 1 {
+                    rec.compute_barrier();
+                }
+            }
+        }
+
+        if plan.do_fxaa {
+            let ds_fxaa = if plan.do_ntsc { self.ds_post2_b_to_a } else { post2_set };
+            let fxaa_push = [plan.out_w, plan.out_h, plan.out_w, plan.out_w];
+            rec.dispatch(&self.pipe_fxaa, ds_fxaa, &fxaa_push, gx16, gy16, 1);
+            if plan.do_ntsc {
+                rec.compute_barrier();
+            }
+        }
+
+        if plan.do_ntsc {
+            let ntsc_push =
+                [plan.out_w, plan.out_h, plan.out_w, self.config.ntsc as u32, plan.ntsc_phase];
+            rec.dispatch(
+                &self.pipe_ntsc,
+                post2_set,
+                &ntsc_push,
+                plan.out_w.div_ceil(128),
+                plan.out_h,
+                1,
+            );
         }
     }
 
@@ -1545,9 +1833,8 @@ impl VulkanGpu {
     /// Returns an error if external-memory sharing is unavailable or buffer export fails.
     #[cfg(unix)]
     pub fn present_shared(&mut self, info: DisplayInfo) -> Result<SharedPresent, String> {
-        let (out_w, out_h, _downsample) = self.display_dimensions(info);
-        let needed_bytes = u64::from(out_w) * u64::from(out_h) * 4;
-        self.ensure_display_capacity(needed_bytes);
+        let plan = self.prepare_post_pass(info);
+        let needed_bytes = u64::from(plan.out_w) * u64::from(plan.out_h) * 4;
         if self.shared.needs_realloc(needed_bytes) {
             self.wait_all_in_flight();
         }
@@ -1556,9 +1843,12 @@ impl VulkanGpu {
             needed_bytes,
             &self.pipe_display,
             &self.pipe_fxaa,
+            &self.pipe_deinterlace,
             &self.vram_1x,
             &self.vram_hi,
-            &self.fxaa_tmp,
+            &self.post_tmp_a,
+            &self.deint_hist,
+            &self.deint_prev,
         )?;
 
         self.ensure_cur_slot_ready();
@@ -1567,13 +1857,13 @@ impl VulkanGpu {
         let prev_in_flight = self.frames[(slot_idx + 1) % FRAMES_IN_FLIGHT].in_flight;
         let has_ops = !self.ops.is_empty();
         let had_draws = self.ops_have_draws();
-        let use_fxaa = self.config.fxaa && !info.disabled;
         let (
             ring_id,
             ring_handle,
             ring_size,
             display_set,
-            fxaa_set,
+            post2_set,
+            deint_set,
             wait_sem,
             signal_sem,
             needs_acquire,
@@ -1592,7 +1882,15 @@ impl VulkanGpu {
             if needs_acquire {
                 rec.acquire_from_external(ring_handle, ring_size);
             }
-            self.record_display_pass(rec, info, display_set, fxaa_set, use_fxaa);
+            self.record_display_pass(
+                rec,
+                info,
+                plan,
+                ring_handle,
+                display_set,
+                post2_set,
+                deint_set,
+            );
             if had_draws {
                 if self.config.pgxp_depth_buffer && self.use_hw_raster() {
                     self.clear_hw_depth_buffer(rec);
@@ -1603,6 +1901,7 @@ impl VulkanGpu {
             rec.release_to_external(ring_handle, ring_size);
         })?;
 
+        self.finish_post_pass(plan);
         self.frames[slot_idx].in_flight = true;
         if self.vram_hi_active && had_draws {
             self.hires_dirty = true;
@@ -1612,7 +1911,12 @@ impl VulkanGpu {
 
         Ok(SharedPresent {
             new_buffers,
-            frame: SharedFrame { id: ring_id, size: (out_w, out_h), offset: 0, stride: out_w * 4 },
+            frame: SharedFrame {
+                id: ring_id,
+                size: (plan.out_w, plan.out_h),
+                offset: 0,
+                stride: plan.out_w * 4,
+            },
         })
     }
 
@@ -2017,6 +2321,9 @@ impl GpuBackend for VulkanGpu {
             }
         });
         self.hires_dirty = false;
+        self.deint_has_history = false;
+        self.deint_has_prev = false;
+        self.ntsc_frame_phase = 0;
     }
 
     fn sync_vram_to_cpu(&mut self, vram: &mut [u16; VRAM_HALFWORD_COUNT]) {
@@ -2047,6 +2354,13 @@ impl GpuBackend for VulkanGpu {
             self.flush_queued_ops_sync();
         }
         let depth_toggled_on = config.pgxp_depth_buffer && !self.config.pgxp_depth_buffer;
+        if config.deinterlace != self.config.deinterlace {
+            self.deint_has_history = false;
+            self.deint_has_prev = false;
+        }
+        if config.ntsc == PostNtscMode::Off && self.config.ntsc != PostNtscMode::Off {
+            self.ntsc_frame_phase = 0;
+        }
         self.config = RenderConfig {
             scale: clamped_scale,
             filter: config.filter,
@@ -2056,6 +2370,8 @@ impl GpuBackend for VulkanGpu {
             color_precision: config.color_precision,
             pgxp_perspective: config.pgxp_perspective,
             pgxp_depth_buffer: config.pgxp_depth_buffer,
+            ntsc: config.ntsc,
+            deinterlace: config.deinterlace,
         };
         let need_hi = clamped_scale > 1 || config.color_precision == ColorPrecision::TrueColor24Bit;
         self.ensure_vram_hi(clamped_scale, need_hi);
@@ -2080,11 +2396,10 @@ impl GpuBackend for VulkanGpu {
     }
 
     fn read_display_rgba_into(&mut self, info: DisplayInfo, out: &mut [u8]) -> (usize, usize) {
-        let (out_w, out_h, _downsample) = self.display_dimensions(info);
-        let out_w = out_w as usize;
-        let out_h = out_h as usize;
+        let plan = self.prepare_post_pass(info);
+        let out_w = plan.out_w as usize;
+        let out_h = plan.out_h as usize;
         let needed = out_w * out_h * 4;
-        self.ensure_display_capacity(needed as u64);
 
         self.ensure_cur_slot_ready();
         let hw_pipes = self.prepare_hw_pipelines();
@@ -2092,7 +2407,6 @@ impl GpuBackend for VulkanGpu {
         let prev_in_flight = self.frames[(slot_idx + 1) % FRAMES_IN_FLIGHT].in_flight;
         let has_ops = !self.ops.is_empty();
         let had_draws = self.ops_have_draws();
-        let use_fxaa = self.config.fxaa && !info.disabled;
         let slot = &self.frames[slot_idx];
 
         let _ = self.vk.submit_on(slot.cmd_buf, slot.fence, None, None, true, |rec| {
@@ -2103,7 +2417,15 @@ impl GpuBackend for VulkanGpu {
                 self.record_queued_ops(rec, slot, &hw_pipes);
                 rec.full_barrier();
             }
-            self.record_display_pass(rec, info, self.ds_display, self.ds_fxaa, use_fxaa);
+            self.record_display_pass(
+                rec,
+                info,
+                plan,
+                self.display_out.handle,
+                self.ds_display,
+                self.ds_post2_a_to_out,
+                self.ds_deint_a_to_out,
+            );
             if had_draws {
                 if self.config.pgxp_depth_buffer && self.use_hw_raster() {
                     self.clear_hw_depth_buffer(rec);
@@ -2113,6 +2435,7 @@ impl GpuBackend for VulkanGpu {
             }
         });
 
+        self.finish_post_pass(plan);
         self.frames[slot_idx].in_flight = false;
         if self.vram_hi_active && had_draws {
             self.hires_dirty = true;
@@ -2122,6 +2445,12 @@ impl GpuBackend for VulkanGpu {
         let src = self.display_out.mapped();
         out[..needed].copy_from_slice(&src[..needed]);
         (out_w, out_h)
+    }
+
+    fn reset_postprocess_history(&mut self) {
+        self.deint_has_history = false;
+        self.deint_has_prev = false;
+        self.ntsc_frame_phase = 0;
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
@@ -2180,7 +2509,10 @@ impl Drop for VulkanGpu {
             core::mem::replace(&mut self.hires_mask, Buffer::null()),
             core::mem::replace(&mut self.vram_staging, Buffer::null()),
             core::mem::replace(&mut self.display_out, Buffer::null()),
-            core::mem::replace(&mut self.fxaa_tmp, Buffer::null()),
+            core::mem::replace(&mut self.post_tmp_a, Buffer::null()),
+            core::mem::replace(&mut self.post_tmp_b, Buffer::null()),
+            core::mem::replace(&mut self.deint_hist, Buffer::null()),
+            core::mem::replace(&mut self.deint_prev, Buffer::null()),
         ] {
             if buf.handle != vk::Buffer::null() {
                 self.vk.destroy_buffer(buf);
@@ -2193,6 +2525,8 @@ impl Drop for VulkanGpu {
             core::mem::replace(&mut self.pipe_downsample, ComputePipeline::null()),
             core::mem::replace(&mut self.pipe_display, ComputePipeline::null()),
             core::mem::replace(&mut self.pipe_fxaa, ComputePipeline::null()),
+            core::mem::replace(&mut self.pipe_ntsc, ComputePipeline::null()),
+            core::mem::replace(&mut self.pipe_deinterlace, ComputePipeline::null()),
         ] {
             if pipe.pipeline != vk::Pipeline::null() {
                 self.vk.destroy_pipeline(pipe);

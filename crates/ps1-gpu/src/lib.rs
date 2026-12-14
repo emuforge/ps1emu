@@ -9,8 +9,8 @@ pub mod backend;
 mod raster;
 
 pub use backend::{
-    ColorPrecision, DisplayDownsample, DisplayInfo, GpuBackend, GpuDrawCmd, PgxpVert, RenderConfig,
-    TexFilter,
+    ColorPrecision, DisplayDownsample, DisplayInfo, GpuBackend, GpuDrawCmd, PgxpVert,
+    PostDeinterlaceMode, PostNtscMode, RenderConfig, TexFilter,
 };
 pub use raster::{TexParams, Vertex, div_by_area_exact, edge_bias_i32, edge_i32};
 use raster::{

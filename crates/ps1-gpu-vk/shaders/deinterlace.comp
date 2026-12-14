@@ -1,0 +1,152 @@
+#version 450
+
+// PlayStation 480i deinterlacing compute shader for ps1-gpu-vk.
+// Bit-exact GPU implementation of `ps1-deinterlace` (`Bob`, `Weave`, and 3-field
+// motion-adaptive `Adaptive`) across 1x..9x internal render scales.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InBuf {
+    uint in_rgba[];
+};
+
+layout(set = 0, binding = 1, std430) buffer OutBuf {
+    uint out_rgba[];
+};
+
+layout(set = 0, binding = 2, std430) buffer HistBuf {
+    uint hist_rgba[];
+};
+
+layout(set = 0, binding = 3, std430) buffer PrevBuf {
+    uint prev_rgba[];
+};
+
+layout(push_constant) uniform Push {
+    uint width;
+    uint height;
+    uint scale;
+    uint active_parity; // 0 = even active, 1 = odd active
+    uint op;            // 0 = Bob, 1 = Weave, 2 = Adaptive reconstruct, 3 = Adaptive history shift
+    uint num_lines;     // height / scale
+} pc;
+
+uvec4 unpack_u8(uint px) {
+    return uvec4(px & 255u, (px >> 8u) & 255u, (px >> 16u) & 255u, px >> 24u);
+}
+
+uint pack_u8(uvec4 c) {
+    return c.r | (c.g << 8u) | (c.b << 16u) | (c.a << 24u);
+}
+
+uint avg_px(uint pa, uint pb) {
+    uvec4 a = unpack_u8(pa);
+    uvec4 b = unpack_u8(pb);
+    return pack_u8((a + b + uvec4(1u)) >> 1u);
+}
+
+uint rgb_diff_px(uint pa, uint pb) {
+    ivec3 a = ivec3(unpack_u8(pa).rgb);
+    ivec3 b = ivec3(unpack_u8(pb).rgb);
+    ivec3 d = abs(a - b);
+    return uint(max(max(d.r, d.g), d.b));
+}
+
+uint blend_weave_bob_px(uint pweave, uint pbob, uint motion) {
+    if (motion <= 16u) {
+        return pweave;
+    }
+    if (motion >= 32u) {
+        return pbob;
+    }
+    uint alpha = motion - 16u;
+    uint inv = 16u - alpha;
+    uvec4 w = unpack_u8(pweave);
+    uvec4 b = unpack_u8(pbob);
+    return pack_u8((w * inv + b * alpha + uvec4(8u)) >> 4u);
+}
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.width || y >= pc.height) {
+        return;
+    }
+
+    uint idx = y * pc.width + x;
+    uint line = y / pc.scale;
+    if (line >= pc.num_lines) {
+        if (pc.op != 3u) {
+            out_rgba[idx] = in_rgba[idx];
+        }
+        return;
+    }
+
+    bool is_active = ((line & 1u) == pc.active_parity);
+
+    if (pc.op == 3u) {
+        // Pass 2 of Adaptive: shift active-field lines into two-level field history.
+        if (is_active) {
+            prev_rgba[idx] = hist_rgba[idx];
+            hist_rgba[idx] = in_rgba[idx];
+        }
+        return;
+    }
+
+    if (pc.op == 0u) {
+        // Bob: linear vertical interpolation of active neighbors.
+        if (is_active) {
+            out_rgba[idx] = in_rgba[idx];
+        } else if (line == 0u) {
+            out_rgba[idx] = in_rgba[(y + pc.scale) * pc.width + x];
+        } else if (line + 1u == pc.num_lines) {
+            out_rgba[idx] = in_rgba[(y - pc.scale) * pc.width + x];
+        } else {
+            uint a = in_rgba[(y - pc.scale) * pc.width + x];
+            uint b = in_rgba[(y + pc.scale) * pc.width + x];
+            out_rgba[idx] = avg_px(a, b);
+        }
+        return;
+    }
+
+    if (pc.op == 1u) {
+        // Weave: active scanlines update history; inactive scanlines come from history.
+        if (is_active) {
+            uint px = in_rgba[idx];
+            hist_rgba[idx] = px;
+            out_rgba[idx] = px;
+        } else {
+            out_rgba[idx] = hist_rgba[idx];
+        }
+        return;
+    }
+
+    // op == 2u: Pass 1 of Adaptive (3-field motion detection).
+    if (is_active) {
+        out_rgba[idx] = in_rgba[idx];
+    } else {
+        uint weave = hist_rgba[idx];
+        uint prev_c = prev_rgba[idx];
+        if (line == 0u) {
+            uint nb_idx = (y + pc.scale) * pc.width + x;
+            uint nb = in_rgba[nb_idx];
+            uint motion = max(rgb_diff_px(nb, hist_rgba[nb_idx]), rgb_diff_px(weave, prev_c));
+            out_rgba[idx] = blend_weave_bob_px(weave, nb, motion);
+        } else if (line + 1u == pc.num_lines) {
+            uint nb_idx = (y - pc.scale) * pc.width + x;
+            uint nb = in_rgba[nb_idx];
+            uint motion = max(rgb_diff_px(nb, hist_rgba[nb_idx]), rgb_diff_px(weave, prev_c));
+            out_rgba[idx] = blend_weave_bob_px(weave, nb, motion);
+        } else {
+            uint a_idx = (y - pc.scale) * pc.width + x;
+            uint b_idx = (y + pc.scale) * pc.width + x;
+            uint a = in_rgba[a_idx];
+            uint b = in_rgba[b_idx];
+            uint motion = max(
+                max(rgb_diff_px(a, hist_rgba[a_idx]), rgb_diff_px(b, hist_rgba[b_idx])),
+                rgb_diff_px(weave, prev_c)
+            );
+            out_rgba[idx] = blend_weave_bob_px(weave, avg_px(a, b), motion);
+        }
+    }
+}

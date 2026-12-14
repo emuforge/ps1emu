@@ -65,7 +65,8 @@ struct SharedSlot {
     ready_sem: vk::Semaphore,
     released_sem: vk::Semaphore,
     display_set: vk::DescriptorSet,
-    fxaa_set: vk::DescriptorSet,
+    post2_set: vk::DescriptorSet,
+    deint_set: vk::DescriptorSet,
     state: SlotState,
 }
 
@@ -88,7 +89,8 @@ impl SharedRing {
         vk.wait_idle();
         for slot in self.slots.drain(..) {
             vk.free_descriptor_set(slot.display_set);
-            vk.free_descriptor_set(slot.fxaa_set);
+            vk.free_descriptor_set(slot.post2_set);
+            vk.free_descriptor_set(slot.deint_set);
             vk.destroy_semaphore(slot.ready_sem);
             vk.destroy_semaphore(slot.released_sem);
             vk.destroy_buffer(slot.buffer);
@@ -110,10 +112,13 @@ impl SharedRing {
         vk: &VkContext,
         needed_bytes: u64,
         display_pipe: &ComputePipeline,
-        fxaa_pipe: &ComputePipeline,
+        post2_pipe: &ComputePipeline,
+        deint_pipe: &ComputePipeline,
         vram_1x: &Buffer,
         vram_hi: &Image2D,
-        fxaa_tmp: &Buffer,
+        post_tmp_a: &Buffer,
+        deint_hist: &Buffer,
+        deint_prev: &Buffer,
     ) -> Result<Vec<SharedBufferExport>, String> {
         let aligned = needed_bytes.next_multiple_of(4096);
         if !self.slots.is_empty() && self.capacity_bytes >= aligned {
@@ -134,7 +139,12 @@ impl SharedRing {
                     DescResource::Buffer(&buffer),
                 ],
             )?;
-            let fxaa_set = vk.alloc_and_update_descriptor_set(fxaa_pipe, &[fxaa_tmp, &buffer])?;
+            let post2_set =
+                vk.alloc_and_update_descriptor_set(post2_pipe, &[post_tmp_a, &buffer])?;
+            let deint_set = vk.alloc_and_update_descriptor_set(
+                deint_pipe,
+                &[post_tmp_a, &buffer, deint_hist, deint_prev],
+            )?;
 
             exports.push(SharedBufferExport {
                 id,
@@ -151,7 +161,8 @@ impl SharedRing {
                 ready_sem: handles.ready_sem,
                 released_sem: handles.released_sem,
                 display_set,
-                fxaa_set,
+                post2_set,
+                deint_set,
                 state: SlotState::Fresh,
             });
         }
@@ -160,13 +171,16 @@ impl SharedRing {
         Ok(exports)
     }
 
-    /// Refresh descriptor sets after `vram_hi` or `fxaa_tmp` is resized.
+    /// Refresh descriptor sets after `vram_hi`, `post_tmp_a`, or deinterlace history buffers resize.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn rebind_sources(
         &self,
         vk: &VkContext,
         vram_1x: &Buffer,
         vram_hi: &Image2D,
-        fxaa_tmp: &Buffer,
+        post_tmp_a: &Buffer,
+        deint_hist: &Buffer,
+        deint_prev: &Buffer,
     ) {
         for slot in &self.slots {
             vk.update_descriptor_set_mixed(
@@ -177,17 +191,23 @@ impl SharedRing {
                     DescResource::Buffer(&slot.buffer),
                 ],
             );
-            vk.update_descriptor_set(slot.fxaa_set, &[fxaa_tmp, &slot.buffer]);
+            vk.update_descriptor_set(slot.post2_set, &[post_tmp_a, &slot.buffer]);
+            vk.update_descriptor_set(
+                slot.deint_set,
+                &[post_tmp_a, &slot.buffer, deint_hist, deint_prev],
+            );
         }
     }
 
     /// Pick the next ring slot and return copyable handles for recording.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn next_slot(
         &mut self,
     ) -> (
         u32,
         vk::Buffer,
         u64,
+        vk::DescriptorSet,
         vk::DescriptorSet,
         vk::DescriptorSet,
         Option<vk::Semaphore>,
@@ -205,7 +225,8 @@ impl SharedRing {
             slot.buffer.handle,
             slot.buffer.size,
             slot.display_set,
-            slot.fxaa_set,
+            slot.post2_set,
+            slot.deint_set,
             wait_sem,
             slot.ready_sem,
             needs_acquire,

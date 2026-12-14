@@ -1,7 +1,9 @@
 shaderc 2025.2-1;spirv-tools 2025.1~rc1-1;glslang 15.1.0+1.4.309.0-1;;Target: SPIR-V 1.0;
+994930706 4658 deinterlace.comp
 3453694190 3795 display.comp
 3978706357 1880 downsample.comp
 986262935 3170 fxaa.comp
+4208779921 6824 ntsc.comp
 4197607876 12350 raster_1x.comp
 2840585370 47218 raster_hi.comp
 4060560855 7587 vram_ops.comp
@@ -10,12 +12,14 @@ shaderc 2025.2-1;spirv-tools 2025.1~rc1-1;glslang 15.1.0+1.4.309.0-1;;Target: SP
 4225538564 287 mask_init.frag
 3444155351 22276 raster_hw.frag
 1334018686 6832 common.glsl
-699424854 944 build.sh
+764447491 977 build.sh
+3902138125 11748 spv/deinterlace.spv
 48594786 6916 spv/display.spv
 3998179377 3092 spv/downsample.spv
 3584293435 12340 spv/fxaa.spv
 1701058049 600 spv/mask_init_frag.spv
 2301088866 736 spv/mask_init_vert.spv
+3584234948 19636 spv/ntsc.spv
 1355464278 30756 spv/raster_1x.spv
 2275670412 395108 spv/raster_hi.spv
 519496804 123632 spv/raster_hw_frag.spv

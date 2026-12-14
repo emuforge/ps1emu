@@ -2034,6 +2034,13 @@ impl CmdRecorder<'_> {
         unsafe { self.device.cmd_copy_buffer(self.cmd, src.handle, dst.handle, &[region]) };
     }
 
+    /// Copy `size` bytes between raw Vulkan buffer handles (caller guarantees bounds).
+    pub(crate) fn copy_buffer_handles(&self, src: vk::Buffer, dst: vk::Buffer, size: u64) {
+        let region = vk::BufferCopy::default().src_offset(0).dst_offset(0).size(size);
+        // SAFETY: caller ensures both buffers are valid with at least `size` bytes and `cmd` is recording.
+        unsafe { self.device.cmd_copy_buffer(self.cmd, src, dst, &[region]) };
+    }
+
     /// Fill `size` bytes (multiple of 4) of `dst` starting at `dst_off` with 32-bit word `data`.
     pub(crate) fn fill_buffer(&self, dst: &Buffer, dst_off: u64, size: u64, data: u32) {
         assert!(dst_off.is_multiple_of(4) && size.is_multiple_of(4) && dst_off + size <= dst.size);

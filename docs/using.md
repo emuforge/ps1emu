@@ -107,9 +107,9 @@ optional extras default to Off (or stock hardware behavior) with zero overhead w
 | Analog mode | `Auto (Game)`, `Force Analog`, `Force Digital` | Immediately | On Controls page; overrides DualShock red-LED mode unless locked by software |
 | Turbo Cross / Turbo Circle | `Off`, `15 Hz`, `10 Hz`, `6 Hz`, `4 Hz` | Immediately | On Controls page (`forge-extra-autofire`) |
 | Overscan | `Off`, `Vertical`, `Horizontal`, `Both` | Immediately | Border cropping (`forge-extra-overscan`) |
-| NTSC / Composite blend | `Off`, `Subtle`, `Strong` | Immediately | Composite color bleed filter (`forge-extra-ntsc`) |
+| NTSC / Composite blend | `Off`, `Color Bleed (Dither Blend)`, `Composite`, `S-Video`, `RGB` | Immediately | Runs on the GPU (`ntsc.comp`) with Vulkan so zero-copy stays active; falls back to CPU (`forge-extra-ntsc`) in software mode |
 | FMV chroma smoothing | `Off`, `On` | Immediately | Extra (`ps1-mdec-chroma`); bilinear 4:2:0 chroma upsampling for MDEC FMVs |
-| Deinterlacing | `Off`, `Bob`, `Weave`, `Adaptive`, `Force Progressive` | Immediately | Extra (`ps1-deinterlace`); 480i interlaced presentation modes |
+| Deinterlacing | `Off`, `Bob`, `Weave`, `Adaptive`, `Force Progressive` | Immediately | Runs `Bob`, `Weave`, and 3-field `Adaptive` on the GPU (`deinterlace.comp`) with Vulkan so zero-copy stays active; falls back to CPU (`ps1-deinterlace`) in software mode |
 
 ## Data directory, memory cards, and savestates
 

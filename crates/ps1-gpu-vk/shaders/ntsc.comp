@@ -1,0 +1,201 @@
+#version 450
+
+// Pure fixed-point NTSC / analog video post-processing compute shader for ps1-gpu-vk.
+// Bit-exact GPU implementation of `forge-extra-ntsc` (`ColorBleed`, `Composite`,
+// `SVideo`, `Rgb`, `Monochrome`) operating on packed RGBA8 display buffers.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InBuf {
+    uint in_rgba[];
+};
+
+layout(set = 0, binding = 1, std430) writeonly buffer OutBuf {
+    uint out_rgba[];
+};
+
+layout(push_constant) uniform Push {
+    uint width;
+    uint height;
+    uint stride_px;
+    uint mode;        // 1=ColorBleed, 2=Composite, 3=SVideo, 4=Rgb, 5=Monochrome
+    uint frame_phase; // increments each Composite frame
+} pc;
+
+// Shared row tile with 4-pixel halo on each side (supports Composite's radius-4 window).
+shared ivec3 s_yiq[128 + 8];
+shared ivec3 s_rgb[128 + 8];
+
+ivec3 unpack_rgb8(uint px) {
+    return ivec3(int(px & 255u), int((px >> 8u) & 255u), int((px >> 16u) & 255u));
+}
+
+uint pack_rgb8(ivec3 c) {
+    uvec3 u = uvec3(clamp(c, ivec3(0), ivec3(255)));
+    return u.r | (u.g << 8u) | (u.b << 16u) | 0xFF000000u;
+}
+
+ivec3 rgb_to_yiq(ivec3 c) {
+    return ivec3(
+        306 * c.r + 601 * c.g + 117 * c.b,
+        610 * c.r - 281 * c.g - 329 * c.b,
+        217 * c.r - 535 * c.g + 318 * c.b
+    );
+}
+
+ivec3 yiq_to_rgb(int y, int i, int q) {
+    int r = (y + ((979 * i + 636 * q) >> 10) + 512) >> 10;
+    int g = (y + ((-279 * i - 663 * q) >> 10) + 512) >> 10;
+    int b = (y + ((-1133 * i + 1744 * q) >> 10) + 512) >> 10;
+    return clamp(ivec3(r, g, b), ivec3(0), ivec3(255));
+}
+
+ivec3 load_tile_rgb(int col, int y, int w) {
+    int cx = clamp(col, 0, w - 1);
+    return unpack_rgb8(in_rgba[uint(y) * pc.stride_px + uint(cx)]);
+}
+
+ivec3 composite_stage1(int col, int base_x, int y, int w) {
+    int kc = clamp(col, 0, w - 1);
+    int kl = clamp(kc - 1, 0, w - 1);
+    int kr = clamp(kc + 1, 0, w - 1);
+
+    ivec3 c_l = s_yiq[kl - base_x + 4];
+    ivec3 c_m = s_yiq[kc - base_x + 4];
+    ivec3 c_r = s_yiq[kr - base_x + 4];
+
+    int y_avg = (c_l.x + (c_m.x << 1) + c_r.x) >> 2;
+    int y_hf = c_m.x - y_avg;
+
+    int i_avg = (c_l.y + (c_m.y << 1) + c_r.y) >> 2;
+    int q_avg = (c_l.z + (c_m.z << 1) + c_r.z) >> 2;
+    int i_hf = c_m.y - i_avg;
+    int q_hf = c_m.z - q_avg;
+
+    uint ph = (uint(kc) + uint(y) + pc.frame_phase) & 3u;
+    int cos_p = (ph == 0u) ? 1 : ((ph == 2u) ? -1 : 0);
+    int sin_p = (ph == 1u) ? 1 : ((ph == 3u) ? -1 : 0);
+
+    int dot_crawl = (i_hf * cos_p + q_hf * sin_p) >> 3;
+    int y_o = ((c_l.x + c_m.x * 6 + c_r.x) >> 3) + dot_crawl;
+    int i_o = c_m.y + ((y_hf * cos_p) >> 2);
+    int q_o = c_m.z + ((y_hf * sin_p) >> 2);
+    return ivec3(y_o, i_o, q_o);
+}
+
+void main() {
+    int w = int(pc.width);
+    int h = int(pc.height);
+    int y = int(gl_GlobalInvocationID.y);
+    if (y >= h || w <= 0) {
+        return;
+    }
+
+    int base_x = int(gl_WorkGroupID.x) * 128;
+    int lx = int(gl_LocalInvocationID.x);
+    int x = base_x + lx;
+
+    // Fast path for Monochrome: zero shared memory or barrier needed.
+    if (pc.mode == 5u) {
+        if (x >= w) {
+            return;
+        }
+        uint idx = uint(y) * pc.stride_px + uint(x);
+        ivec3 c = unpack_rgb8(in_rgba[idx]);
+        int luma = (77 * c.r + 150 * c.g + 29 * c.b + 128) >> 8;
+        out_rgba[idx] = pack_rgb8(ivec3(luma));
+        return;
+    }
+
+    // Cooperative tile + 4-pixel halo load into shared memory.
+    bool need_yiq = (pc.mode == 2u || pc.mode == 3u);
+    {
+        ivec3 c = load_tile_rgb(x, y, w);
+        if (need_yiq) {
+            s_yiq[lx + 4] = rgb_to_yiq(c);
+        } else {
+            s_rgb[lx + 4] = c;
+        }
+        if (lx < 4) {
+            ivec3 cl = load_tile_rgb(base_x - 4 + lx, y, w);
+            ivec3 cr = load_tile_rgb(base_x + 128 + lx, y, w);
+            if (need_yiq) {
+                s_yiq[lx] = rgb_to_yiq(cl);
+                s_yiq[132 + lx] = rgb_to_yiq(cr);
+            } else {
+                s_rgb[lx] = cl;
+                s_rgb[132 + lx] = cr;
+            }
+        }
+    }
+    barrier();
+
+    if (x >= w) {
+        return;
+    }
+
+    uint dst_idx = uint(y) * pc.stride_px + uint(x);
+    int ti = lx + 4;
+
+    if (pc.mode == 1u) {
+        // ColorBleed: 25/50/25 tent (50/50 edges, passthrough if w == 1).
+        if (w == 1) {
+            out_rgba[dst_idx] = pack_rgb8(s_rgb[ti]);
+        } else if (x == 0) {
+            out_rgba[dst_idx] = pack_rgb8((s_rgb[ti] + s_rgb[ti + 1] + ivec3(1)) >> 1);
+        } else if (x == w - 1) {
+            out_rgba[dst_idx] = pack_rgb8((s_rgb[ti - 1] + s_rgb[ti] + ivec3(1)) >> 1);
+        } else {
+            ivec3 sum = s_rgb[ti - 1] + (s_rgb[ti] << 1) + s_rgb[ti + 1];
+            out_rgba[dst_idx] = pack_rgb8((sum + ivec3(2)) >> 2);
+        }
+        return;
+    }
+
+    if (pc.mode == 4u) {
+        // RGB CRT: [1, 6, 1] / 8 horizontal soften with clamped edges.
+        if (w == 1) {
+            out_rgba[dst_idx] = pack_rgb8(s_rgb[ti]);
+        } else {
+            ivec3 cl = s_rgb[clamp(x - 1, 0, w - 1) - base_x + 4];
+            ivec3 cm = s_rgb[ti];
+            ivec3 cr = s_rgb[clamp(x + 1, 0, w - 1) - base_x + 4];
+            ivec3 sum = cl + cm * 6 + cr;
+            out_rgba[dst_idx] = pack_rgb8((sum + ivec3(4)) >> 3);
+        }
+        return;
+    }
+
+    if (pc.mode == 3u) {
+        // S-Video: full-bandwidth Y + 3-tap I + 5-tap Q.
+        ivec3 y_l2 = s_yiq[clamp(x - 2, 0, w - 1) - base_x + 4];
+        ivec3 y_l1 = s_yiq[clamp(x - 1, 0, w - 1) - base_x + 4];
+        ivec3 y_c  = s_yiq[ti];
+        ivec3 y_r1 = s_yiq[clamp(x + 1, 0, w - 1) - base_x + 4];
+        ivec3 y_r2 = s_yiq[clamp(x + 2, 0, w - 1) - base_x + 4];
+
+        int i_filt = (y_l1.y + (y_c.y << 1) + y_r1.y) >> 2;
+        int q_filt = (y_l2.z + (y_l1.z << 1) + (y_c.z << 1) + (y_r1.z << 1) + y_r2.z) >> 3;
+        out_rgba[dst_idx] = pack_rgb8(yiq_to_rgb(y_c.x, i_filt, q_filt));
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        // Composite NTSC: stage 1 subcarrier crosstalk + stage 2 narrow 5-tap I / 7-tap Q.
+        ivec3 s_l3 = composite_stage1(x - 3, base_x, y, w);
+        ivec3 s_l2 = composite_stage1(x - 2, base_x, y, w);
+        ivec3 s_l1 = composite_stage1(x - 1, base_x, y, w);
+        ivec3 s_c  = composite_stage1(x,     base_x, y, w);
+        ivec3 s_r1 = composite_stage1(x + 1, base_x, y, w);
+        ivec3 s_r2 = composite_stage1(x + 2, base_x, y, w);
+        ivec3 s_r3 = composite_stage1(x + 3, base_x, y, w);
+
+        int i_filt = (s_l2.y + (s_l1.y << 1) + (s_c.y << 1) + (s_r1.y << 1) + s_r2.y) >> 3;
+        int q_filt = (s_l3.z + (s_l2.z << 1) + s_l1.z * 3 + (s_c.z << 2)
+                    + s_r1.z * 3 + (s_r2.z << 1) + s_r3.z) >> 4;
+        out_rgba[dst_idx] = pack_rgb8(yiq_to_rgb(s_c.x, i_filt, q_filt));
+        return;
+    }
+
+    out_rgba[dst_idx] = in_rgba[dst_idx];
+}

@@ -23,6 +23,10 @@ use ps1_downsample::DownsampleMode;
 use ps1_gpu::ColorPrecision;
 #[cfg(all(feature = "downsample", not(target_arch = "wasm32")))]
 use ps1_gpu::DisplayDownsample;
+#[cfg(all(feature = "deinterlace", not(target_arch = "wasm32")))]
+use ps1_gpu::PostDeinterlaceMode;
+#[cfg(all(feature = "ntsc", not(target_arch = "wasm32")))]
+use ps1_gpu::PostNtscMode;
 use ps1_gpu::RenderConfig;
 #[cfg(not(target_arch = "wasm32"))]
 use ps1_gpu::{GpuBackend, TexFilter};
@@ -544,6 +548,11 @@ impl Game {
     }
 
     fn cpu_postprocess_active(&self) -> bool {
+        // When a hardware Vulkan GPU backend is attached, NTSC/Composite filtering and
+        // 480i deinterlacing execute directly on the GPU so zero-copy presentation stays active.
+        if self.system.bus.gpu.has_backend() {
+            return false;
+        }
         #[cfg(feature = "deinterlace")]
         if self.deinterlacer.mode().needs_postprocess()
             && self.system.display_info().is_interlaced_480i()
@@ -792,6 +801,9 @@ impl Console for Game {
         }
         #[cfg(feature = "deinterlace")]
         self.deinterlacer.reset();
+        if let Some(backend) = self.system.bus.gpu.backend_mut() {
+            backend.reset_postprocess_history();
+        }
         true
     }
 
@@ -892,9 +904,10 @@ impl Console for Game {
         }
 
         let (w, h) = self.system.present_rgba(&mut self.frame_buf);
+        let run_cpu_filters = !self.system.bus.gpu.has_backend();
 
         #[cfg(feature = "deinterlace")]
-        {
+        if run_cpu_filters {
             let disp = self.system.display_info();
             if self.deinterlacer.mode().needs_postprocess() {
                 let scale = h.checked_div(disp.height).unwrap_or(1).max(1);
@@ -910,7 +923,7 @@ impl Console for Game {
         }
 
         #[cfg(feature = "ntsc")]
-        if !self.ntsc_mode.is_off() {
+        if run_cpu_filters && !self.ntsc_mode.is_off() {
             self.ntsc_filter.apply_rgba(&mut self.frame_buf, w, h, self.ntsc_mode);
         }
 
@@ -1119,6 +1132,18 @@ impl Console for Game {
                 if self.ntsc_mode.is_off() {
                     self.ntsc_filter.reset();
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.render_config.ntsc = match self.ntsc_mode {
+                        NtscMode::Off => PostNtscMode::Off,
+                        NtscMode::ColorBleed => PostNtscMode::ColorBleed,
+                        NtscMode::Composite => PostNtscMode::Composite,
+                        NtscMode::SVideo => PostNtscMode::SVideo,
+                        NtscMode::Rgb => PostNtscMode::Rgb,
+                        NtscMode::Monochrome => PostNtscMode::Monochrome,
+                    };
+                    self.system.set_render_config(self.render_config);
+                }
             }
             #[cfg(feature = "mdec_chroma")]
             ps1_mdec_chroma::SETTING_NAME => {
@@ -1135,6 +1160,18 @@ impl Console for Game {
                 let mode = DeinterlaceMode::from_index(usize::try_from(value).unwrap_or(0));
                 self.deinterlacer.set_mode(mode);
                 self.system.set_force_progressive(mode.forces_progressive());
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.render_config.deinterlace = match mode {
+                        DeinterlaceMode::Bob => PostDeinterlaceMode::Bob,
+                        DeinterlaceMode::Weave => PostDeinterlaceMode::Weave,
+                        DeinterlaceMode::Adaptive => PostDeinterlaceMode::Adaptive,
+                        DeinterlaceMode::Off | DeinterlaceMode::ForceProgressive => {
+                            PostDeinterlaceMode::Off
+                        }
+                    };
+                    self.system.set_render_config(self.render_config);
+                }
             }
             #[cfg(feature = "ram8m")]
             ps1_ram8m::SETTING_NAME => {
@@ -1667,5 +1704,194 @@ mod tests {
         assert_eq!(cropped.stride, 2048 * 4);
         assert!(cropped.size.0 < 2048 && cropped.size.1 < 960);
         assert!(cropped.offset > 0 && cropped.offset.is_multiple_of(4));
+    }
+
+    #[cfg(all(feature = "ntsc", feature = "deinterlace", not(target_arch = "wasm32")))]
+    #[test]
+    fn gpu_ntsc_and_deinterlace_match_cpu_bit_for_bit_and_keep_zero_copy() {
+        let Ok(vk_backend) = VulkanGpu::new(None) else {
+            eprintln!("skipping gpu_ntsc_and_deinterlace parity test: no Vulkan device");
+            return;
+        };
+
+        // Verify zero-copy stays active when Vulkan GPU is attached with NTSC + Deinterlace + Overscan.
+        let mut game = Game::load_exe(&minimal_psx_exe(), &Start::for_tests(&default_values()))
+            .expect("loads");
+        let gpu_idx = setting_index("gpu").expect("gpu");
+        let ntsc_idx = setting_index("ntsc_blend").expect("ntsc_blend");
+        let deint_idx = setting_index(ps1_deinterlace::SETTING_NAME).expect("deinterlace");
+        game.set(gpu_idx, 1); // GPU (Vulkan)
+        game.set(ntsc_idx, 2); // Composite
+        game.set(deint_idx, 3); // Adaptive
+        if game.system.bus.gpu.has_backend() {
+            assert!(
+                !game.cpu_postprocess_active(),
+                "Vulkan backend must run NTSC and deinterlace on GPU so zero-copy stays active"
+            );
+        }
+
+        // Bit-exact GPU vs CPU parity for all 5 NTSC modes (including 4-frame Composite phase).
+        let mut gpu = ps1_gpu::Gpu::new();
+        gpu.set_backend(Some(Box::new(vk_backend)));
+        gpu.write_gp1(0x0300_0000);
+        gpu.write_gp1(0x0800_0001); // 320x240
+        gpu.write_gp1(0x0500_0000);
+        gpu.write_gp0(0xE300_0000);
+        gpu.write_gp0(0xE400_0000 | (239 << 10) | 319);
+        gpu.write_gp0(0xE500_0000);
+
+        // Draw a colorful patterned scene (stripes + dithered Gouraud triangle) for sharp edge stress.
+        gpu.write_gp0(0x6000_0000);
+        gpu.write_gp0(0);
+        gpu.write_gp0((240 << 16) | 320);
+        for x in (0u32..320).step_by(2) {
+            let color = if (x & 2) == 0 { 0x00FF_00FF } else { 0x0000_FF80 };
+            gpu.write_gp0(0x6000_0000 | color);
+            gpu.write_gp0(x);
+            gpu.write_gp0((120 << 16) | 1);
+        }
+        gpu.write_gp0(0x30FF_0000); // Gouraud triangle
+        gpu.write_gp0((130 << 16) | 10);
+        gpu.write_gp0(0x0000_FF00);
+        gpu.write_gp0((130 << 16) | 310);
+        gpu.write_gp0(0x0000_00FF);
+        gpu.write_gp0((235 << 16) | 160);
+
+        for scale in [1u32, 3] {
+            gpu.set_render_config(RenderConfig { scale, ..RenderConfig::default() });
+            let mut raw = Vec::new();
+            let (w, h) = gpu.present_rgba(&mut raw);
+            assert_eq!((w, h), (320 * scale as usize, 240 * scale as usize));
+
+            for (post_mode, cpu_mode, frames) in [
+                (PostNtscMode::ColorBleed, NtscMode::ColorBleed, 1usize),
+                (PostNtscMode::Composite, NtscMode::Composite, 4),
+                (PostNtscMode::SVideo, NtscMode::SVideo, 1),
+                (PostNtscMode::Rgb, NtscMode::Rgb, 1),
+                (PostNtscMode::Monochrome, NtscMode::Monochrome, 1),
+            ] {
+                if let Some(b) = gpu.backend_mut() {
+                    b.reset_postprocess_history();
+                }
+                gpu.set_render_config(RenderConfig {
+                    scale,
+                    ntsc: post_mode,
+                    ..RenderConfig::default()
+                });
+                let mut cpu_filter = NtscFilter::new();
+                let mut gpu_out = Vec::new();
+                for f in 0..frames {
+                    let (gw, gh) = gpu.present_rgba(&mut gpu_out);
+                    assert_eq!((gw, gh), (w, h));
+                    let mut cpu_out = raw.clone();
+                    cpu_filter.apply_rgba(&mut cpu_out, w, h, cpu_mode);
+                    assert_eq!(
+                        gpu_out, cpu_out,
+                        "GPU ntsc.comp mismatch at scale={scale}x mode={post_mode:?} frame={f}"
+                    );
+                }
+            }
+        }
+
+        // Bit-exact GPU vs CPU parity for 480i Bob, Weave, and 3-field Adaptive deinterlacing
+        // across 4 alternating fields with both static and moving bands (at 1x and 2x scale).
+        gpu.write_gp1(0x0800_0025); // 320x480i (hres=320, vres_480=1, interlace=1)
+        gpu.write_gp0(0xE400_0000 | (479 << 10) | 319);
+
+        let draw_480i_field = |g: &mut ps1_gpu::Gpu, frame_idx: usize| {
+            // Top half: alternating static even/odd stripes (tests Weave & static Adaptive).
+            // Bottom half: moving band whose brightness shifts every frame (tests Bob & motion Adaptive).
+            let mut raw_vram = vec![0u16; 320 * 480];
+            for y in 0..480usize {
+                let c5: u16 = if y < 240 {
+                    if (y & 1) == 0 { 31 } else { 31 << 5 }
+                } else {
+                    let v = ((frame_idx * 9 + (y & 7) * 2) & 31) as u16;
+                    v | (v << 5) | (v << 10)
+                };
+                for x in 0..320 {
+                    raw_vram[y * 320 + x] = c5;
+                }
+            }
+            g.write_gp0(0xE600_0000);
+            g.write_gp0(0xA000_0000);
+            g.write_gp0(0);
+            g.write_gp0((480 << 16) | 320);
+            for pair in raw_vram.as_chunks::<2>().0 {
+                g.write_gp0(u32::from(pair[0]) | (u32::from(pair[1]) << 16));
+            }
+        };
+
+        for scale in [1u32, 2] {
+            // Pre-render the 4 raw 480i frames once so GPU deinterlace runs uninterrupted across fields.
+            gpu.set_render_config(RenderConfig { scale, ..RenderConfig::default() });
+            let mut raw_frames: Vec<(Vec<u8>, usize, usize, bool)> = Vec::new();
+            for f in 0..4usize {
+                draw_480i_field(&mut gpu, f);
+                gpu.set_scanline_status(240, true, true);
+                let disp = gpu.display_info();
+                assert!(disp.is_interlaced_480i());
+                let mut raw = Vec::new();
+                let (rw, rh) = gpu.present_rgba(&mut raw);
+                raw_frames.push((raw, rw, rh, disp.interlace_field));
+            }
+
+            for (post_deint, cpu_deint) in [
+                (PostDeinterlaceMode::Bob, DeinterlaceMode::Bob),
+                (PostDeinterlaceMode::Weave, DeinterlaceMode::Weave),
+                (PostDeinterlaceMode::Adaptive, DeinterlaceMode::Adaptive),
+            ] {
+                if let Some(b) = gpu.backend_mut() {
+                    b.reset_postprocess_history();
+                }
+                gpu.set_render_config(RenderConfig {
+                    scale,
+                    deinterlace: post_deint,
+                    ..RenderConfig::default()
+                });
+                let mut cpu_deinterlacer = Deinterlacer::with_mode(cpu_deint);
+                let mut gpu_out = Vec::new();
+
+                for (f, (raw, rw, rh, expected_field)) in raw_frames.iter().enumerate() {
+                    draw_480i_field(&mut gpu, f);
+                    gpu.set_scanline_status(240, true, true);
+                    let disp = gpu.display_info();
+                    assert_eq!(disp.interlace_field, *expected_field);
+
+                    let mut cpu_out = raw.clone();
+                    cpu_deinterlacer.process_rgba8(
+                        &mut cpu_out,
+                        *rw,
+                        *rh,
+                        scale as usize,
+                        true,
+                        disp.interlace_field,
+                    );
+
+                    let (gw, gh) = gpu.present_rgba(&mut gpu_out);
+                    assert_eq!((gw, gh), (*rw, *rh));
+                    assert_eq!(
+                        gpu_out, cpu_out,
+                        "GPU deinterlace.comp mismatch at scale={scale}x mode={post_deint:?} frame={f}"
+                    );
+                }
+            }
+        }
+
+        // Exercise full 3-stage GPU post-processing chain (Deinterlace + FXAA + NTSC) at 2x.
+        gpu.set_render_config(RenderConfig {
+            scale: 2,
+            fxaa: true,
+            deinterlace: PostDeinterlaceMode::Adaptive,
+            ntsc: PostNtscMode::Composite,
+            ..RenderConfig::default()
+        });
+        let mut combo = Vec::new();
+        for _ in 0..3 {
+            gpu.set_scanline_status(240, true, true);
+            let (cw, ch) = gpu.present_rgba(&mut combo);
+            assert_eq!((cw, ch), (640, 960));
+            assert!(combo.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        }
     }
 }

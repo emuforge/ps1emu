@@ -125,6 +125,46 @@ pub enum ColorPrecision {
     TrueColor24Bit = 3,
 }
 
+/// Optional GPU-side NTSC / analog video signal post-processing mode.
+///
+/// Mirrors `forge-extra-ntsc` modes so hardware GPU backends can run NTSC filtering
+/// directly on the GPU without breaking zero-copy presentation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PostNtscMode {
+    /// Disabled (default): zero overhead.
+    #[default]
+    Off = 0,
+    /// Horizontal 25/50/25 tent dither-blending color bleed.
+    ColorBleed = 1,
+    /// Composite NTSC signal: narrow YIQ chroma low-pass with subcarrier phase crosstalk.
+    Composite = 2,
+    /// S-Video: full-bandwidth Y with clean YIQ chroma low-pass.
+    SVideo = 3,
+    /// RGB CRT: gentle `[1, 6, 1] / 8` horizontal beam softening.
+    Rgb = 4,
+    /// Rec.601 luma monochrome grayscale.
+    Monochrome = 5,
+}
+
+/// Optional GPU-side 480i deinterlacing mode.
+///
+/// Mirrors `ps1-deinterlace` post-process modes (`Bob`, `Weave`, `Adaptive`) so hardware GPU
+/// backends can deinterlace 480i frames directly on the GPU without host readback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PostDeinterlaceMode {
+    /// Disabled (default): zero overhead and zero history buffers allocated.
+    #[default]
+    Off = 0,
+    /// Vertical linear interpolation of active field scanlines.
+    Bob = 1,
+    /// Combines the current active field with the prior frame's opposite field.
+    Weave = 2,
+    /// 3-field motion-adaptive deinterlacing (weaves static pixels, bobs moving pixels).
+    Adaptive = 3,
+}
+
 /// Runtime rendering configuration for an attached [`GpuBackend`] or software rasterizer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RenderConfig {
@@ -144,6 +184,10 @@ pub struct RenderConfig {
     pub pgxp_perspective: bool,
     /// Optional PGXP Z-buffer depth testing to resolve Z-fighting on overlapping 3D triangles.
     pub pgxp_depth_buffer: bool,
+    /// Optional GPU-side NTSC / analog signal post-processing mode.
+    pub ntsc: PostNtscMode,
+    /// Optional GPU-side 480i deinterlacing mode (`Bob`, `Weave`, or `Adaptive`).
+    pub deinterlace: PostDeinterlaceMode,
 }
 
 impl Default for RenderConfig {
@@ -157,6 +201,8 @@ impl Default for RenderConfig {
             color_precision: ColorPrecision::Native15Bit,
             pgxp_perspective: false,
             pgxp_depth_buffer: false,
+            ntsc: PostNtscMode::Off,
+            deinterlace: PostDeinterlaceMode::Off,
         }
     }
 }
@@ -371,6 +417,10 @@ pub trait GpuBackend: Send {
     /// Render the active display region into a caller-provided `RGBA8888` slice of length
     /// at least `out_w * out_h * 4`, returning `(out_w, out_h)`.
     fn read_display_rgba_into(&mut self, info: DisplayInfo, out: &mut [u8]) -> (usize, usize);
+
+    /// Reset temporal post-processing state (such as 480i deinterlacing field history and NTSC
+    /// subcarrier phase) on console reset or savestate load.
+    fn reset_postprocess_history(&mut self) {}
 
     /// Downcast hook for host apps (for example, zero-copy Vulkan external-memory presentation).
     fn as_any_mut(&mut self) -> &mut dyn Any;

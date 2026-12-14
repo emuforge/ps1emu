@@ -19,3 +19,5 @@ shader!(VRAM_OPS, "vram_ops");
 shader!(DOWNSAMPLE, "downsample");
 shader!(DISPLAY, "display");
 shader!(FXAA, "fxaa");
+shader!(NTSC, "ntsc");
+shader!(DEINTERLACE, "deinterlace");

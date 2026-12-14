@@ -27,6 +27,8 @@ compile vram_ops
 compile downsample
 compile display
 compile fxaa
+compile ntsc
+compile deinterlace
 
 if (($# == 0)); then
   { glslc --version | tr '\n' ';'; echo; cksum -- *.comp *.vert *.frag *.glsl build.sh spv/*.spv; } >spv/SUMS
