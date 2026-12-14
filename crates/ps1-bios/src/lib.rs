@@ -761,6 +761,33 @@ mod tests {
     }
 
     #[test]
+    fn card_info_returns_zero_while_the_call_before_it_is_pending() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // _card_info(0) starts; a second call before the next VBlank does not.
+        host.regs[4] = 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0xAB));
+        assert_eq!(host.regs[2], 1);
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0xAB));
+        assert_eq!(host.regs[2], 0);
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0xAC));
+        assert_eq!(host.regs[2], 0);
+
+        // The VBlank that delivers its events ends it.
+        host.i_stat = 1 << 0;
+        host.i_mask = 1 << 0;
+        host.cause = 0;
+        host.pc = rom::EXC_HANDLER_PC;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_ENTER));
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_NEXT));
+        host.regs[4] = 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0xAB));
+        assert_eq!(host.regs[2], 1);
+    }
+
+    #[test]
     fn krom2_raw_add_returns_even_charset_addresses_and_neg_one_out_of_range() {
         let mut bios = Bios::new();
         let mut host = MockHost::new();
