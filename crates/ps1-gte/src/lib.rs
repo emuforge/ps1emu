@@ -729,17 +729,11 @@ impl Gte {
     #[inline(always)]
     fn clamp_ir123_local<const LM: bool>(flag: &mut u32, idx: usize, val: i32) -> i16 {
         if LM {
-            if (val as u32) > 0x7FFF {
-                *flag |= 1 << (24 - idx);
-                if val < 0 { 0 } else { 0x7FFF }
-            } else {
-                val as i16
-            }
-        } else if i32::from(val as i16) != val {
-            *flag |= 1 << (24 - idx);
-            if val < -0x8000 { -0x8000 } else { 0x7FFF }
+            *flag |= u32::from((val as u32) > 0x7FFF) << (24 - idx);
+            val.clamp(0, 0x7FFF) as i16
         } else {
-            val as i16
+            *flag |= u32::from(i32::from(val as i16) != val) << (24 - idx);
+            val.clamp(-0x8000, 0x7FFF) as i16
         }
     }
 
@@ -754,29 +748,15 @@ impl Gte {
 
     #[inline(always)]
     fn clamp_u16_z_local(flag: &mut u32, val: i64) -> u16 {
-        if (val as u64) > 0xFFFF {
-            *flag |= 1 << 18;
-            if val < 0 { 0 } else { 0xFFFF }
-        } else {
-            val as u16
-        }
+        *flag |= u32::from((val as u64) > 0xFFFF) << 18;
+        val.clamp(0, 0xFFFF) as u16
     }
 
     #[inline(always)]
     fn clamp_sxy_local(flag: &mut u32, sx: i64, sy: i64) -> [i16; 2] {
-        let cx = if (sx.wrapping_add(0x400) as u64) > 0x7FF {
-            *flag |= 1 << 14;
-            if sx < -0x400 { -0x400 } else { 0x3FF }
-        } else {
-            sx as i16
-        };
-        let cy = if (sy.wrapping_add(0x400) as u64) > 0x7FF {
-            *flag |= 1 << 13;
-            if sy < -0x400 { -0x400 } else { 0x3FF }
-        } else {
-            sy as i16
-        };
-        [cx, cy]
+        *flag |= u32::from((sx.wrapping_add(0x400) as u64) > 0x7FF) << 14;
+        *flag |= u32::from((sy.wrapping_add(0x400) as u64) > 0x7FF) << 13;
+        [sx.clamp(-0x400, 0x3FF) as i16, sy.clamp(-0x400, 0x3FF) as i16]
     }
 
     #[inline(always)]
@@ -1264,12 +1244,8 @@ impl Gte {
 
     #[inline(always)]
     fn clamp_color_local(flag: &mut u32, idx: usize, val: i32) -> u8 {
-        if (val as u32) > 0xFF {
-            *flag |= 1 << (21 - idx);
-            if val < 0 { 0 } else { 0xFF }
-        } else {
-            val as u8
-        }
+        *flag |= u32::from((val as u32) > 0xFF) << (21 - idx);
+        val.clamp(0, 0xFF) as u8
     }
 
     #[inline(always)]

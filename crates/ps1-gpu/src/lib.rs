@@ -18,15 +18,27 @@ pub const VRAM_HEIGHT: usize = 512;
 /// Total VRAM size in 16-bit halfwords (`512 * 1024 = 524_288`, 1 MiB).
 pub const VRAM_HALFWORD_COUNT: usize = VRAM_WIDTH * VRAM_HEIGHT;
 
-/// Convert a 15-bit `RGB555` halfword into `RGBA8888` using pure shift/or bit
-/// replication, matching `((c << 3) | (c >> 2))` for every 5-bit channel and
-/// auto-vectorizing cleanly without a 128 KiB lookup table.
+/// Convert a 15-bit `RGB555` halfword into packed little-endian `RGBA8888`.
 #[inline(always)]
 const fn rgb555_to_rgba(px: u16) -> [u8; 4] {
-    let r5 = (px & 0x1F) as u8;
-    let g5 = ((px >> 5) & 0x1F) as u8;
-    let b5 = ((px >> 10) & 0x1F) as u8;
-    [(r5 << 3) | (r5 >> 2), (g5 << 3) | (g5 >> 2), (b5 << 3) | (b5 >> 2), 255]
+    let px = px as u32;
+    let r5 = px & 0x1F;
+    let g5 = (px >> 5) & 0x1F;
+    let b5 = (px >> 10) & 0x1F;
+    let r = (r5 << 3) | (r5 >> 2);
+    let g = (g5 << 3) | (g5 >> 2);
+    let b = (b5 << 3) | (b5 >> 2);
+    (r | (g << 8) | (b << 16) | 0xFF00_0000).to_le_bytes()
+}
+
+/// Convert a slice of 15-bit `RGB555` halfwords into `RGBA8888` pixels using
+/// pure `u32` bit replication so LLVM emits contiguous SIMD loads/stores without
+/// a 128 KiB lookup table.
+#[inline]
+fn convert_rgb555_row_to_rgba(src: &[u16], dst: &mut [[u8; 4]]) {
+    for (&px_u16, out_px) in src.iter().zip(dst.iter_mut()) {
+        *out_px = rgb555_to_rgba(px_u16);
+    }
 }
 
 /// Convert a 15-bit `RGB555` halfword into `RGB888`.
@@ -1284,9 +1296,7 @@ impl Gpu {
                     let row = ((base_y + y) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
                     let src = &self.vram[row + base_x..row + base_x + width];
                     let dst = &mut dst_pixels[y * width..(y + 1) * width];
-                    for (&px, out_px) in src.iter().zip(dst.iter_mut()) {
-                        *out_px = rgb555_to_rgba(px);
-                    }
+                    convert_rgb555_row_to_rgba(src, dst);
                 }
             } else {
                 let first = VRAM_WIDTH - base_x;
@@ -1294,15 +1304,11 @@ impl Gpu {
                 for y in 0..height {
                     let row = ((base_y + y) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
                     let dst = &mut dst_pixels[y * width..(y + 1) * width];
-                    for (&px, out_px) in
-                        self.vram[row + base_x..row + VRAM_WIDTH].iter().zip(&mut dst[..first])
-                    {
-                        *out_px = rgb555_to_rgba(px);
-                    }
-                    for (&px, out_px) in self.vram[row..row + second].iter().zip(&mut dst[first..])
-                    {
-                        *out_px = rgb555_to_rgba(px);
-                    }
+                    convert_rgb555_row_to_rgba(
+                        &self.vram[row + base_x..row + VRAM_WIDTH],
+                        &mut dst[..first],
+                    );
+                    convert_rgb555_row_to_rgba(&self.vram[row..row + second], &mut dst[first..]);
                 }
             }
         }
