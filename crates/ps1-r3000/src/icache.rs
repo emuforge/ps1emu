@@ -41,6 +41,9 @@ pub(crate) struct CacheLine {
 }
 
 const _: () = assert!(core::mem::size_of::<CacheLine>() == 64);
+const _: () = assert!(core::mem::offset_of!(CacheLine, tag) == 0);
+const _: () = assert!(core::mem::offset_of!(CacheLine, valid) == 4);
+const _: () = assert!(core::mem::offset_of!(CacheLine, words) == 40);
 
 /// Self-validating L2 pre-decoded cache line holding up to 4 decoded instructions
 /// alongside their raw words and physical 16-byte base address.
@@ -70,6 +73,10 @@ pub struct ICache {
     l2: Box<[L2DecodeLine; L2_DECODE_LINES]>,
     /// Internal `0xFFFE_0130` BIU/Cache Configuration register.
     pub control: u32,
+    /// Per-line bitmask of L1 lines refilled by a native JIT whose derived `decoded` entries
+    /// need lazy synchronization before interpreter execution.
+    decoded_dirty: [u64; 4],
+    any_decoded_dirty: bool,
 }
 
 impl Default for ICache {
@@ -91,6 +98,8 @@ impl ICache {
                 .try_into()
                 .expect("exact L2 decode cache size"),
             control: 0,
+            decoded_dirty: [0; 4],
+            any_decoded_dirty: false,
         }
     }
 
@@ -99,6 +108,8 @@ impl ICache {
         self.lines.fill(CacheLine::default());
         self.l2.fill(L2DecodeLine::default());
         self.control = 0;
+        self.decoded_dirty = [0; 4];
+        self.any_decoded_dirty = false;
     }
 
     /// Clear L1 cache lines and cache control (for BIOS `FlushCache`), keeping
@@ -109,6 +120,8 @@ impl ICache {
     pub fn flush_l1(&mut self) {
         self.lines.fill(CacheLine::default());
         self.control = 0;
+        self.decoded_dirty = [0; 4];
+        self.any_decoded_dirty = false;
     }
 
     /// Rebuild all derived pre-decoded instruction entries from the raw cached words
@@ -122,6 +135,8 @@ impl ICache {
             }
         }
         self.l2.fill(L2DecodeLine::default());
+        self.decoded_dirty = [0; 4];
+        self.any_decoded_dirty = false;
     }
 
     /// Returns `true` when the instruction cache is enabled (`FFFE0130h` bit 11).
@@ -131,10 +146,17 @@ impl ICache {
     }
 
     /// Raw pointer to the 256 x 64-byte `CacheLine` array (`tag: u32` at offset 0, `valid: u8`
-    /// at offset 4) for fast inline tag/valid checks from a native JIT.
+    /// at offset 4, `words: [u32; 4]` at offset 40) for fast inline checks/refills from a native JIT.
     #[inline(always)]
     pub fn lines_ptr(&self) -> *const u8 {
         self.lines.as_ptr().cast::<u8>()
+    }
+
+    /// Mutable raw pointer to the 32-byte (`256`-bit) `decoded_dirty` bitmask updated inline
+    /// when a native JIT refills a cache line without decoding `DecodedInstr` entries.
+    #[inline(always)]
+    pub fn decoded_dirty_ptr(&mut self) -> *mut u8 {
+        self.decoded_dirty.as_mut_ptr().cast::<u8>()
     }
 
     /// Return the currently cached instruction word at `phys_addr` if present and valid in L1,
@@ -147,13 +169,91 @@ impl ICache {
         if line.tag == tag && (line.valid & (1u8 << wi)) != 0 { Some(line.words[wi]) } else { None }
     }
 
-    /// Refill a missed instruction cache line from `bus` and return the extra stall cycles
-    /// beyond the base 1-cycle instruction cost (`cost - 1`).
-    #[cold]
-    #[inline(never)]
-    pub fn jit_miss_refill<B: Bus>(&mut self, phys_addr: u32, bus: &mut B) -> u32 {
-        let (_d, cost) = self.refill_decoded(phys_addr, bus);
-        cost.saturating_sub(1)
+    /// Refill a missed instruction cache line directly from 2 MiB Main RAM without decoding
+    /// `DecodedInstr` entries (deferring decoding until an interpreter fallback actually runs),
+    /// returning the extra stall cycles beyond the base 1-cycle fetch cost (`cost - 1`).
+    #[inline]
+    pub fn jit_miss_refill_ram(&mut self, phys_addr: u32, ram: &[u8]) -> u32 {
+        let line_idx = ((phys_addr >> 4) & 0xFF) as usize;
+        let word_idx = ((phys_addr >> 2) & 3) as usize;
+        let tag = phys_addr & 0xFFFF_F000;
+        let base = (phys_addr & 0x001F_FFF0) as usize;
+        let line = &mut self.lines[line_idx];
+
+        let fill_start = if line.tag == tag { 0 } else { word_idx };
+        let extra = if fill_start == 0 {
+            line.tag = tag;
+            line.valid = 0x0F;
+            let bytes = &ram[base..base + 16];
+            line.words[0] = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            line.words[1] = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            line.words[2] = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+            line.words[3] = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+            6
+        } else {
+            line.tag = tag;
+            line.valid = (0x0Fu8 << fill_start) & 0x0F;
+            for (i, slot) in line.words.iter_mut().enumerate().skip(fill_start) {
+                let off = base + (i << 2);
+                *slot = u32::from_le_bytes([ram[off], ram[off + 1], ram[off + 2], ram[off + 3]]);
+            }
+            2 + (4 - fill_start) as u32
+        };
+        self.decoded_dirty[line_idx >> 6] |= 1u64 << (line_idx & 63);
+        self.any_decoded_dirty = true;
+        extra
+    }
+
+    /// Synchronize derived `DecodedInstr` entries for the single L1 line containing `phys_addr`
+    /// if it was refilled by a native JIT without decoding.
+    #[inline(always)]
+    pub fn sync_line_if_dirty(&mut self, phys_addr: u32) {
+        let line_idx = ((phys_addr >> 4) & 0xFF) as usize;
+        let w = line_idx >> 6;
+        let bit = 1u64 << (line_idx & 63);
+        if (self.decoded_dirty[w] & bit) == 0 {
+            return;
+        }
+        self.decoded_dirty[w] &= !bit;
+        let line = &mut self.lines[line_idx];
+        let valid = line.valid;
+        if valid != 0 {
+            let base_addr = line.tag | ((line_idx as u32) << 4);
+            let l2 = &mut self.l2[((base_addr >> 4) & (L2_DECODE_LINES as u32 - 1)) as usize];
+            let fill_start = valid.trailing_zeros() as usize;
+            if fill_start < 4 {
+                Self::decode_words_with_l2(l2, line, base_addr, fill_start);
+            }
+        }
+    }
+
+    /// Synchronize derived `DecodedInstr` entries for all L1 cache lines refilled by a native JIT.
+    #[inline]
+    pub fn sync_decoded_if_dirty(&mut self) {
+        self.any_decoded_dirty = false;
+        for w in 0..4 {
+            let mut mask = self.decoded_dirty[w];
+            if mask == 0 {
+                continue;
+            }
+            self.decoded_dirty[w] = 0;
+            while mask != 0 {
+                let b = mask.trailing_zeros() as usize;
+                let line_idx = (w << 6) | b;
+                let line = &mut self.lines[line_idx];
+                let valid = line.valid;
+                if valid != 0 {
+                    let base_addr = line.tag | ((line_idx as u32) << 4);
+                    let l2 =
+                        &mut self.l2[((base_addr >> 4) & (L2_DECODE_LINES as u32 - 1)) as usize];
+                    let fill_start = valid.trailing_zeros() as usize;
+                    if fill_start < 4 {
+                        Self::decode_words_with_l2(l2, line, base_addr, fill_start);
+                    }
+                }
+                mask &= mask - 1;
+            }
+        }
     }
 
     /// Populate `line.decoded[fill_start..4]` from `line.words[fill_start..4]`,

@@ -115,6 +115,11 @@ pub trait CpuRunner: Send {
 
     /// Invalidate all compiled code (called on `reset`, `load_state`, or EXE sideload).
     fn invalidate_all(&mut self);
+
+    /// Optional human-readable diagnostic summary for developer tooling.
+    fn debug_summary(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Complete PlayStation hardware instance.
@@ -141,6 +146,9 @@ impl System {
 
     /// Attach or detach a native [`CpuRunner`] (such as `ps1-r3000-jit`).
     pub fn set_cpu_runner(&mut self, runner: Option<Box<dyn CpuRunner>>) {
+        if runner.is_none() {
+            self.cpu.icache.sync_decoded_if_dirty();
+        }
         self.cpu_runner = runner;
         self.bus.mark_jit_flush_all();
     }
@@ -150,6 +158,12 @@ impl System {
     #[inline]
     pub fn has_cpu_runner(&self) -> bool {
         self.cpu_runner.is_some()
+    }
+
+    /// Optional diagnostic summary from an attached native CPU runner.
+    #[must_use]
+    pub fn cpu_runner_summary(&self) -> Option<String> {
+        self.cpu_runner.as_deref().and_then(CpuRunner::debug_summary)
     }
 
     /// Reset all subsystems back to power-on state without reallocating buffers.
@@ -213,6 +227,7 @@ impl System {
     /// Execute one CPU instruction and service any due peripheral events.
     /// Returns `true` if the CPU entered a hardware exception vector (`0x8000_0080` or `0xBFC0_0180`).
     pub fn step_instruction(&mut self) -> bool {
+        self.cpu.icache.sync_line_if_dirty(self.cpu.pc & 0x7FFF_FFFF);
         let prev_pc = self.cpu.pc;
         self.cpu.step(&mut self.bus);
         if self.cpu.cycles >= self.bus.next_event() {

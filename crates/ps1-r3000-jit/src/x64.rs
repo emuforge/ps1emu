@@ -502,6 +502,12 @@ impl Asm {
         self.modrm_reg(src.lo(), dst.lo());
     }
 
+    pub(crate) fn sub64_rr(&mut self, dst: Reg, src: Reg) {
+        self.rex(true, src.hi(), 0, dst.hi());
+        self.emit(0x29);
+        self.modrm_reg(src.lo(), dst.lo());
+    }
+
     pub(crate) fn cmp32_rr(&mut self, lhs: Reg, rhs: Reg) {
         self.rex(false, rhs.hi(), 0, lhs.hi());
         self.emit(0x39);
@@ -538,6 +544,13 @@ impl Asm {
         self.rex(false, 0, 0, base.hi());
         self.emit(0xF6);
         self.modrm_disp(0, base, disp);
+        self.emit(imm);
+    }
+
+    pub(crate) fn or8_mi(&mut self, base: Reg, disp: i32, imm: u8) {
+        self.rex(false, 0, 0, base.hi());
+        self.emit(0x80);
+        self.modrm_disp(1, base, disp);
         self.emit(imm);
     }
 
@@ -665,6 +678,13 @@ impl Asm {
     /// Unsigned 64/32 divide: `EAX = EDX:EAX / src`, `EDX = rem`.
     pub(crate) fn div32_r(&mut self, src: Reg) {
         self.rex(false, 0, 0, src.hi());
+        self.emit(0xF7);
+        self.modrm_reg(6, src.lo());
+    }
+
+    /// Unsigned 128/64 divide: `RAX = RDX:RAX / src`, `RDX = rem`.
+    pub(crate) fn div64_r(&mut self, src: Reg) {
+        self.rex(true, 0, 0, src.hi());
         self.emit(0xF7);
         self.modrm_reg(6, src.lo());
     }

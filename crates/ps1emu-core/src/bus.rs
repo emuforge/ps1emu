@@ -91,8 +91,12 @@ pub struct BusState {
     pub watch_bios_reads: bool,
     /// Developer-only: recorded BIOS ROM byte offsets read while `watch_bios_reads` is active.
     pub watched_bios_reads: Vec<u32>,
-    /// Derived 4 KiB Main RAM page dirty bitmap (`512` pages = `2 MiB`) for native JIT invalidation.
+    /// Derived 4 KiB Main RAM page dirty bitmap fallback (`512` pages = `2 MiB`) for native JIT invalidation.
     jit_dirty_pages: [u64; 8],
+    /// Derived fine-grained `(ram_offset, byte_len)` dirty ranges for O(1) 64-byte JIT invalidation.
+    jit_dirty_ranges: [(u32, u32); 16],
+    /// Number of valid entries in `jit_dirty_ranges`.
+    jit_dirty_range_count: u8,
     /// Derived full-invalidation flag set by BIOS `FlushCache`, reset, or savestate load.
     jit_flush_all: bool,
 }
@@ -122,7 +126,7 @@ forge_state::state_struct!(BusState {
     spu_dma_done_cycle,
     frame_count,
     power_on,
-} skip { audio_samples, watch_bios_reads, watched_bios_reads, jit_dirty_pages, jit_flush_all });
+} skip { audio_samples, watch_bios_reads, watched_bios_reads, jit_dirty_pages, jit_dirty_ranges, jit_dirty_range_count, jit_flush_all });
 
 impl BusState {
     /// Allocate and reset all PlayStation memories and peripherals.
@@ -172,6 +176,8 @@ impl BusState {
             watch_bios_reads: false,
             watched_bios_reads: Vec::new(),
             jit_dirty_pages: [0; 8],
+            jit_dirty_ranges: [(0, 0); 16],
+            jit_dirty_range_count: 0,
             jit_flush_all: true,
         };
         bus.cdrom.set_region(match region {
@@ -206,6 +212,7 @@ impl BusState {
         self.frame_count = 0;
         self.audio_samples.clear();
         self.jit_dirty_pages = [0; 8];
+        self.jit_dirty_range_count = 0;
         self.jit_flush_all = true;
         self.recompute_next_event();
     }
@@ -216,7 +223,15 @@ impl BusState {
         if len == 0 {
             return;
         }
-        let first = (start & (MAIN_RAM_BYTES - 1)) >> 12;
+        let s = (start & (MAIN_RAM_BYTES - 1)) as u32;
+        let l = len.min(MAIN_RAM_BYTES) as u32;
+        let count = self.jit_dirty_range_count as usize;
+        if count < self.jit_dirty_ranges.len() {
+            self.jit_dirty_ranges[count] = (s, l);
+            self.jit_dirty_range_count = (count + 1) as u8;
+            return;
+        }
+        let first = (s as usize) >> 12;
         let last = ((start + len - 1) & (MAIN_RAM_BYTES - 1)) >> 12;
         if first <= last {
             for p in first..=last {
@@ -238,12 +253,20 @@ impl BusState {
         self.jit_flush_all = true;
     }
 
-    /// Drain pending JIT invalidation state: `(flush_all, dirty_4k_page_bitmap)`.
+    /// Fast check whether any JIT invalidation work is pending.
+    #[inline(always)]
+    pub fn has_jit_dirty(&self) -> bool {
+        self.jit_flush_all || self.jit_dirty_range_count != 0
+    }
+
+    /// Drain pending JIT invalidation state: `(flush_all, ranges, range_count, overflow_4k_pages)`.
     #[inline]
-    pub fn take_jit_dirty(&mut self) -> (bool, [u64; 8]) {
+    pub fn take_jit_dirty(&mut self) -> (bool, [(u32, u32); 16], usize, [u64; 8]) {
         let all = core::mem::take(&mut self.jit_flush_all);
+        let count = core::mem::take(&mut self.jit_dirty_range_count) as usize;
+        let ranges = self.jit_dirty_ranges;
         let pages = core::mem::take(&mut self.jit_dirty_pages);
-        (all, pages)
+        (all, ranges, count, pages)
     }
 
     /// Clone full motherboard state while sharing the underlying CD-ROM disc handle
@@ -279,6 +302,8 @@ impl BusState {
             watch_bios_reads: false,
             watched_bios_reads: Vec::new(),
             jit_dirty_pages: [0; 8],
+            jit_dirty_ranges: [(0, 0); 16],
+            jit_dirty_range_count: 0,
             jit_flush_all: true,
         }
     }
@@ -410,8 +435,7 @@ impl BusState {
         self.ram[idx + 1] = b1;
         self.ram[idx + 2] = b2;
         self.ram[idx + 3] = b3;
-        let page = idx >> 12;
-        self.jit_dirty_pages[page >> 6] |= 1u64 << (page & 63);
+        self.mark_ram_dirty(idx, 4);
     }
 
     /// Execute an active DMA channel transfer.
@@ -1254,6 +1278,8 @@ impl Bus for BusState {
                 tty: &mut self.kernel.tty,
                 events_dirty: false,
                 jit_dirty_pages: &mut self.jit_dirty_pages,
+                jit_dirty_ranges: &mut self.jit_dirty_ranges,
+                jit_dirty_range_count: &mut self.jit_dirty_range_count,
                 jit_flush_all: &mut self.jit_flush_all,
             };
             let handled = bios.handle_trap(&mut view, code);
@@ -1286,6 +1312,8 @@ struct BusHostView<'a> {
     tty: &'a mut Vec<u8>,
     events_dirty: bool,
     jit_dirty_pages: &'a mut [u64; 8],
+    jit_dirty_ranges: &'a mut [(u32, u32); 16],
+    jit_dirty_range_count: &'a mut u8,
     jit_flush_all: &'a mut bool,
 }
 
@@ -1367,7 +1395,15 @@ impl BiosHost for BusHostView<'_> {
         if len == 0 {
             return;
         }
-        let first = (start & (MAIN_RAM_BYTES - 1)) >> 12;
+        let s = (start & (MAIN_RAM_BYTES - 1)) as u32;
+        let l = len.min(MAIN_RAM_BYTES) as u32;
+        let count = *self.jit_dirty_range_count as usize;
+        if count < self.jit_dirty_ranges.len() {
+            self.jit_dirty_ranges[count] = (s, l);
+            *self.jit_dirty_range_count = (count + 1) as u8;
+            return;
+        }
+        let first = (s as usize) >> 12;
         let last = ((start + len - 1) & (MAIN_RAM_BYTES - 1)) >> 12;
         if first <= last {
             for p in first..=last {

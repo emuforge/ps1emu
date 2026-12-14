@@ -9,31 +9,43 @@
 //! returns `Err(...)` so callers fall back cleanly to the pure-Rust interpreter.
 #![deny(unsafe_code)]
 
+/// Diagnostic counters for JIT profiling and testing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JitStats {
+    /// Total basic blocks compiled.
+    pub blocks_compiled: u64,
+    /// Total 4 KiB page invalidations (SMC, DMA, or BIOS writes).
+    pub page_invalidations: u64,
+    /// Total full cache flushes (`FlushCache`, reset, savestate load, or buffer full).
+    pub full_flushes: u64,
+    /// Total interpreter fallback steps taken.
+    pub interp_steps: u64,
+    /// SMC invalidations triggered by CPU stores.
+    pub smc_hits: u64,
+    /// Invalidations triggered by bus dirty ranges / pages.
+    pub bus_dirty_hits: u64,
+    /// Exits caused by branch delay-slot loads.
+    pub load_delay_exits: u64,
+    /// Exits caused by near-limit event boundary.
+    pub near_limit_exits: u64,
+    /// Last invalidated 64-byte line address.
+    pub last_inv_addr: u32,
+}
+
 #[cfg(all(target_arch = "x86_64", unix))]
 mod jit;
 #[cfg(all(target_arch = "x86_64", unix))]
 mod x64;
 
 #[cfg(all(target_arch = "x86_64", unix))]
-pub use jit::{JitStats, R3000Jit};
+pub use jit::R3000Jit;
 
 #[cfg(not(all(target_arch = "x86_64", unix)))]
 mod stub {
     use ps1_r3000::Cpu;
     use ps1emu_core::{BusState, CpuRunner};
 
-    /// Diagnostic counters for JIT profiling and testing.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct JitStats {
-        /// Total basic blocks compiled.
-        pub blocks_compiled: u64,
-        /// Total 4 KiB page invalidations.
-        pub page_invalidations: u64,
-        /// Total full cache flushes.
-        pub full_flushes: u64,
-        /// Total interpreter fallback steps taken.
-        pub interp_steps: u64,
-    }
+    use crate::JitStats;
 
     /// Stub native JIT runner on unsupported host architectures.
     pub struct R3000Jit;
@@ -61,7 +73,7 @@ mod stub {
 }
 
 #[cfg(not(all(target_arch = "x86_64", unix)))]
-pub use stub::{JitStats, R3000Jit};
+pub use stub::R3000Jit;
 
 /// Returns `true` when this host target supports the native R3000A JIT.
 #[must_use]
