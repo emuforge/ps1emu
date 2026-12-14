@@ -572,6 +572,25 @@ mod tests {
     }
 
     #[test]
+    fn start_pad_and_start_card_return_with_interrupts_enabled() {
+        // StartPAD (`B(13h)`) and StartCARD (`B(4Bh)`) called inside a critical section
+        // (`SR = 0x4000_0000`) return with `IEc` and `IM2` set; InitPAD and InitCARD do not.
+        for (func, enables) in [(0x12u32, false), (0x13, true), (0x4A, false), (0x4B, true)] {
+            let mut bios = Bios::new();
+            let mut host = MockHost::new();
+            bios.install_ram_kernel(&mut host.ram, 4, 16);
+            host.set_sr(0x4000_0000);
+            host.regs[4] = 0;
+            host.regs[5] = 0;
+            host.regs[6] = 0;
+            host.regs[7] = 0;
+            assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + func));
+            let want = if enables { 0x4000_0401 } else { 0x4000_0000 };
+            assert_eq!(host.sr(), want, "B({func:02X}h)");
+        }
+    }
+
+    #[test]
     fn krom2_raw_add_returns_even_charset_addresses_and_neg_one_out_of_range() {
         let mut bios = Bios::new();
         let mut host = MockHost::new();

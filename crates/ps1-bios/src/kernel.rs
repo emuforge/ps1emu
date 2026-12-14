@@ -2099,6 +2099,8 @@ impl KernelState {
                 self.pad_started = true;
                 host.set_i_mask(host.i_mask() | 1); // ensure VBlank IRQ0 enabled
                 self.poll_pads_into_ram(host);
+                // Returns with interrupts on, as ExitCriticalSection leaves them.
+                host.set_sr(host.sr() | 0x0401);
                 host.regs_mut()[2] = 1;
             }
             // StopPad()
@@ -2235,6 +2237,8 @@ impl KernelState {
             0x4B => {
                 self.card_started = true;
                 host.set_i_mask(host.i_mask() | 1);
+                // Returns with interrupts on, as ExitCriticalSection leaves them.
+                host.set_sr(host.sr() | 0x0401);
                 host.regs_mut()[2] = 1;
             }
             0x4C => {
