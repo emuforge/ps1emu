@@ -29,29 +29,28 @@ pub(crate) const GPU_PRIM_BYTES: usize = GPU_PRIM_WORDS * 4;
 /// Size in bytes of one packed `uvec2` bounding box (`min_x|min_y<<16`, `max_x|max_y<<16`).
 pub(crate) const GPU_BBOX_BYTES: usize = 8;
 
-/// 16x8 bitmask of 64x64-pixel super-tiles across 1024x512 VRAM (16 bytes = one `u128`).
+/// 16x32 bitmask of 64x16-pixel tiles across 1024x512 VRAM (64 bytes = `[u64; 8]`).
 ///
-/// Aligns directly with PlayStation's 64x256 texture page grid so RAW/WAR hazard checks
-/// compile down to a single 128-bit bitwise AND.
+/// Horizontal 64-pixel columns align with PlayStation's 64x256 texture pages, while
+/// vertical 16-pixel rows cleanly separate standard 240-line framebuffers (`y = 0..239`,
+/// rows `0..=14`, and `y = 256..495`, rows `16..=30`) from CLUT rows stored directly
+/// underneath (`y = 240..255`, row `15`, and `y = 496..511`, row `31`), avoiding false
+/// RAW/WAR/self hazards on every textured triangle touching the bottom of the screen.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct TileMask(u128);
+pub(crate) struct TileMask([u64; 8]);
 
 impl TileMask {
-    /// Mark all 64x64 tiles overlapping inclusive 1x pixel rectangle `[x0..=x1] x [y0..=y1]`.
+    /// Mark all 64x16 tiles overlapping inclusive 1x pixel rectangle `[x0..=x1] x [y0..=y1]`.
     #[inline(always)]
     pub(crate) fn set_rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
         let tx0 = (x0.clamp(0, (VRAM_WIDTH - 1) as i32) >> 6) as u32;
         let tx1 = (x1.clamp(0, (VRAM_WIDTH - 1) as i32) >> 6) as u32;
-        let ty0 = (y0.clamp(0, (VRAM_HEIGHT - 1) as i32) >> 6) as u32;
-        let ty1 = (y1.clamp(0, (VRAM_HEIGHT - 1) as i32) >> 6) as u32;
-        let row_bits = (((1u32 << (tx1 - tx0 + 1)) - 1) << tx0) as u128;
-        let mut mask = 0u128;
-        let mut r = ty0;
-        while r <= ty1 {
-            mask |= row_bits << (r * 16);
-            r += 1;
+        let ty0 = (y0.clamp(0, (VRAM_HEIGHT - 1) as i32) >> 4) as usize;
+        let ty1 = (y1.clamp(0, (VRAM_HEIGHT - 1) as i32) >> 4) as usize;
+        let row_bits = (((1u32 << (tx1 - tx0 + 1)) - 1) << tx0) as u64;
+        for r in ty0..=ty1 {
+            self.0[r >> 2] |= row_bits << ((r & 3) * 16);
         }
-        self.0 |= mask;
     }
 
     /// Mark all 64x64 tiles overlapping a wrapping 1x VRAM rectangle `(x, y, w, h)`.
@@ -103,20 +102,26 @@ impl TileMask {
 
     /// Returns `true` if any tile is set in both `self` and `other`.
     #[inline(always)]
-    pub(crate) const fn intersects(self, other: Self) -> bool {
-        (self.0 & other.0) != 0
+    pub(crate) fn intersects(self, other: Self) -> bool {
+        let mut acc = 0u64;
+        for i in 0..8 {
+            acc |= self.0[i] & other.0[i];
+        }
+        acc != 0
     }
 
     /// Union `other` into `self`.
     #[inline(always)]
     pub(crate) fn union_with(&mut self, other: Self) {
-        self.0 |= other.0;
+        for i in 0..8 {
+            self.0[i] |= other.0[i];
+        }
     }
 
     /// Clear all bits.
     #[inline(always)]
     pub(crate) fn clear(&mut self) {
-        self.0 = 0;
+        self.0 = [0; 8];
     }
 }
 
@@ -777,4 +782,33 @@ fn spans_overlap_mod(a: usize, b: usize, len: usize, modulus: usize) -> bool {
     let d1 = (b + modulus - a) & (modulus - 1);
     let d2 = (a + modulus - b) & (modulus - 1);
     d1 < len || d2 < len
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tile_mask_separates_240p_framebuffers_from_clut_rows_below() {
+        // Framebuffer 0 (0..511, 0..239) vs CLUT row at y=240..255.
+        let mut fb0 = TileMask::default();
+        fb0.set_rect(0, 0, 511, 239);
+        let mut clut0 = TileMask::default();
+        clut0.set_rect(0, 240, 511, 255);
+        assert!(!fb0.intersects(clut0));
+
+        // Framebuffer 1 at y=240..479 vs CLUT row at y=480..511.
+        let mut fb1 = TileMask::default();
+        fb1.set_rect(0, 240, 511, 479);
+        let mut clut1 = TileMask::default();
+        clut1.set_rect(0, 480, 511, 511);
+        assert!(!fb1.intersects(clut1));
+
+        // Framebuffer 1 at y=256..495 vs CLUT row at y=496..511.
+        let mut fb2 = TileMask::default();
+        fb2.set_rect(0, 256, 511, 495);
+        let mut clut2 = TileMask::default();
+        clut2.set_rect(0, 496, 511, 511);
+        assert!(!fb2.intersects(clut2));
+    }
 }
