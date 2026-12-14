@@ -6,13 +6,13 @@ use std::collections::VecDeque;
 
 use crate::BiosHost;
 use crate::rom::{
-    A0_DISPATCH_PC, B0_DISPATCH_PC, C0_DISPATCH_PC, DCB_FIRSTFILE_PC, EXC_HANDLER_PC, EXEC_RET_PC,
-    IDLE_LOOP_PC, KERNEL_EXC_STACK, RAM_A0_TABLE, RAM_B0_TABLE, RAM_C0_06_STUB, RAM_C0_TABLE,
-    RAM_DCB_ARRAY, RAM_DCB_STRINGS, RAM_EVCB_ARRAY, RAM_PATCH_SCRATCH, RAM_PCB_SLOT,
-    RAM_SCRATCH_FCB, RAM_SYSINTRP_HEADS, RAM_TCB_ARRAY, RFE_EXIT_PC, ROM_FONT_BASE,
-    ROM_VERSION_STR, TRAP_A0_BASE, TRAP_B0_BASE, TRAP_BOOT, TRAP_C0_BASE, TRAP_DCB_FIRSTFILE,
-    TRAP_EXC_ENTER, TRAP_EXC_NEXT, TRAP_EXC_RFE, TRAP_EXEC_RET, TRAP_WAIT_EVENT, WAIT_EVENT_PC, jr,
-    lui, nop, ori, stub_addr,
+    A0_DISPATCH_PC, B0_DISPATCH_PC, C0_DISPATCH_PC, DCB_FIRSTFILE_PC, DELIVER_EVENT_PC,
+    EXC_HANDLER_PC, EXEC_RET_PC, IDLE_LOOP_PC, KERNEL_EXC_STACK, RAM_A0_TABLE, RAM_B0_TABLE,
+    RAM_C0_06_STUB, RAM_C0_TABLE, RAM_DCB_ARRAY, RAM_DCB_STRINGS, RAM_EVCB_ARRAY,
+    RAM_PATCH_SCRATCH, RAM_PCB_SLOT, RAM_SCRATCH_FCB, RAM_SYSINTRP_HEADS, RAM_TCB_ARRAY,
+    RFE_EXIT_PC, ROM_FONT_BASE, ROM_VERSION_STR, TRAP_A0_BASE, TRAP_B0_BASE, TRAP_BOOT,
+    TRAP_C0_BASE, TRAP_DCB_FIRSTFILE, TRAP_DELIVER_NEXT, TRAP_EXC_ENTER, TRAP_EXC_NEXT,
+    TRAP_EXC_RFE, TRAP_EXEC_RET, TRAP_WAIT_EVENT, WAIT_EVENT_PC, jr, lui, nop, ori, stub_addr,
 };
 
 /// Size of a single Thread Control Block (`TCB`) in Main RAM.
@@ -203,6 +203,8 @@ pub struct KernelState {
     exc_phase: ExcPhase,
     exc_skip_hook: bool,
     pending_callbacks: VecDeque<u32>,
+    /// Handlers a `DeliverEvent` call still has to run before it returns.
+    deliver_callbacks: VecDeque<u32>,
     waiting_event: u32,
     exec_stack: Vec<u32>,
 
@@ -289,6 +291,7 @@ forge_state::state_struct!(KernelState {
     dir_entries,
     dir_cursor,
     cwd,
+    deliver_callbacks,
 } skip { a0_counts, b0_counts, c0_counts, exc_counts, diag_log, unimpl_calls });
 
 impl Default for KernelState {
@@ -311,6 +314,7 @@ impl KernelState {
             exc_phase: ExcPhase::Done,
             exc_skip_hook: false,
             pending_callbacks: VecDeque::new(),
+            deliver_callbacks: VecDeque::new(),
             waiting_event: 0,
             exec_stack: Vec::new(),
             rcnt_auto_clear: [true, true, true, true],
@@ -456,6 +460,10 @@ impl KernelState {
             }
             TRAP_EXC_RFE => {
                 self.restore_current_tcb(host);
+                true
+            }
+            TRAP_DELIVER_NEXT => {
+                host.regs_mut()[8] = self.deliver_callbacks.pop_front().unwrap_or(0);
                 true
             }
             TRAP_WAIT_EVENT => {
@@ -1937,7 +1945,15 @@ impl KernelState {
                 if self.diag_log.len() < 12 {
                     self.diag_log.push(format!("DeliverEvent(cls=0x{a0:08X}, spec=0x{a1:04X})"));
                 }
+                // A handler runs before the call returns, in the caller's context. The ones
+                // the kernel delivers itself on an interrupt stay in `pending_callbacks`.
+                let queued = self.pending_callbacks.len();
                 self.deliver_event(host, a0, a1);
+                let handlers = self.pending_callbacks.split_off(queued);
+                if !handlers.is_empty() {
+                    self.deliver_callbacks.extend(handlers);
+                    host.set_pc(DELIVER_EVENT_PC);
+                }
             }
             // OpenEvent(class, spec, mode, func)
             0x08 => {

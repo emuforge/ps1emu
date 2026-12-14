@@ -28,6 +28,8 @@ pub const IDLE_LOOP_PC: u32 = ROM_BASE + 0x0540;
 pub const EXEC_RET_PC: u32 = ROM_BASE + 0x0560;
 /// ROM address of the default `DCB->firstfile` trampoline (`0xBFC0_0580`).
 pub const DCB_FIRSTFILE_PC: u32 = ROM_BASE + 0x0580;
+/// ROM address of the `B(07h) DeliverEvent` loop that calls event handlers before it returns.
+pub const DELIVER_EVENT_PC: u32 = ROM_BASE + 0x05A0;
 
 /// ROM base address for the 3 x 256 default `A0`/`B0`/`C0` service stubs (`0xBFC1_0000`).
 pub const STUBS_BASE_PC: u32 = ROM_BASE + 0x10000;
@@ -85,6 +87,8 @@ pub const TRAP_WAIT_EVENT: u32 = 0xE_0005;
 pub const TRAP_EXEC_RET: u32 = 0xE_0006;
 /// Default `DCB->firstfile(fcb, pattern, direntry)` trap invoked by patched DCB wrappers.
 pub const TRAP_DCB_FIRSTFILE: u32 = 0xE_0007;
+/// `BREAK` code that loads the next handler of a `DeliverEvent` call into `$t0` (0 when done).
+pub const TRAP_DELIVER_NEXT: u32 = 0xE_0008;
 
 /// Base trap code for `A0` services (`0xE_1000 + fn_idx`).
 pub const TRAP_A0_BASE: u32 = 0xE_1000;
@@ -145,6 +149,18 @@ pub const fn addu(rd: u32, rs: u32, rt: u32) -> u32 {
 #[inline]
 pub const fn lw(rt: u32, rs: u32, imm: i16) -> u32 {
     (0x23 << 26) | ((rs & 31) << 21) | ((rt & 31) << 16) | ((imm as u16) as u32)
+}
+
+/// MIPS `ADDIU rt, rs, imm`.
+#[inline]
+pub const fn addiu(rt: u32, rs: u32, imm: i16) -> u32 {
+    (0x09 << 26) | (rs << 21) | (rt << 16) | (imm as u16 as u32)
+}
+
+/// MIPS `SW rt, imm(rs)`.
+#[inline]
+pub const fn sw(rt: u32, rs: u32, imm: i16) -> u32 {
+    (0x2B << 26) | (rs << 21) | (rt << 16) | (imm as u16 as u32)
 }
 
 /// MIPS `JR rs`.
@@ -263,6 +279,27 @@ pub fn build_rom(rom: &mut [u8; BIOS_ROM_BYTES]) {
 
     // 0xBFC0_0580: Default `DCB->firstfile` handler stub (`break; jr $ra; nop`).
     emit_words(rom, 0x0580, &[break_trap(TRAP_DCB_FIRSTFILE), jr(31), nop()]);
+
+    // 0xBFC0_05A0: `B(07h) DeliverEvent` handler loop. Handlers run before the call returns.
+    emit_words(
+        rom,
+        0x05A0,
+        &[
+            addiu(29, 29, -24),            // 0x05A0: room for $ra
+            sw(31, 29, 20),                // 0x05A4
+            break_trap(TRAP_DELIVER_NEXT), // 0x05A8: next handler into $t0 (0 if done)
+            beq(8, 0, 5),                  // 0x05AC: if $t0 == 0 -> 0x05C4
+            nop(),                         // 0x05B0
+            jalr(31, 8),                   // 0x05B4: call the handler
+            nop(),                         // 0x05B8
+            beq(0, 0, -6),                 // 0x05BC: back to 0x05A8
+            nop(),                         // 0x05C0
+            lw(31, 29, 20),                // 0x05C4
+            nop(),                         // 0x05C8: load delay
+            jr(31),                        // 0x05CC: back to the caller
+            addiu(29, 29, 24),             // 0x05D0
+        ],
+    );
 
     // 0xBFC1_0000: 3 x 256 default service stubs (`break; jr $ra; nop`).
     for (table, base) in [(0u32, TRAP_A0_BASE), (1u32, TRAP_B0_BASE), (2u32, TRAP_C0_BASE)] {

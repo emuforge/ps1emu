@@ -591,6 +591,38 @@ mod tests {
     }
 
     #[test]
+    fn deliver_event_runs_a_handler_before_it_returns() {
+        // `B(07h) DeliverEvent` on an event opened with a handler (mode `0x1000`) goes on to
+        // the ROM loop that calls the handler, and comes back to the caller after it.
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+        host.regs[4] = 0xF000_0003;
+        host.regs[5] = 0x0020;
+        host.regs[6] = 0x1000;
+        host.regs[7] = 0x8001_5710;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x08));
+        host.regs[4] = host.regs[2];
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x0C));
+
+        host.set_pc(0x8001_0000);
+        host.regs[4] = 0xF000_0003;
+        host.regs[5] = 0x0020;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x07));
+        assert_eq!(host.pc(), rom::DELIVER_EVENT_PC);
+        assert!(bios.handle_trap(&mut host, rom::TRAP_DELIVER_NEXT));
+        assert_eq!(host.regs[8], 0x8001_5710);
+        assert!(bios.handle_trap(&mut host, rom::TRAP_DELIVER_NEXT));
+        assert_eq!(host.regs[8], 0);
+
+        // No event open for it: the call returns at once.
+        host.set_pc(0x8001_0000);
+        host.regs[5] = 0x0040;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x07));
+        assert_eq!(host.pc(), 0x8001_0000);
+    }
+
+    #[test]
     fn krom2_raw_add_returns_even_charset_addresses_and_neg_one_out_of_range() {
         let mut bios = Bios::new();
         let mut host = MockHost::new();
