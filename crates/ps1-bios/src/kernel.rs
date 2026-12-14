@@ -591,6 +591,12 @@ impl KernelState {
             return;
         };
 
+        // A console starts a boot file whose header begins `SCE EXE` as it does one that
+        // begins `PS-X EXE`; the fields after the name are laid out the same.
+        let mut exe = exe;
+        if exe.len() >= 8 && &exe[..8] == b"SCE EXE\0" {
+            exe[..8].copy_from_slice(b"PS-X EXE");
+        }
         if let Some((pc, gp, sp)) = load_psx_exe_into_ram(host.ram_mut(), &exe, Some(stack_top)) {
             let regs = host.regs_mut();
             regs.fill(0);
@@ -1674,7 +1680,7 @@ impl KernelState {
             // sprintf(dst, fmt, ...) -> A(2Bh) is memset; sprintf is A(3Bh)? Wait: A(12h) is atob, sprintf is A(3Bh) in some docs; safe to leave 0x3F as printf.
             // LoadTest(filename, headerbuf): reads the header alone, and loads nothing.
             0x41 => {
-                let name = read_cstr(host.ram(), a0);
+                let name = read_cstr_host(host, a0);
                 let clean = &self.cdrom_path(&name);
                 let mut ok = 0;
                 if let Some(head) = read_iso_file_head(host, clean)
@@ -1690,7 +1696,7 @@ impl KernelState {
             }
             // Load(filename, headerbuf)
             0x42 => {
-                let name = read_cstr(host.ram(), a0);
+                let name = read_cstr_host(host, a0);
                 let clean = &self.cdrom_path(&name);
                 if let Some(exe) = read_iso_file(host, clean) {
                     if exe.len() >= 0x800 && &exe[..8] == b"PS-X EXE" {
@@ -1794,7 +1800,7 @@ impl KernelState {
             0x4E => host.regs_mut()[2] = 0,
             // LoadExec(filename, stackbase, stackoffset)
             0x51 => {
-                let name = read_cstr(host.ram(), a0);
+                let name = read_cstr_host(host, a0);
                 let clean = &self.cdrom_path(&name);
                 let stack = a1.wrapping_add(a2);
                 // A console reads the file through the drive for about a second, so whatever
@@ -1861,7 +1867,7 @@ impl KernelState {
             0xA2 | 0xA3 => host.regs_mut()[2] = 1,
             // CdGetLbn(filename)
             0xA4 => {
-                let name = read_cstr(host.ram(), a0);
+                let name = read_cstr_host(host, a0);
                 let clean = &self.cdrom_path(&name);
                 host.regs_mut()[2] = find_iso_entry(host, clean).map_or(0xFFFF_FFFF, |e| e.lba);
             }
@@ -2248,7 +2254,7 @@ impl KernelState {
             }
             0x3D => host.tty_write(a0 as u8),
             0x3F => {
-                let s = read_cstr(host.ram(), a0);
+                let s = read_cstr_host(host, a0);
                 if self.diag_log.len() < 40 {
                     self.diag_log.push(format!(
                         "B0_puts({s:?}) vb={} istat=0x{:04X} imask=0x{:04X} sr=0x{:08X}",
@@ -2265,14 +2271,14 @@ impl KernelState {
             }
             // cd(name)
             0x40 => {
-                self.cwd = self.cdrom_path(&read_cstr(host.ram(), a0));
+                self.cwd = self.cdrom_path(&read_cstr_host(host, a0));
                 host.regs_mut()[2] = 1;
             }
             // format(devicename)
             0x41 => self.svc_format(host, a0),
             // firstfile(filename, direntry)
             0x42 => {
-                let pattern = read_cstr(host.ram(), a0);
+                let pattern = read_cstr_host(host, a0);
                 let lower = pattern.to_ascii_lowercase();
                 let dev_name = if lower.starts_with("bu") {
                     "bu"
@@ -2299,7 +2305,7 @@ impl KernelState {
             // nextfile(direntry)
             0x43 => {
                 if let Some(entry) = self.dir_entries.get(self.dir_cursor) {
-                    write_direntry(host.ram_mut(), a0, entry);
+                    write_direntry(host, a0, entry);
                     self.dir_cursor += 1;
                     host.regs_mut()[2] = a0;
                 } else {
@@ -2515,7 +2521,7 @@ impl KernelState {
     }
 
     fn exec_firstfile<H: BiosHost>(&mut self, host: &mut H, pattern_ptr: u32, direntry_ptr: u32) {
-        let pattern = read_cstr(host.ram(), pattern_ptr);
+        let pattern = read_cstr_host(host, pattern_ptr);
         let lower = pattern.to_ascii_lowercase();
         if lower.starts_with("bu00:") || lower.starts_with("bu10:") {
             let port = usize::from(lower.starts_with("bu10:"));
@@ -2525,7 +2531,7 @@ impl KernelState {
         self.dir_entries = enumerate_files(host, &pattern);
         self.dir_cursor = 0;
         if let Some(entry) = self.dir_entries.first() {
-            write_direntry(host.ram_mut(), direntry_ptr, entry);
+            write_direntry(host, direntry_ptr, entry);
             self.dir_cursor = 1;
             host.regs_mut()[2] = direntry_ptr;
         } else {
@@ -2626,10 +2632,9 @@ impl KernelState {
     /// from the root; any other is taken from the directory `B(40h) chdir` set.
     fn cdrom_path(&self, path: &str) -> String {
         let trimmed = path.trim();
-        let after_dev = if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("cdrom:") {
-            &trimmed[6..]
-        } else {
-            trimmed
+        let after_dev = match trimmed.split_at_checked(6) {
+            Some((dev, rest)) if dev.eq_ignore_ascii_case("cdrom:") => rest,
+            _ => trimmed,
         };
         let name = after_dev.trim_start_matches(['\\', '/']);
         if name.len() != after_dev.len() || self.cwd.is_empty() {
@@ -2641,7 +2646,7 @@ impl KernelState {
 
     fn svc_open<H: BiosHost>(&mut self, host: &mut H, path_ptr: u32, mode: u32) {
         self.last_error = 0;
-        let path = read_cstr(host.ram(), path_ptr);
+        let path = read_cstr_host(host, path_ptr);
         let lower = path.to_ascii_lowercase();
         let mut is_async_card = false;
         let entry = if lower.starts_with("tty") {
@@ -2857,7 +2862,7 @@ impl KernelState {
     }
 
     fn svc_format<H: BiosHost>(&mut self, host: &mut H, dev_ptr: u32) {
-        let dev = read_cstr(host.ram(), dev_ptr);
+        let dev = read_cstr_host(host, dev_ptr);
         let lower = dev.to_ascii_lowercase();
         let port = if lower.starts_with("bu00") {
             0
@@ -2875,7 +2880,7 @@ impl KernelState {
     }
 
     fn svc_erase<H: BiosHost>(&mut self, host: &mut H, path_ptr: u32) {
-        let path = read_cstr(host.ram(), path_ptr);
+        let path = read_cstr_host(host, path_ptr);
         let Some((port, fname)) = parse_memcard_path(&path) else {
             host.regs_mut()[2] = 0;
             return;
@@ -2884,8 +2889,8 @@ impl KernelState {
     }
 
     fn svc_rename<H: BiosHost>(&mut self, host: &mut H, old_ptr: u32, new_ptr: u32) {
-        let old_path = read_cstr(host.ram(), old_ptr);
-        let new_path = read_cstr(host.ram(), new_ptr);
+        let old_path = read_cstr_host(host, old_ptr);
+        let new_path = read_cstr_host(host, new_ptr);
         let Some((port, old_name)) = parse_memcard_path(&old_path) else {
             host.regs_mut()[2] = 0;
             return;
@@ -2895,7 +2900,7 @@ impl KernelState {
     }
 
     fn svc_undelete<H: BiosHost>(&mut self, host: &mut H, path_ptr: u32) {
-        let path = read_cstr(host.ram(), path_ptr);
+        let path = read_cstr_host(host, path_ptr);
         let Some((port, fname)) = parse_memcard_path(&path) else {
             host.regs_mut()[2] = 0;
             return;
@@ -3553,18 +3558,18 @@ fn enumerate_files<H: BiosHost>(host: &mut H, pattern: &str) -> Vec<DirEntry> {
     Vec::new()
 }
 
-fn write_direntry(ram: &mut [u8], addr: u32, entry: &DirEntry) {
+fn write_direntry<H: BiosHost>(host: &mut H, addr: u32, entry: &DirEntry) {
     // PS1 DIRENTRY: 0x00..0x14 name (20 bytes), 0x14 attr, 0x18 size, 0x1C next, 0x20 head.
     for i in 0..40u32 {
-        write_ram8(ram, addr.wrapping_add(i), 0);
+        host.mem_write8(addr.wrapping_add(i), 0);
     }
     let clean = entry.name.split(';').next().unwrap_or(&entry.name);
     for (i, &b) in clean.as_bytes().iter().take(20).enumerate() {
-        write_ram8(ram, addr.wrapping_add(i as u32), b);
+        host.mem_write8(addr.wrapping_add(i as u32), b);
     }
-    write_ram32(ram, addr + 0x14, if entry.is_dir { 0x10 } else { 0x00 });
-    write_ram32(ram, addr + 0x18, entry.size);
-    write_ram32(ram, addr + 0x20, entry.lba);
+    host.mem_write32(addr.wrapping_add(0x14), if entry.is_dir { 0x10 } else { 0x00 });
+    host.mem_write32(addr.wrapping_add(0x18), entry.size);
+    host.mem_write32(addr.wrapping_add(0x20), entry.lba);
 }
 
 /// Map a 16-bit Shift-JIS code to its 16x15 (30-byte) glyph address in BIOS ROM
