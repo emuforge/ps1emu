@@ -1700,6 +1700,7 @@ fn compare_bios(args: &[String]) -> ExitCode {
     let mut frames: usize = 300;
     let mut detail: usize = 5;
     let mut only: Option<u32> = None;
+    let mut presses: Vec<(u32, u32, u16)> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -1707,6 +1708,20 @@ fn compare_bios(args: &[String]) -> ExitCode {
             "--firmware" => {
                 i += 1;
                 fw_path = args.get(i).map(String::as_str);
+            }
+            "--press" => {
+                i += 1;
+                match args.get(i).map(|s| parse_press_spec(s)) {
+                    Some(Ok(spec)) => presses.push(spec),
+                    Some(Err(e)) => {
+                        eprintln!("{e}");
+                        return ExitCode::FAILURE;
+                    }
+                    None => {
+                        eprintln!("--press requires start:dur:buttons");
+                        return ExitCode::FAILURE;
+                    }
+                }
             }
             "--boot-frames" => {
                 i += 1;
@@ -1737,7 +1752,7 @@ fn compare_bios(args: &[String]) -> ExitCode {
 
     let (Some(disc_str), Some(fw_str)) = (disc_path, fw_path) else {
         eprintln!(
-            "usage: ps1emu-dev compare-bios <disc> --firmware <bios.bin> [--boot-frames 600] [--frames 300] [--only 0xA043]"
+            "usage: ps1emu-dev compare-bios <disc> --firmware <bios.bin> [--boot-frames 600] [--frames 300] [--only 0xA043] [--press start:dur:buttons]"
         );
         return ExitCode::FAILURE;
     };
@@ -1760,7 +1775,7 @@ fn compare_bios(args: &[String]) -> ExitCode {
         }
     };
     let _ = forge_firmware::identify(&fw, &[]);
-    if let Err(e) = compare::run(disc, &fw, boot_frames, frames, detail, only) {
+    if let Err(e) = compare::run(disc, &fw, boot_frames, frames, detail, only, &presses) {
         eprintln!("compare-bios failed: {e}");
         return ExitCode::FAILURE;
     }
