@@ -623,6 +623,52 @@ mod tests {
     }
 
     #[test]
+    fn malloc_uses_freed_blocks_again_and_leaves_a_mark_when_it_fails() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+        let word = |host: &MockHost, at: usize| {
+            u32::from_le_bytes(host.ram[at..at + 4].try_into().unwrap())
+        };
+        let mut call = |host: &mut MockHost, func: u32, a0: u32, a1: u32| {
+            host.regs[4] = a0;
+            host.regs[5] = a1;
+            assert!(bios.handle_trap(host, rom::TRAP_A0_BASE + func));
+            host.regs[2]
+        };
+        // InitHeap(0x8010_0000, 0x1000)
+        call(&mut host, 0x39, 0x8010_0000, 0x1000);
+
+        // Too large: fails, leaves the mark and moves on by one word.
+        assert_eq!(call(&mut host, 0x33, 0x2000, 0), 0);
+        assert_eq!(word(&host, 0x10_0000), 0xFFFF_FFFE);
+
+        // The block starts after its 4-byte header, and the mark follows it.
+        let a = call(&mut host, 0x33, 0x800, 0);
+        assert_eq!(a, 0x8010_0008);
+        assert_eq!(word(&host, 0x10_0004), 0x800);
+        assert_eq!(word(&host, 0x10_0808), 0xFFFF_FFFE);
+
+        // free sets bit 0 of the header; the same size gets the same block back.
+        call(&mut host, 0x34, a, 0);
+        assert_eq!(word(&host, 0x10_0004), 0x801);
+        assert_eq!(call(&mut host, 0x33, 0x800, 0), a);
+        assert_eq!(word(&host, 0x10_0004), 0x800);
+
+        // A smaller request splits the freed block, and the rest stays free.
+        call(&mut host, 0x34, a, 0);
+        assert_eq!(call(&mut host, 0x33, 0x28, 0), a);
+        assert_eq!(word(&host, 0x10_0004), 0x28);
+        assert_eq!(word(&host, 0x10_0030), (0x800 - 0x28 - 4) | 1);
+        assert_eq!(call(&mut host, 0x33, 0x100, 0), a + 0x28 + 4);
+
+        // Two neighbours that were freed are joined for a request neither could hold.
+        call(&mut host, 0x34, a, 0);
+        call(&mut host, 0x34, a + 0x28 + 4, 0);
+        assert_eq!(call(&mut host, 0x33, 0x120, 0), a);
+    }
+
+    #[test]
     fn krom2_raw_add_returns_even_charset_addresses_and_neg_one_out_of_range() {
         let mut bios = Bios::new();
         let mut host = MockHost::new();
