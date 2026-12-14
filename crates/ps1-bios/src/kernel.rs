@@ -1832,6 +1832,14 @@ impl KernelState {
             0x54 | 0x71 | 0x95 => host.regs_mut()[2] = 1,
             0x55 | 0x70 => {
                 self.card_started = true;
+                // A console's `_bu_init` reads the directory of the card in each slot, and
+                // first writes frame 63 of a card that reports itself as new, which clears
+                // that report: `_card_info` after it finds a card that is not new.
+                for port in 0..2 {
+                    if host.memcard_present(port) {
+                        host.memcard_clear_fresh(port);
+                    }
+                }
                 host.regs_mut()[2] = 1;
             }
             0x56 | 0x72 => host.regs_mut()[2] = 1,
