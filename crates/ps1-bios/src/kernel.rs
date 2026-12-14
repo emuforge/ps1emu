@@ -1823,6 +1823,10 @@ impl KernelState {
             0xA6 => host.regs_mut()[2] = 0,
             // _card_info(chan) / _card_load(chan) (deliver both HwCARD and SwCARD async on VBlank,
             // matching retail BIOS where libmcrd waits on HwCARD callbacks for _card_info/_card_load)
+            0xAB | 0xAC if !self.pending_card_events.is_empty() => {
+                // The card call before this one has not finished: nothing is started.
+                host.regs_mut()[2] = 0;
+            }
             0xAB | 0xAC => {
                 self.card_last_chan = a0;
                 let spec = match Self::card_port(a0) {
