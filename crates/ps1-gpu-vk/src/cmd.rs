@@ -298,13 +298,19 @@ pub(crate) fn pack_draw_cmd_into(
 
             let (raw_min_x, raw_max_x, raw_min_y, raw_max_y, pgxp_wound) =
                 if let Some(mut pv) = valid_pgxp {
+                    // Match PS1 GP0 hardware span rejection on integer (post-GTE-clamp) vertices
+                    // so valid unclamped `preserve_projection` triangles near the camera are kept.
+                    let int_min_x = v0.x.min(v1.x).min(v2.x);
+                    let int_max_x = v0.x.max(v1.x).max(v2.x);
+                    let int_min_y = v0.y.min(v1.y).min(v2.y);
+                    let int_max_y = v0.y.max(v1.y).max(v2.y);
+                    if (int_max_x - int_min_x) >= 1024 || (int_max_y - int_min_y) >= 512 {
+                        return None;
+                    }
                     let f_min_x = pv[0].x.min(pv[1].x).min(pv[2].x);
                     let f_max_x = pv[0].x.max(pv[1].x).max(pv[2].x);
                     let f_min_y = pv[0].y.min(pv[1].y).min(pv[2].y);
                     let f_max_y = pv[0].y.max(pv[1].y).max(pv[2].y);
-                    if (f_max_x - f_min_x) >= 1024.0 || (f_max_y - f_min_y) >= 512.0 {
-                        return None;
-                    }
                     let f_area = (pv[1].x - pv[0].x) * (pv[2].y - pv[0].y)
                         - (pv[1].y - pv[0].y) * (pv[2].x - pv[0].x);
                     if f_area.abs() < 1e-6 {
@@ -315,10 +321,10 @@ pub(crate) fn pack_draw_cmd_into(
                         pv.swap(1, 2);
                     }
                     (
-                        f_min_x.floor() as i32,
-                        f_max_x.ceil() as i32,
-                        f_min_y.floor() as i32,
-                        f_max_y.ceil() as i32,
+                        f_min_x.floor().clamp(-16384.0, 16384.0) as i32,
+                        f_max_x.ceil().clamp(-16384.0, 16384.0) as i32,
+                        f_min_y.floor().clamp(-16384.0, 16384.0) as i32,
+                        f_max_y.ceil().clamp(-16384.0, 16384.0) as i32,
                         Some(pv),
                     )
                 } else {
@@ -1071,5 +1077,99 @@ mod tests {
         );
         let aux2_wrap = u32::from_ne_bytes(prim_buf[38 * 4..39 * 4].try_into().unwrap());
         assert_eq!(aux2_wrap, (40 << 8) | (255 << 16) | (47 << 24));
+    }
+
+    #[test]
+    fn pgxp_unclamped_preserve_projection_triangle_keeps_valid_integer_span() {
+        use ps1_gpu::{PgxpVert, Vertex};
+
+        let tex = TexParams {
+            page_x: 0,
+            page_y: 0,
+            clut_x: 0,
+            clut_y: 0,
+            depth: 2,
+            blend_mode: 0,
+            win_mask_x: 0xFF,
+            win_mask_y: 0xFF,
+            win_off_x: 0,
+            win_off_y: 0,
+        };
+        let mut prim_buf = [0u8; GPU_PRIM_BYTES];
+        let mut bbox_buf = [0u8; GPU_BBOX_BYTES];
+        let mut pgxp_buf = [0u8; GPU_PGXP_BYTES];
+
+        // Integer vertices span dx = 400 (< 1024) and dy = 200 (< 512), while unclamped
+        // preserve_projection float vertices span dx = 1200 (>= 1024). Must NOT be dropped.
+        let near_cam_tri = GpuDrawCmd::Triangle {
+            v: [
+                Vertex { x: -100, y: 20, r: 255, g: 255, b: 255, u: 0, v: 0 },
+                Vertex { x: 300, y: 20, r: 255, g: 255, b: 255, u: 0, v: 0 },
+                Vertex { x: 100, y: 220, r: 255, g: 255, b: 255, u: 0, v: 0 },
+            ],
+            gouraud: false,
+            textured: false,
+            raw_tex: false,
+            semi_trans: false,
+            dither: false,
+            semi_trans_mode: 0,
+            set_mask_bit: false,
+            check_mask_bit: false,
+            draw_area: [0, 0, 319, 239],
+            tex,
+            pgxp: Some([
+                PgxpVert { x: -900.0, y: 20.0, z: 10.0, valid: true },
+                PgxpVert { x: 300.0, y: 20.0, z: 100.0, valid: true },
+                PgxpVert { x: 100.0, y: 220.0, z: 100.0, valid: true },
+            ]),
+        };
+        assert!(
+            pack_draw_cmd_into(
+                &near_cam_tri,
+                &mut prim_buf,
+                &mut bbox_buf,
+                Some(&mut pgxp_buf),
+                true,
+                false,
+            )
+            .is_some(),
+            "valid preserve_projection PGXP triangle with integer span < 1024 must not be dropped"
+        );
+
+        // Hardware integer span >= 1024 must still be rejected.
+        let invalid_int_tri = GpuDrawCmd::Triangle {
+            v: [
+                Vertex { x: -600, y: 20, r: 255, g: 255, b: 255, u: 0, v: 0 },
+                Vertex { x: 500, y: 20, r: 255, g: 255, b: 255, u: 0, v: 0 },
+                Vertex { x: 100, y: 220, r: 255, g: 255, b: 255, u: 0, v: 0 },
+            ],
+            gouraud: false,
+            textured: false,
+            raw_tex: false,
+            semi_trans: false,
+            dither: false,
+            semi_trans_mode: 0,
+            set_mask_bit: false,
+            check_mask_bit: false,
+            draw_area: [0, 0, 319, 239],
+            tex,
+            pgxp: Some([
+                PgxpVert { x: -600.0, y: 20.0, z: 10.0, valid: true },
+                PgxpVert { x: 500.0, y: 20.0, z: 100.0, valid: true },
+                PgxpVert { x: 100.0, y: 220.0, z: 100.0, valid: true },
+            ]),
+        };
+        assert!(
+            pack_draw_cmd_into(
+                &invalid_int_tri,
+                &mut prim_buf,
+                &mut bbox_buf,
+                Some(&mut pgxp_buf),
+                true,
+                false,
+            )
+            .is_none(),
+            "triangle exceeding PS1 GP0 integer span >= 1024 must be rejected"
+        );
     }
 }

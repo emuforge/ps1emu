@@ -526,10 +526,11 @@ bool sample_filtered_tex(
 
     if (pc.filter_mode == 1u || (pc.filter_mode == 3u && p.kind != PRIM_RECT)) {
         vec4 s = sample_bilinear(p, uf, vf);
+        vec3 rgb = (s.w > 0.0) ? s.xyz : unpack_rgb555_f(center);
         if (tc24) {
-            out_rgb = clamp(ivec3(round(s.xyz * (255.0 / 31.0))), ivec3(0), ivec3(255));
+            out_rgb = clamp(ivec3(round(rgb * (255.0 / 31.0))), ivec3(0), ivec3(255));
         } else {
-            out_rgb = clamp(ivec3(round(s.xyz)), ivec3(0), ivec3(31));
+            out_rgb = clamp(ivec3(round(rgb)), ivec3(0), ivec3(31));
         }
         return true;
     } else if (pc.filter_mode == 2u) {
@@ -832,8 +833,22 @@ void main() {
                                 float v1 = float((gp.attrs.x >> 24u) & 255u);
                                 float u2 = float(gp.attrs.y & 255u);
                                 float v2 = float((gp.attrs.y >> 8u) & 255u);
-                                float uf = pw0 * u0 + pw1 * u1 + pw2 * u2 + 0.5;
-                                float vf = pw0 * v0 + pw1 * v1 + pw2 * v2 + 0.5;
+                                float uf, vf;
+                                if (s > 1) {
+                                    float min_u = min(u0, min(u1, u2));
+                                    float max_u = max(u0, max(u1, u2));
+                                    float min_v = min(v0, min(v1, v2));
+                                    float max_v = max(v0, max(v1, v2));
+                                    uf = (min_u == max_u)
+                                        ? (min_u + 0.5)
+                                        : (min_u + pw0 * (u0 - min_u) + pw1 * (u1 - min_u) + pw2 * (u2 - min_u));
+                                    vf = (min_v == max_v)
+                                        ? (min_v + 0.5)
+                                        : (min_v + pw0 * (v0 - min_v) + pw1 * (v1 - min_v) + pw2 * (v2 - min_v));
+                                } else {
+                                    uf = pw0 * u0 + pw1 * u1 + pw2 * u2 + 0.5;
+                                    vf = pw0 * v0 + pw1 * v1 + pw2 * v2 + 0.5;
+                                }
 
                                 vec2 duv_dx = vec2(0.0);
                                 vec2 duv_dy = vec2(0.0);
@@ -913,8 +928,18 @@ void main() {
                                 semi_trans, blend_mode, dither, set_mask, check_mask
                             );
                         } else {
-                            float uf = (float(p.u_row) + float(p.u_dx) * dx_f + float(p.u_dy) * dy_f) * (1.0 / 4096.0);
-                            float vf = (float(p.v_row) + float(p.v_dx) * dx_f + float(p.v_dy) * dy_f) * (1.0 / 4096.0);
+                            float uf, vf;
+                            if (s > 1) {
+                                float uv_dx_f = (float(dx_hi) + 0.5) * inv_s;
+                                float uv_dy_f = (float(dy_hi) + 0.5) * inv_s;
+                                float u_base = (p.u_dx == 0 && p.u_dy == 0) ? float(p.u_row) : float(p.u_row - 2048);
+                                float v_base = (p.v_dx == 0 && p.v_dy == 0) ? float(p.v_row) : float(p.v_row - 2048);
+                                uf = (u_base + float(p.u_dx) * uv_dx_f + float(p.u_dy) * uv_dy_f) * (1.0 / 4096.0);
+                                vf = (v_base + float(p.v_dx) * uv_dx_f + float(p.v_dy) * uv_dy_f) * (1.0 / 4096.0);
+                            } else {
+                                uf = (float(p.u_row) + float(p.u_dx) * dx_f + float(p.u_dy) * dy_f) * (1.0 / 4096.0);
+                                vf = (float(p.v_row) + float(p.v_dx) * dx_f + float(p.v_dy) * dy_f) * (1.0 / 4096.0);
+                            }
                             vec2 duv_dx = vec2(float(p.u_dx), float(p.v_dx)) * (inv_s / 4096.0);
                             vec2 duv_dy = vec2(float(p.u_dy), float(p.v_dy)) * (inv_s / 4096.0);
                             ivec3 tex5;
@@ -992,8 +1017,12 @@ void main() {
                                 semi_trans, blend_mode, false, set_mask, check_mask
                             );
                         } else {
-                            float uf = float(p.u_row) + (float(x_hi) * inv_s - float(p.aux0)) * float(p.u_dx);
-                            float vf = float(p.v_row) + (float(y_hi) * inv_s - float(p.aux1)) * float(p.v_dy);
+                            float x_c = (s > 1) ? ((float(x_hi) + 0.5) * inv_s) : (float(x_hi) * inv_s);
+                            float y_c = (s > 1) ? ((float(y_hi) + 0.5) * inv_s) : (float(y_hi) * inv_s);
+                            float u_off = (s > 1 && p.u_dx < 0) ? 1.0 : 0.0;
+                            float v_off = (s > 1 && p.v_dy < 0) ? 1.0 : 0.0;
+                            float uf = float(p.u_row) + u_off + (x_c - float(p.aux0)) * float(p.u_dx);
+                            float vf = float(p.v_row) + v_off + (y_c - float(p.aux1)) * float(p.v_dy);
                             ivec3 tex5;
                             uint tex_stp;
                             if (sample_filtered_tex(p, uf, vf, vec2(0.0), vec2(0.0), false, tex5, tex_stp)) {

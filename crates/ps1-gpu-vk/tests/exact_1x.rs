@@ -983,3 +983,88 @@ fn vulkan_2x_pgxp_subpixel_perspective_and_depth_buffer_work() {
         "QuickFill must clear depth buffer so subsequent far red triangle renders"
     );
 }
+
+#[test]
+fn vulkan_4x_uv_sampling_prevents_right_edge_seams_and_bilinear_black_fringes() {
+    let Some((_sw, mut vk)) = open_pair() else { return };
+
+    // Upload a 32x32 15bpp texture at VRAM (512, 0):
+    // - [0..15, 0..15]: bright orange (R=31, G=15, B=0)
+    // - u=15, v=15, and everything outside: transparent 0x0000 (mirrors PS1 2D banner quads
+    //   where u_max is unused/transparent on 1x hardware, such as Crash Bandicoot HUD text).
+    let orange: u16 = 31 | (15 << 5);
+    let mut tex = [0u16; 32 * 32];
+    for v in 0..15 {
+        for u in 0..15 {
+            tex[v * 32 + u] = orange;
+        }
+    }
+    vk.write_gp0(0xE600_0000);
+    vk.write_gp0(0xA000_0000);
+    vk.write_gp0(512);
+    vk.write_gp0((32 << 16) | 32);
+    for pair in tex.as_chunks::<2>().0 {
+        vk.write_gp0(u32::from(pair[0]) | (u32::from(pair[1]) << 16));
+    }
+
+    // 320x240 display at (0, 0), draw area 0..319 x 0..239.
+    vk.write_gp1(0x0300_0000);
+    vk.write_gp1(0x0800_0001);
+    vk.write_gp1(0x0500_0000);
+    vk.write_gp0(0xE300_0000);
+    vk.write_gp0(0xE400_0000 | (239 << 10) | 319);
+    vk.write_gp0(0xE500_0000);
+    let tpage_15bpp = 8u32 | (2u32 << 7);
+    vk.write_gp0(0xE100_0000 | tpage_15bpp);
+    vk.write_gp0(0xE200_0000);
+
+    let check_quad = |gpu: &mut Gpu, filter: TexFilter, use_pgxp: bool| {
+        gpu.set_render_config(RenderConfig {
+            scale: 4,
+            filter,
+            pgxp_perspective: use_pgxp,
+            ..RenderConfig::default()
+        });
+        // Clear to bright blue so any transparent seam or opaque-black fringe stands out.
+        gpu.write_gp0(0x02FF_0000);
+        gpu.write_gp0(0);
+        gpu.write_gp0((240 << 16) | 320);
+
+        // Draw a 16x16 textured raw quad at (16..32, 16..32) with UV [0..15, 0..15].
+        // On 1x PS1, x=16..31 maps to u=0..14 (u=15 is never sampled); at 4x, all 64x64
+        // subpixels must stay solid orange with zero transparent seam and zero black fringe.
+        let p0 = use_pgxp.then_some(PgxpVert { x: 16.0, y: 16.0, z: 288.0, valid: true });
+        let p1 = use_pgxp.then_some(PgxpVert { x: 32.0, y: 16.0, z: 288.0, valid: true });
+        let p2 = use_pgxp.then_some(PgxpVert { x: 16.0, y: 32.0, z: 288.0, valid: true });
+        let p3 = use_pgxp.then_some(PgxpVert { x: 32.0, y: 32.0, z: 288.0, valid: true });
+        gpu.write_gp0_pgxp(0x2D00_0000, None);
+        gpu.write_gp0_pgxp((16 << 16) | 16, p0);
+        gpu.write_gp0_pgxp(0, None);
+        gpu.write_gp0_pgxp((16 << 16) | 32, p1);
+        gpu.write_gp0_pgxp((tpage_15bpp << 16) | 15, None);
+        gpu.write_gp0_pgxp((32 << 16) | 16, p2);
+        gpu.write_gp0_pgxp(15 << 8, None);
+        gpu.write_gp0_pgxp((32 << 16) | 32, p3);
+        gpu.write_gp0_pgxp((15 << 8) | 15, None);
+
+        let mut rgba = Vec::new();
+        let (w, _) = gpu.present_rgba(&mut rgba);
+        for y in 64..128 {
+            for x in 64..128 {
+                let i = (y * w + x) * 4;
+                let (r, g, b) = (rgba[i], rgba[i + 1], rgba[i + 2]);
+                assert!(
+                    r > 200 && g > 90 && b < 16,
+                    "expected solid orange across 4x quad (filter={filter:?}, pgxp={use_pgxp}) at ({x}, {y}), got ({r}, {g}, {b})"
+                );
+            }
+        }
+    };
+
+    for filter in
+        [TexFilter::Nearest, TexFilter::Bilinear, TexFilter::BilinearNoEdgeBleed, TexFilter::Jinc2]
+    {
+        check_quad(&mut vk, filter, false);
+        check_quad(&mut vk, filter, true);
+    }
+}

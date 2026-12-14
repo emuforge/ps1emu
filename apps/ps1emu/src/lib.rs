@@ -185,7 +185,14 @@ static SETTINGS: &[Setting] = &[
     #[cfg(feature = "pgxp")]
     setting("pgxp_culling", "PGXP culling correction", Values::Toggle, 0, false, false),
     #[cfg(feature = "pgxp")]
-    setting("pgxp_depth_buffer", "PGXP depth buffer", Values::Toggle, 0, false, false),
+    setting(
+        "pgxp_depth_buffer",
+        "PGXP depth buffer (experimental)",
+        Values::Toggle,
+        0,
+        false,
+        false,
+    ),
     setting(
         "region",
         "Region",
@@ -447,7 +454,7 @@ impl Game {
                 perspective_correct: false,
                 culling_correction: false,
                 preserve_projection: true,
-                vertex_cache: true,
+                vertex_cache: false,
                 depth_buffer: false,
             },
         };

@@ -62,7 +62,7 @@ by default, and must have no measurable cost while it is off** (the speed standa
 
 | Extra | Crate | Standalone | libretro | WebAssembly | State |
 |---|---|---|---|---|---|
-| PGXP: geometry precision, perspective-correct textures/color, culling correction, vertex cache, and optional depth buffer | `extras/ps1-pgxp` | yes | yes | yes (GTE/RAM tracking) | default-built, off by default. Zero-cost hooks on GTE, CPU/bus, DMA2, JIT, and `ps1-gpu-vk`. *Done* |
+| PGXP: geometry precision, perspective-correct textures/color, culling correction, vertex cache, and optional depth buffer | `extras/ps1-pgxp` | yes | yes | yes (GTE/RAM tracking) | default-built, off by default. Zero-cost hooks on GTE, CPU/bus, DMA2, JIT, and `ps1-gpu-vk`. Depth buffer is experimental (off by default; breaks games such as Crash Bandicoot that place skyboxes at closer fake Z than level geometry). *Done* |
 | True color: 24-bit shading/blending and scaled/disabled dithering | `extras/ps1-truecolor` | yes | yes | yes | default-built, off by default. Works on both `ps1-gpu-vk` and CPU software (`ps1-gpu`). *Done* |
 | FMV chroma smoothing (MDEC bilinear 4:2:0 chroma upsampling) | `extras/ps1-mdec-chroma` | yes | yes | yes | default-built, off by default. Zero-cost `YuvToRgbHook` on `ps1-mdec`. *Done* |
 | 480i deinterlacing (Bob, Weave, Motion-Adaptive) and Force Progressive | `extras/ps1-deinterlace` | yes | yes | yes | default-built, off by default. Preserves zero-copy Vulkan fast path for 240p and Force Progressive. *Done* |

@@ -113,7 +113,7 @@ impl Default for PgxpConfig {
             perspective_correct: true,
             culling_correction: true,
             preserve_projection: true,
-            vertex_cache: true,
+            vertex_cache: false,
             depth_buffer: false,
         }
     }

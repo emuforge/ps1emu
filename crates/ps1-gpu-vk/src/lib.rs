@@ -771,7 +771,7 @@ impl VulkanGpu {
                 rec.acquire_from_external(ring_handle, ring_size);
             }
             self.record_display_pass(rec, info, display_set, fxaa_set, use_fxaa);
-            if self.depth_hi_scale > 1 {
+            if self.depth_hi_scale > 1 && had_draws {
                 rec.fill_buffer(&self.depth_hi, 0, self.depth_hi.size, DEPTH_CLEAR_BITS);
             }
             rec.release_to_external(ring_handle, ring_size);
@@ -1038,7 +1038,7 @@ impl GpuBackend for VulkanGpu {
                 rec.compute_barrier();
             }
             self.record_display_pass(rec, info, self.ds_display, self.ds_fxaa, use_fxaa);
-            if self.depth_hi_scale > 1 {
+            if self.depth_hi_scale > 1 && had_draws {
                 rec.fill_buffer(&self.depth_hi, 0, self.depth_hi.size, DEPTH_CLEAR_BITS);
             }
         });
