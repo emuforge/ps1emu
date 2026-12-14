@@ -138,6 +138,9 @@ pub trait BiosHost {
     fn cdrom_has_disc(&self) -> bool;
     /// Read a raw 2352-byte CD-ROM sector at 0-based LBA (`0` = MSF `00:02:00`).
     fn cdrom_read_raw_sector(&mut self, lba: u32, buf: &mut [u8; 2352]) -> bool;
+    /// Bring the CD drive to rest as after a console's kernel has read a file itself:
+    /// nothing queued, no response still to come and no drive interrupt waiting.
+    fn cdrom_settle(&mut self);
 
     /// Poll controller `port` (`0` or `1`), returning `(id_lo, buttons_active_low, axes)` if attached.
     fn pad_poll(&self, port: usize) -> Option<(u8, u16, [u8; 4])>;
@@ -290,10 +293,12 @@ mod tests {
         scratchpad: Vec<u8>,
         i_stat: u16,
         i_mask: u16,
+        cdrom_settled: u32,
         mc_present: [bool; 2],
         mc_fresh: [bool; 2],
         mc_data: [Vec<u8>; 2],
         tty: Vec<u8>,
+        disc: Vec<(u32, [u8; 2048])>,
     }
 
     impl MockHost {
@@ -310,10 +315,12 @@ mod tests {
                 scratchpad: vec![0u8; 1024],
                 i_stat: 0,
                 i_mask: 0,
+                cdrom_settled: 0,
                 mc_present: [false, false],
                 mc_fresh: [true, true],
                 mc_data: [vec![0u8; 128 * 1024], vec![0u8; 128 * 1024]],
                 tty: Vec::new(),
+                disc: Vec::new(),
             }
         }
     }
@@ -389,8 +396,16 @@ mod tests {
         fn cdrom_has_disc(&self) -> bool {
             false
         }
-        fn cdrom_read_raw_sector(&mut self, _lba: u32, _buf: &mut [u8; 2352]) -> bool {
-            false
+        fn cdrom_read_raw_sector(&mut self, lba: u32, buf: &mut [u8; 2352]) -> bool {
+            let Some((_, data)) = self.disc.iter().find(|(at, _)| *at == lba) else {
+                return false;
+            };
+            buf[15] = 2;
+            buf[24..24 + 2048].copy_from_slice(data);
+            true
+        }
+        fn cdrom_settle(&mut self) {
+            self.cdrom_settled += 1;
         }
         fn pad_poll(&self, port: usize) -> Option<(u8, u16, [u8; 4])> {
             if port == 0 { Some((0x41, 0xBFFF, [0x80; 4])) } else { None }
@@ -442,6 +457,56 @@ mod tests {
         assert_eq!(pcb_ptr, rom::RAM_PCB_SLOT);
         let a0_entry0 = u32::from_le_bytes(host.ram[0x200..0x204].try_into().unwrap());
         assert_eq!(a0_entry0, rom::stub_addr(0, 0));
+    }
+
+    /// A name without a leading backslash is looked up in the directory `chdir` set; a
+    /// name with one is looked up from the root.
+    #[test]
+    fn chdir_sets_the_directory_for_relative_disc_paths() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // A disc with a directory SUB that holds GAME.EXE;1 at sector 30.
+        let record = |name: &[u8], lba: u32, len: u32, is_dir: bool| {
+            let mut dir = [0u8; 2048];
+            dir[0] = 33 + name.len() as u8;
+            dir[2..6].copy_from_slice(&lba.to_le_bytes());
+            dir[10..14].copy_from_slice(&len.to_le_bytes());
+            dir[25] = if is_dir { 2 } else { 0 };
+            dir[32] = name.len() as u8;
+            dir[33..33 + name.len()].copy_from_slice(name);
+            dir
+        };
+        let mut pvd = [0u8; 2048];
+        pvd[0] = 1;
+        pvd[1..6].copy_from_slice(b"CD001");
+        pvd[156 + 2..156 + 6].copy_from_slice(&18u32.to_le_bytes());
+        pvd[156 + 10..156 + 14].copy_from_slice(&2048u32.to_le_bytes());
+        host.disc = vec![
+            (16, pvd),
+            (18, record(b"SUB", 19, 2048, true)),
+            (19, record(b"GAME.EXE;1", 30, 4096, false)),
+        ];
+        let get_lbn = |bios: &mut Bios, host: &mut MockHost, path: &[u8]| {
+            host.ram[0x2000..0x2000 + path.len()].copy_from_slice(path);
+            host.ram[0x2000 + path.len()] = 0;
+            host.regs[4] = 0x8000_2000;
+            assert!(bios.handle_trap(host, rom::TRAP_A0_BASE + 0xA4));
+            host.regs[2]
+        };
+
+        assert_eq!(get_lbn(&mut bios, &mut host, b"cdrom:GAME.EXE;1"), 0xFFFF_FFFF);
+        assert_eq!(get_lbn(&mut bios, &mut host, b"cdrom:\\SUB\\GAME.EXE;1"), 30);
+
+        let dir = b"cdrom:\\SUB\0";
+        host.ram[0x2100..0x2100 + dir.len()].copy_from_slice(dir);
+        host.regs[4] = 0x8000_2100;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x40));
+
+        assert_eq!(get_lbn(&mut bios, &mut host, b"cdrom:GAME.EXE;1"), 30);
+        assert_eq!(get_lbn(&mut bios, &mut host, b"cdrom:\\GAME.EXE;1"), 0xFFFF_FFFF);
+        assert_eq!(get_lbn(&mut bios, &mut host, b"cdrom:\\SUB\\GAME.EXE;1"), 30);
     }
 
     #[test]
@@ -628,6 +693,140 @@ mod tests {
         host.regs[5] = 0x0040;
         assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x07));
         assert_eq!(host.pc(), 0x8001_0000);
+    }
+
+    #[test]
+    fn malloc_uses_freed_blocks_again_and_leaves_a_mark_when_it_fails() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+        let word = |host: &MockHost, at: usize| {
+            u32::from_le_bytes(host.ram[at..at + 4].try_into().unwrap())
+        };
+        let mut call = |host: &mut MockHost, func: u32, a0: u32, a1: u32| {
+            host.regs[4] = a0;
+            host.regs[5] = a1;
+            assert!(bios.handle_trap(host, rom::TRAP_A0_BASE + func));
+            host.regs[2]
+        };
+        // InitHeap(0x8010_0000, 0x1000)
+        call(&mut host, 0x39, 0x8010_0000, 0x1000);
+
+        // Too large: fails, leaves the mark and moves on by one word.
+        assert_eq!(call(&mut host, 0x33, 0x2000, 0), 0);
+        assert_eq!(word(&host, 0x10_0000), 0xFFFF_FFFE);
+
+        // The block starts after its 4-byte header, and the mark follows it.
+        let a = call(&mut host, 0x33, 0x800, 0);
+        assert_eq!(a, 0x8010_0008);
+        assert_eq!(word(&host, 0x10_0004), 0x800);
+        assert_eq!(word(&host, 0x10_0808), 0xFFFF_FFFE);
+
+        // free sets bit 0 of the header; the same size gets the same block back.
+        call(&mut host, 0x34, a, 0);
+        assert_eq!(word(&host, 0x10_0004), 0x801);
+        assert_eq!(call(&mut host, 0x33, 0x800, 0), a);
+        assert_eq!(word(&host, 0x10_0004), 0x800);
+
+        // A smaller request splits the freed block, and the rest stays free.
+        call(&mut host, 0x34, a, 0);
+        assert_eq!(call(&mut host, 0x33, 0x28, 0), a);
+        assert_eq!(word(&host, 0x10_0004), 0x28);
+        assert_eq!(word(&host, 0x10_0030), (0x800 - 0x28 - 4) | 1);
+        assert_eq!(call(&mut host, 0x33, 0x100, 0), a + 0x28 + 4);
+
+        // Two neighbours that were freed are joined for a request neither could hold.
+        call(&mut host, 0x34, a, 0);
+        call(&mut host, 0x34, a + 0x28 + 4, 0);
+        assert_eq!(call(&mut host, 0x33, 0x120, 0), a);
+    }
+
+    /// A game that tests the halfword at address 0 through a pointer it has not set yet
+    /// must find it non-zero, as on a console, or it takes memory at 0 for a free buffer.
+    #[test]
+    fn ram_at_address_zero_is_not_empty_after_boot() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        host.ram[0..4].fill(0);
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+        assert_ne!(u16::from_le_bytes(host.ram[0..2].try_into().unwrap()), 0);
+        assert_ne!(u32::from_le_bytes(host.ram[0..4].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn bzero_and_memset_write_nothing_for_a_negative_length_or_a_null_pointer() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+        host.ram[0x200..0x210].fill(0x5A);
+        host.ram[0xF_8DD8..0xF_8DE8].fill(0x5A);
+        let before = host.ram.clone();
+
+        // bzero(0x800F_8DD8, 0x800F_8E00): an end address where the length belongs.
+        host.regs[2] = 1;
+        host.regs[4] = 0x800F_8DD8;
+        host.regs[5] = 0x800F_8E00;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x28));
+        assert_eq!(host.regs[2], 0);
+        assert!(host.ram == before);
+
+        // memset(NULL, 0, 0x85E00)
+        host.regs[4] = 0;
+        host.regs[5] = 0;
+        host.regs[6] = 0x8_5E00;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x2B));
+        assert_eq!(host.regs[2], 0);
+        assert!(host.ram == before);
+
+        // A plain call still clears.
+        host.regs[4] = 0x800F_8DD8;
+        host.regs[5] = 8;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x28));
+        assert_eq!(
+            host.ram[0xF_8DD8..0xF_8DE8],
+            [0, 0, 0, 0, 0, 0, 0, 0, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A]
+        );
+    }
+
+    #[test]
+    fn card_info_returns_zero_while_the_call_before_it_is_pending() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // _card_info(0) starts; a second call before the next VBlank does not.
+        host.regs[4] = 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0xAB));
+        assert_eq!(host.regs[2], 1);
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0xAB));
+        assert_eq!(host.regs[2], 0);
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0xAC));
+        assert_eq!(host.regs[2], 0);
+
+        // The VBlank that delivers its events ends it.
+        host.i_stat = 1 << 0;
+        host.i_mask = 1 << 0;
+        host.cause = 0;
+        host.pc = rom::EXC_HANDLER_PC;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_ENTER));
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_NEXT));
+        host.regs[4] = 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0xAB));
+        assert_eq!(host.regs[2], 1);
+    }
+
+    #[test]
+    fn outdated_pad_init_returns_with_interrupts_enabled() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // Entered inside a critical section: IEc and Im2 are clear.
+        host.set_sr(0x4000_0000);
+        host.regs[4] = 0x2000_0001;
+        host.regs[5] = 0x8009_9A38;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x15));
+        assert_eq!(host.sr(), 0x4000_0401);
     }
 
     #[test]
@@ -1028,5 +1227,112 @@ mod tests {
         assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_RFE));
         assert_eq!(host.regs[2], 0x1234);
         assert_eq!(host.regs[26], 0x8004_0004);
+    }
+
+    #[test]
+    fn load_test_copies_the_header_and_loads_nothing() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // A disc with one file, GAME.EXE;1, of one sector of header and one of code.
+        let mut pvd = [0u8; 2048];
+        pvd[0] = 1;
+        pvd[1..6].copy_from_slice(b"CD001");
+        pvd[156 + 2..156 + 6].copy_from_slice(&18u32.to_le_bytes());
+        pvd[156 + 10..156 + 14].copy_from_slice(&2048u32.to_le_bytes());
+        let mut dir = [0u8; 2048];
+        let name = b"GAME.EXE;1";
+        dir[0] = 33 + name.len() as u8;
+        dir[2..6].copy_from_slice(&20u32.to_le_bytes());
+        dir[10..14].copy_from_slice(&4096u32.to_le_bytes());
+        dir[32] = name.len() as u8;
+        dir[33..33 + name.len()].copy_from_slice(name);
+        let mut head = [0u8; 2048];
+        head[..8].copy_from_slice(b"PS-X EXE");
+        head[0x10..0x14].copy_from_slice(&0x8001_0000u32.to_le_bytes());
+        head[0x18..0x1C].copy_from_slice(&0x8001_0000u32.to_le_bytes());
+        head[0x1C..0x20].copy_from_slice(&2048u32.to_le_bytes());
+        head[0x30..0x34].copy_from_slice(&0x801F_FF00u32.to_le_bytes());
+        host.disc = vec![(16, pvd), (18, dir), (20, head), (21, [0xEE; 2048])];
+
+        let path = b"cdrom:\\GAME.EXE;1\0";
+        host.ram[0x2000..0x2000 + path.len()].copy_from_slice(path);
+        host.ram[0x1_0000..0x1_0800].fill(0x5A);
+        host.regs[4] = 0x8000_2000;
+        host.regs[5] = 0x8000_3000;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x41));
+        assert_eq!(host.regs[2], 1);
+        assert_eq!(host.ram[0x3000..0x303C], head[0x10..0x4C]);
+        // The code stays on the disc.
+        assert!(host.ram[0x1_0000..0x1_0800].iter().all(|&b| b == 0x5A));
+
+        // A file that is not there.
+        let missing = b"cdrom:\\NONE.EXE;1\0";
+        host.ram[0x2000..0x2000 + missing.len()].copy_from_slice(missing);
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x41));
+        assert_eq!(host.regs[2], 0);
+    }
+
+    #[test]
+    fn exec_saves_the_callers_registers_where_a_console_does() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // A header at 0x8001_6C48: entry point, gp, and a stack of its own.
+        let hdr = 0x1_6C48usize;
+        host.ram[hdr..hdr + 4].copy_from_slice(&0x8002_0000u32.to_le_bytes());
+        host.ram[hdr + 4..hdr + 8].copy_from_slice(&0x8003_0000u32.to_le_bytes());
+        host.ram[hdr + 0x20..hdr + 0x24].copy_from_slice(&0x801F_FF00u32.to_le_bytes());
+        host.regs[4] = 0x8001_6C48;
+        host.regs[5] = 1;
+        host.regs[6] = 0;
+        host.regs[16] = 0xA000_B870;
+        host.regs[28] = 0x8001_4D3C;
+        host.regs[29] = 0x8001_7FC0;
+        host.regs[30] = 0x8001_7FB0;
+        host.regs[31] = 0x8001_09D0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x43));
+
+        let word = |ram: &[u8], at: usize| u32::from_le_bytes(ram[at..at + 4].try_into().unwrap());
+        assert_eq!(word(&host.ram, hdr + 0x28), 0x8001_7FC0); // sp
+        assert_eq!(word(&host.ram, hdr + 0x2C), 0x8001_7FB0); // fp
+        assert_eq!(word(&host.ram, hdr + 0x30), 0x8001_4D3C); // gp
+        assert_eq!(word(&host.ram, hdr + 0x34), 0x8001_09D0); // ra
+        assert_eq!(word(&host.ram, hdr + 0x38), 0xA000_B870); // s0
+        // The program starts with the header's address in s0.
+        assert_eq!(host.pc, 0x8002_0000);
+        assert_eq!(host.regs[16], 0x8001_6C48);
+        assert_eq!(host.regs[28], 0x8003_0000);
+        assert_eq!(host.regs[29], 0x801F_FF00);
+
+        // Its return gives the caller everything back.
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXEC_RET));
+        assert_eq!(host.regs[16], 0xA000_B870);
+        assert_eq!(host.regs[28], 0x8001_4D3C);
+        assert_eq!(host.regs[29], 0x8001_7FC0);
+        assert_eq!(host.regs[30], 0x8001_7FB0);
+        assert_eq!(host.regs[31], 0x8001_09D0);
+        assert_eq!(host.regs[2], 1);
+    }
+
+    #[test]
+    fn load_exec_leaves_the_drive_at_rest() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // The caller left a drive interrupt waiting, with VBlank and timer 2 beside it.
+        host.i_stat = 0x0045;
+        let path = b"cdrom:\\NEXT.EXE;1\0";
+        host.ram[0x2000..0x2000 + path.len()].copy_from_slice(path);
+        host.regs[4] = 0x8000_2000;
+        host.regs[5] = 0x801F_FFF0;
+        host.regs[6] = 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x51));
+
+        assert_eq!(host.cdrom_settled, 1, "the drive is brought to rest once");
+        assert_eq!(host.i_stat, 0x0041, "only the drive's interrupt is taken back");
     }
 }
