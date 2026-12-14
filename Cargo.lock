@@ -2027,6 +2027,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ps1-ram8m"
+version = "0.1.0"
+
+[[package]]
 name = "ps1-spu"
 version = "0.1.0"
 dependencies = [
@@ -2062,6 +2066,7 @@ dependencies = [
  "ps1-gpu-vk",
  "ps1-mdec-chroma",
  "ps1-r3000-jit",
+ "ps1-ram8m",
  "ps1-texfilter",
  "ps1-truecolor",
  "ps1emu-core",

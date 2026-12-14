@@ -169,7 +169,7 @@ impl ICache {
         if line.tag == tag && (line.valid & (1u8 << wi)) != 0 { Some(line.words[wi]) } else { None }
     }
 
-    /// Refill a missed instruction cache line directly from 2 MiB Main RAM without decoding
+    /// Refill a missed instruction cache line directly from Main RAM without decoding
     /// `DecodedInstr` entries (deferring decoding until an interpreter fallback actually runs),
     /// returning the extra stall cycles beyond the base 1-cycle fetch cost (`cost - 1`).
     #[inline]
@@ -177,7 +177,8 @@ impl ICache {
         let line_idx = ((phys_addr >> 4) & 0xFF) as usize;
         let word_idx = ((phys_addr >> 2) & 3) as usize;
         let tag = phys_addr & 0xFFFF_F000;
-        let base = (phys_addr & 0x001F_FFF0) as usize;
+        let line_mask = ((ram.len() - 1) as u32) & !0xF;
+        let base = (phys_addr & line_mask) as usize;
         let line = &mut self.lines[line_idx];
 
         let fill_start = if line.tag == tag { 0 } else { word_idx };

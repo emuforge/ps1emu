@@ -13,7 +13,7 @@ publish.workspace = true
 workspace = true
 
 [features]
-default = ["activity", "autofire", "overscan", "ntsc", "downsample", "mdec_chroma", "deinterlace", "texfilter", "truecolor"]
+default = ["activity", "autofire", "overscan", "ntsc", "downsample", "mdec_chroma", "deinterlace", "texfilter", "truecolor", "ram8m"]
 # Android's entry point (`android_main`), for this app's own APK. A front end that links several
 # cores into one library has its own, and turns this off (`default-features = false`).
 activity = []
@@ -26,6 +26,7 @@ mdec_chroma = ["dep:ps1-mdec-chroma"]
 deinterlace = ["dep:ps1-deinterlace"]
 texfilter = ["dep:ps1-texfilter"]
 truecolor = ["dep:ps1-truecolor"]
+ram8m = ["dep:ps1-ram8m"]
 
 [dependencies]
 forge-app.workspace = true
@@ -38,6 +39,7 @@ ps1-deinterlace = { path = "../../extras/ps1-deinterlace", optional = true }
 ps1-downsample = { path = "../../extras/ps1-downsample", optional = true }
 ps1-gpu = { path = "../../crates/ps1-gpu" }
 ps1-mdec-chroma = { path = "../../extras/ps1-mdec-chroma", optional = true }
+ps1-ram8m = { path = "../../extras/ps1-ram8m", optional = true }
 ps1-texfilter = { path = "../../extras/ps1-texfilter", optional = true }
 ps1-truecolor = { path = "../../extras/ps1-truecolor", optional = true }
 ps1emu-core = { path = "../../crates/ps1emu-core" }

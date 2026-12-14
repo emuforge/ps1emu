@@ -8,7 +8,7 @@
 
 use ps1_r3000::Cpu;
 
-use crate::{MAIN_RAM_BYTES, System};
+use crate::System;
 
 /// Magic prefix of a PlayStation executable (`PS-X EXE`).
 const PSX_EXE_MAGIC: &[u8; 8] = b"PS-X EXE";
@@ -172,7 +172,7 @@ fn emit_bios_trap_ret(rom: &mut [u8], off: usize, code: u32) {
 
 /// Install the minimal MIPS dispatch stubs into RAM (`0x80`, `0xA0`, `0xB0`, `0xC0`)
 /// and BIOS ROM (`0xBFC0_1000..`) for sideloaded PS-X EXEs.
-pub fn install_sideload_stubs(ram: &mut [u8; MAIN_RAM_BYTES], bios_rom: &mut [u8]) {
+pub fn install_sideload_stubs(ram: &mut [u8], bios_rom: &mut [u8]) {
     // BIOS ROM trap entry points:
     // 0xBFC0_1000: General exception / IRQ / SYSCALL trap (sets PC directly in Rust)
     emit_word(bios_rom, 0x1000, (TRAP_EXCEPTION << 6) | 0x0D);
@@ -203,19 +203,23 @@ impl System {
 
         let payload = &data[PSX_EXE_HEADER_SIZE..];
         let copy_len = (hdr.file_size as usize).min(payload.len());
-        let dst = (hdr.load_addr & 0x001F_FFFF) as usize;
-        if dst + copy_len > MAIN_RAM_BYTES {
+        let ram_len = self.bus.ram.len();
+        let ram_mask = self.bus.ram_mask();
+        let dst = (hdr.load_addr & ram_mask) as usize;
+        if dst + copy_len > ram_len {
             return Err(format!(
-                "PS-X EXE payload (0x{:X} + 0x{:X}) exceeds 2 MiB RAM",
-                hdr.load_addr, copy_len
+                "PS-X EXE payload (0x{:X} + 0x{:X}) exceeds {} MiB RAM",
+                hdr.load_addr,
+                copy_len,
+                ram_len / (1024 * 1024)
             ));
         }
 
         self.bus.bios.install_ram_kernel(&mut self.bus.ram[..], 4, 16);
         self.bus.ram[dst..dst + copy_len].copy_from_slice(&payload[..copy_len]);
         if hdr.bss_size > 0 {
-            let bss_start = (hdr.bss_addr & 0x001F_FFFF) as usize;
-            let bss_end = bss_start.saturating_add(hdr.bss_size as usize).min(MAIN_RAM_BYTES);
+            let bss_start = (hdr.bss_addr & ram_mask) as usize;
+            let bss_end = bss_start.saturating_add(hdr.bss_size as usize).min(ram_len);
             if bss_start < bss_end {
                 self.bus.ram[bss_start..bss_end].fill(0);
             }
@@ -240,7 +244,7 @@ impl System {
 /// Handle a BIOS ROM trap invoked by `BREAK code` during sideloaded EXE execution.
 pub fn handle_sideload_trap(
     cpu: &mut Cpu,
-    ram: &mut [u8; MAIN_RAM_BYTES],
+    ram: &mut [u8],
     kernel: &mut KernelStub,
     i_stat: &mut u16,
     code: u32,
@@ -270,12 +274,7 @@ pub fn handle_sideload_trap(
     }
 }
 
-fn handle_exception_trap(
-    cpu: &mut Cpu,
-    ram: &mut [u8; MAIN_RAM_BYTES],
-    kernel: &mut KernelStub,
-    i_stat: &mut u16,
-) {
+fn handle_exception_trap(cpu: &mut Cpu, ram: &mut [u8], kernel: &mut KernelStub, i_stat: &mut u16) {
     let exc_code = (cpu.cop0.cause >> 2) & 0x1F;
     match exc_code {
         // SYSCALL
@@ -315,8 +314,9 @@ fn handle_exception_trap(
             let mut ret = cpu.cop0.epc;
             // Skip GTE command if interrupt arrived on one (PS1 hardware quirk).
             if (ret & 3) == 0 {
-                let phys = ret & 0x001F_FFFF;
-                if (phys as usize) + 4 <= MAIN_RAM_BYTES {
+                let ram_mask = (ram.len() - 1) as u32;
+                let phys = ret & ram_mask;
+                if (phys as usize) + 4 <= ram.len() {
                     let word = u32::from_le_bytes(
                         ram[phys as usize..phys as usize + 4].try_into().unwrap(),
                     );
@@ -337,10 +337,11 @@ fn handle_exception_trap(
     }
 }
 
-fn read_cstr(ram: &[u8; MAIN_RAM_BYTES], mut addr: u32) -> Vec<u8> {
+fn read_cstr(ram: &[u8], mut addr: u32) -> Vec<u8> {
+    let mask = (ram.len() - 1) as u32;
     let mut out = Vec::new();
     for _ in 0..4096 {
-        let p = (addr & 0x001F_FFFF) as usize;
+        let p = (addr & mask) as usize;
         let b = ram[p];
         if b == 0 {
             break;
@@ -351,12 +352,13 @@ fn read_cstr(ram: &[u8; MAIN_RAM_BYTES], mut addr: u32) -> Vec<u8> {
     out
 }
 
-fn read_ram_u32(ram: &[u8; MAIN_RAM_BYTES], addr: u32) -> u32 {
-    let p = (addr & 0x001F_FFFC) as usize;
+fn read_ram_u32(ram: &[u8], addr: u32) -> u32 {
+    let mask = ((ram.len() - 1) as u32) & !3;
+    let p = (addr & mask) as usize;
     u32::from_le_bytes(ram[p..p + 4].try_into().unwrap())
 }
 
-fn format_printf(cpu: &Cpu, ram: &[u8; MAIN_RAM_BYTES]) -> Vec<u8> {
+fn format_printf(cpu: &Cpu, ram: &[u8]) -> Vec<u8> {
     let fmt = read_cstr(ram, cpu.regs[4]); // $a0
     let mut out = Vec::with_capacity(fmt.len() + 32);
     let mut arg_idx = 1usize; // arg 0 is fmt ($a0); args 1..3 are $a1..$a3; >=4 on stack
@@ -454,7 +456,8 @@ fn format_printf(cpu: &Cpu, ram: &[u8; MAIN_RAM_BYTES]) -> Vec<u8> {
     out
 }
 
-fn handle_a0(cpu: &mut Cpu, ram: &mut [u8; MAIN_RAM_BYTES], kernel: &mut KernelStub, func: u32) {
+fn handle_a0(cpu: &mut Cpu, ram: &mut [u8], kernel: &mut KernelStub, func: u32) {
+    let ram_mask = (ram.len() - 1) as u32;
     match func {
         // 0x17: strcmp(a0, a1)
         0x17 => {
@@ -471,9 +474,9 @@ fn handle_a0(cpu: &mut Cpu, ram: &mut [u8; MAIN_RAM_BYTES], kernel: &mut KernelS
             let dst = cpu.regs[4];
             let s = read_cstr(ram, cpu.regs[5]);
             for (i, &b) in s.iter().enumerate() {
-                ram[(dst.wrapping_add(i as u32) & 0x001F_FFFF) as usize] = b;
+                ram[(dst.wrapping_add(i as u32) & ram_mask) as usize] = b;
             }
-            ram[(dst.wrapping_add(s.len() as u32) & 0x001F_FFFF) as usize] = 0;
+            ram[(dst.wrapping_add(s.len() as u32) & ram_mask) as usize] = 0;
             cpu.regs[2] = dst;
         }
         // 0x1B: strlen(s)
@@ -486,8 +489,8 @@ fn handle_a0(cpu: &mut Cpu, ram: &mut [u8; MAIN_RAM_BYTES], kernel: &mut KernelS
             let src = cpu.regs[5];
             let len = cpu.regs[6] as usize;
             for i in 0..len {
-                let b = ram[(src.wrapping_add(i as u32) & 0x001F_FFFF) as usize];
-                ram[(dst.wrapping_add(i as u32) & 0x001F_FFFF) as usize] = b;
+                let b = ram[(src.wrapping_add(i as u32) & ram_mask) as usize];
+                ram[(dst.wrapping_add(i as u32) & ram_mask) as usize] = b;
             }
             cpu.regs[2] = dst;
         }
@@ -497,7 +500,7 @@ fn handle_a0(cpu: &mut Cpu, ram: &mut [u8; MAIN_RAM_BYTES], kernel: &mut KernelS
             let fill = cpu.regs[5] as u8;
             let len = cpu.regs[6] as usize;
             for i in 0..len {
-                ram[(dst.wrapping_add(i as u32) & 0x001F_FFFF) as usize] = fill;
+                ram[(dst.wrapping_add(i as u32) & ram_mask) as usize] = fill;
             }
             cpu.regs[2] = dst;
         }
@@ -557,7 +560,7 @@ fn handle_a0(cpu: &mut Cpu, ram: &mut [u8; MAIN_RAM_BYTES], kernel: &mut KernelS
     }
 }
 
-fn handle_b0(cpu: &mut Cpu, ram: &mut [u8; MAIN_RAM_BYTES], kernel: &mut KernelStub, func: u32) {
+fn handle_b0(cpu: &mut Cpu, ram: &mut [u8], kernel: &mut KernelStub, func: u32) {
     match func {
         // 0x07: DeliverEvent(class, spec)
         0x07 => {

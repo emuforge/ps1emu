@@ -43,9 +43,9 @@ pub trait BiosHost {
     /// Flush and enable the CPU instruction cache.
     fn flush_icache(&mut self);
 
-    /// Immutable view of 2 MiB Main RAM.
+    /// Immutable view of Main RAM (2 MiB stock or 8 MiB expanded).
     fn ram(&self) -> &[u8];
-    /// Mutable view of 2 MiB Main RAM.
+    /// Mutable view of Main RAM (2 MiB stock or 8 MiB expanded).
     fn ram_mut(&mut self) -> &mut [u8];
     /// Notify any native CPU JIT that bytes `[start..start + len]` in Main RAM were overwritten.
     #[inline]
@@ -63,7 +63,9 @@ pub trait BiosHost {
         if (0x1F80_0000..0x1F80_0400).contains(&phys) {
             self.scratchpad()[(phys & 0x3FF) as usize]
         } else {
-            self.ram()[(phys & 0x001F_FFFF) as usize]
+            let ram = self.ram();
+            let mask = (ram.len() - 1) as u32;
+            ram[(phys & mask) as usize]
         }
     }
 
@@ -75,8 +77,10 @@ pub trait BiosHost {
         if (0x1F80_0000..0x1F80_0400).contains(&phys) {
             self.scratchpad_mut()[(phys & 0x3FF) as usize] = val;
         } else {
-            let idx = (phys & 0x001F_FFFF) as usize;
-            self.ram_mut()[idx] = val;
+            let ram = self.ram_mut();
+            let mask = (ram.len() - 1) as u32;
+            let idx = (phys & mask) as usize;
+            ram[idx] = val;
             self.mark_ram_dirty(idx, 1);
         }
     }
@@ -89,8 +93,10 @@ pub trait BiosHost {
             let idx = (phys & 0x3FC) as usize;
             u32::from_le_bytes(self.scratchpad()[idx..idx + 4].try_into().unwrap())
         } else {
-            let idx = (phys & 0x001F_FFFC) as usize;
-            u32::from_le_bytes(self.ram()[idx..idx + 4].try_into().unwrap())
+            let ram = self.ram();
+            let mask = ((ram.len() - 1) as u32) & !3;
+            let idx = (phys & mask) as usize;
+            u32::from_le_bytes(ram[idx..idx + 4].try_into().unwrap())
         }
     }
 
@@ -102,8 +108,10 @@ pub trait BiosHost {
             let idx = (phys & 0x3FC) as usize;
             self.scratchpad_mut()[idx..idx + 4].copy_from_slice(&val.to_le_bytes());
         } else {
-            let idx = (phys & 0x001F_FFFC) as usize;
-            self.ram_mut()[idx..idx + 4].copy_from_slice(&val.to_le_bytes());
+            let ram = self.ram_mut();
+            let mask = ((ram.len() - 1) as u32) & !3;
+            let idx = (phys & mask) as usize;
+            ram[idx..idx + 4].copy_from_slice(&val.to_le_bytes());
             self.mark_ram_dirty(idx, 4);
         }
     }

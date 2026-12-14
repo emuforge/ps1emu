@@ -4,12 +4,13 @@
 #![forbid(unsafe_code)]
 
 use ps1_r3000_jit::R3000Jit;
-use ps1emu_core::{PowerOn, Region, System};
+use ps1emu_core::{EXPANDED_RAM_BYTES, PowerOn, Region, System};
 
 fn write_ram_words(sys: &mut System, addr: u32, words: &[u32]) {
+    let mask = sys.ram_mask() & !3;
     let ram = sys.ram_mut();
     for (i, &w) in words.iter().enumerate() {
-        let off = ((addr.wrapping_add((i as u32) * 4)) & 0x001F_FFFC) as usize;
+        let off = ((addr.wrapping_add((i as u32) * 4)) & mask) as usize;
         ram[off..off + 4].copy_from_slice(&w.to_le_bytes());
     }
 }
@@ -382,4 +383,180 @@ fn jit_matches_interpreter_on_branch_links_delay_faults_and_load_cancellations()
     assert_eq!(interp.cpu.regs[8], 0x1111_2222);
     assert_eq!(interp.cpu.regs[19], 0xAA);
     assert_systems_bit_exact(&mut interp, &mut jit, "branch links + delay faults + load cancels");
+}
+
+#[test]
+fn jit_matches_interpreter_in_stock_2mib_mirroring_mode() {
+    let prog: &[u32] = &[
+        0x3C01_8000, // lui   $1, 0x8000
+        0x3C02_8020, // lui   $2, 0x8020
+        0x3C03_8040, // lui   $3, 0x8040
+        0x3C04_A060, // lui   $4, 0xA060 (KSEG1 mirror)
+        0x3C05_1234, // lui   $5, 0x1234
+        0x34A5_5678, // ori   $5, $5, 0x5678
+        0xAC45_2000, // sw    $5, 0x2000($2) (write via 0x8020_2000)
+        0x8C26_2000, // lw    $6, 0x2000($1) (read via 0x8000_2000)
+        0x8C67_2000, // lw    $7, 0x2000($3) (read via 0x8040_2000)
+        0x8C88_2000, // lw    $8, 0x2000($4) (read via 0xA060_2000)
+        0xA465_2002, // sh    $5, 0x2002($3) (halfword write via mirror)
+        0x9429_2002, // lhu   $9, 0x2002($1)
+        0xA085_2000, // sb    $5, 0x2000($4) (byte write via KSEG1 mirror)
+        0x904A_2000, // lbu   $10, 0x2000($2)
+        // LWC2 / SWC2 across mirrors (GTE $0 = VXY0, full 32-bit)
+        0xC840_2000, // lwc2  $0, 0x2000($2)
+        0xE860_2010, // swc2  $0, 0x2010($3)
+        0x8C2B_2010, // lw    $11, 0x2010($1)
+        0x0000_0000, // nop
+        0x1000_FFFF, // beq   $0, $0, -1
+        0x0000_0000, // nop
+    ];
+
+    let (mut interp, mut jit) =
+        setup_pair(0x8001_0000, &standard_exception_handler(), 0x0001_0000, prog);
+    interp.run_cycles(500);
+    jit.run_cycles(500);
+
+    assert_eq!(interp.cpu.regs[6], 0x1234_5678);
+    assert_eq!(interp.cpu.regs[7], 0x1234_5678);
+    assert_eq!(interp.cpu.regs[8], 0x1234_5678);
+    assert_eq!(interp.cpu.regs[9], 0x5678);
+    assert_eq!(interp.cpu.regs[10], 0x78);
+    assert_eq!(interp.cpu.regs[11], 0x5678_5678);
+    assert_systems_bit_exact(&mut interp, &mut jit, "stock 2 MiB mirroring parity");
+}
+
+#[test]
+fn jit_matches_interpreter_in_expanded_8mib_mode_with_upper_code_and_smc() {
+    let mut interp = System::new_with_ram(Region::Ntsc, PowerOn::default(), EXPANDED_RAM_BYTES);
+    let mut jit = System::new_with_ram(Region::Ntsc, PowerOn::default(), EXPANDED_RAM_BYTES);
+
+    // Main program at 0x8001_0000:
+    // 1. Writes distinct values to 0x8000_2000, 0x8020_2000, 0x8040_2000, 0x807F_FFFC
+    //    and reads them back (both KSEG0 fast path and KSEG1 slow path + LWC2/SWC2).
+    // 2. Calls upper-RAM subroutine at 0x8040_1000 via JAL.
+    // 3. Self-modifies an instruction at 0x8040_1000 via KSEG0 store, flushes I-cache via
+    //    KSEG1/new address, and calls 0x8040_1000 again via indirect JALR.
+    // 4. Triggers DMA6 OTC into 0x0070_100C and jumps to upper-RAM code at 0x8070_2000.
+    let main_prog: &[u32] = &[
+        0x3C01_8000, // lui   $1, 0x8000
+        0x3C02_8020, // lui   $2, 0x8020
+        0x3C03_8040, // lui   $3, 0x8040
+        0x3C04_8080, // lui   $4, 0x8080 (0x8080_0000 - 4 = 0x807F_FFFC)
+        0x3C05_1111, // lui   $5, 0x1111
+        0x34A5_0001, // ori   $5, $5, 0x0001
+        0x3C06_2222, // lui   $6, 0x2222
+        0x34C6_0002, // ori   $6, $6, 0x0002
+        0x3C07_4444, // lui   $7, 0x4444
+        0x34E7_0003, // ori   $7, $7, 0x0003
+        0x3C08_7777, // lui   $8, 0x7777
+        0x3508_0004, // ori   $8, $8, 0x0004
+        0xAC25_2000, // sw    $5, 0x2000($1)
+        0xAC46_2000, // sw    $6, 0x2000($2)
+        0xAC67_2000, // sw    $7, 0x2000($3)
+        0xAC88_FFFC, // sw    $8, -4($4)
+        0x8C29_2000, // lw    $9,  0x2000($1)
+        0x8C4A_2000, // lw    $10, 0x2000($2)
+        0x8C6B_2000, // lw    $11, 0x2000($3)
+        0x8C8C_FFFC, // lw    $12, -4($4)
+        // LWC2 / SWC2 in upper 6 MiB (GTE $0 = VXY0, full 32-bit)
+        0xC860_2000, // lwc2  $0, 0x2000($3) -> reads 0x8040_2000
+        0xE840_2020, // swc2  $0, 0x2020($2) -> writes 0x8020_2020
+        0x8C4D_2020, // lw    $13, 0x2020($2)
+        // Call upper-RAM subroutine at 0x8040_1000 via JAL ($15 = $14 + 5 = 0x15)
+        0x0C10_0400, // jal   0x8040_1000
+        0x240E_0010, // addiu $14, $0, 0x10 (delay slot)
+        // SMC: patch 0x8040_1000 from `addiu $15, $14, 5` to `addiu $15, $14, 0x42`
+        0x3C10_25CF, // lui   $16, 0x25CF
+        0x3610_0042, // ori   $16, $16, 0x0042 (addiu $15, $14, 0x42)
+        0xAC70_1000, // sw    $16, 0x1000($3) -> overwrites 0x8040_1000 (triggers JIT SMC!)
+        // Indirect jump to upper-RAM helper at 0x8070_2000 via JALR (also evicts L1 line 0!)
+        0x3C11_8070, // lui   $17, 0x8070
+        0x3631_2000, // ori   $17, $17, 0x2000
+        0x0220_F809, // jalr  $31, $17
+        0x0000_0000, // nop
+        // Re-call patched 0x8040_1000 via JAL: must execute patched `addiu $15, $14, 0x42`
+        // ($14 is now 0x30, so $15 must become 0x72, NOT stale 0x35!)
+        0x0C10_0400, // jal   0x8040_1000
+        0x0000_0000, // nop
+        // Trigger DMA6 OTC in upper RAM at 0x0070_100C (4 words)
+        0x3C12_1F80, // lui   $18, 0x1F80
+        0x3C13_0800, // lui   $19, 0x0800
+        0xAE53_10F0, // sw    $19, 0x10F0($18) (DPCR enable DMA6)
+        0x3C13_0070, // lui   $19, 0x0070
+        0x3673_100C, // ori   $19, $19, 0x100C
+        0xAE53_10E0, // sw    $19, 0x10E0($18) (D6_MADR)
+        0x2413_0004, // addiu $19, $0, 4
+        0xAE53_10E4, // sw    $19, 0x10E4($18) (D6_BCR)
+        0x3C13_1100, // lui   $19, 0x1100
+        0x3673_0002, // ori   $19, $19, 0x0002
+        0xAE53_10E8, // sw    $19, 0x10E8($18) (D6_CHCR start)
+        // Read back DMA6 OTC output from 0x8070_100C and 0x8070_1000
+        0x3C15_8070, // lui   $21, 0x8070
+        0x8EB4_100C, // lw    $20, 0x100C($21)
+        0x8EB6_1000, // lw    $22, 0x1000($21)
+        0x0000_0000, // nop
+        0x1000_FFFF, // beq   $0, $0, -1
+        0x0000_0000, // nop
+    ];
+
+    // Upper-RAM subroutine at 0x8040_1000 (initially `addiu $15, $14, 5; jr $ra; nop`)
+    let upper_sub_40: &[u32] = &[
+        0x25CF_0005, // addiu $15, $14, 5
+        0x03E0_0008, // jr    $ra
+        0x0000_0000, // nop
+    ];
+
+    // Upper-RAM subroutine at 0x8070_2000 (loads from 0x807F_FFFC in delay slot of jr!)
+    let upper_sub_70: &[u32] = &[
+        0x3C18_8080, // lui   $24, 0x8080
+        0x25CE_0020, // addiu $14, $14, 0x20
+        0x03E0_0008, // jr    $ra
+        0x8F19_FFFC, // lw    $25, -4($24) (load in branch delay slot from top of 8 MiB!)
+    ];
+
+    let handler = standard_exception_handler();
+    for sys in [&mut interp, &mut jit] {
+        write_ram_words(sys, 0x0000_0080, &handler);
+        write_ram_words(sys, 0x0001_0000, main_prog);
+        write_ram_words(sys, 0x0040_1000, upper_sub_40);
+        write_ram_words(sys, 0x0070_2000, upper_sub_70);
+        sys.cpu.cop0.sr = 0x4000_0401;
+        sys.cpu.icache.control = 0x0001_E988;
+        sys.cpu.set_pc(0x8001_0000);
+    }
+
+    if ps1_r3000_jit::is_supported() {
+        let runner = R3000Jit::new().expect("x86_64 Unix JIT initializes");
+        jit.set_cpu_runner(Some(Box::new(runner)));
+    }
+
+    interp.run_cycles(2000);
+    jit.run_cycles(2000);
+
+    assert_eq!(interp.cpu.regs[9], 0x1111_0001);
+    assert_eq!(interp.cpu.regs[10], 0x2222_0002);
+    assert_eq!(interp.cpu.regs[11], 0x4444_0003);
+    assert_eq!(interp.cpu.regs[12], 0x7777_0004);
+    assert_eq!(interp.cpu.regs[13], 0x4444_0003);
+    assert_eq!(interp.cpu.regs[14], 0x30);
+    assert_eq!(interp.cpu.regs[15], 0x72);
+    assert_eq!(interp.cpu.regs[20], 0x0070_1008);
+    assert_eq!(interp.cpu.regs[22], 0x00FF_FFFF);
+    assert_eq!(interp.cpu.regs[25], 0x7777_0004);
+    assert_systems_bit_exact(
+        &mut interp,
+        &mut jit,
+        "expanded 8 MiB parity + upper code + SMC + DMA",
+    );
+
+    // Verify savestate roundtrip with JIT attached in 8 MiB mode.
+    let saved = jit.save_state();
+    let mut restored = System::new(Region::Ntsc, PowerOn::default());
+    if ps1_r3000_jit::is_supported() {
+        restored.set_cpu_runner(Some(Box::new(R3000Jit::new().expect("JIT init"))));
+    }
+    restored.load_state(&saved).expect("8 MiB savestate loads into JIT system");
+    interp.run_cycles(200);
+    restored.run_cycles(200);
+    assert_systems_bit_exact(&mut interp, &mut restored, "post-load 8 MiB JIT parity");
 }

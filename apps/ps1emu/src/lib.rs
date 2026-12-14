@@ -32,13 +32,15 @@ use ps1_gpu_vk::VulkanGpu;
 use ps1_mdec_chroma::ChromaSmoothing;
 #[cfg(all(target_arch = "x86_64", unix))]
 use ps1_r3000_jit::R3000Jit;
+#[cfg(feature = "ram8m")]
+use ps1_ram8m::RamMode;
 #[cfg(all(feature = "texfilter", not(target_arch = "wasm32")))]
 use ps1_texfilter::ExtraTexFilter;
 #[cfg(feature = "truecolor")]
 use ps1_truecolor::ColorMode;
 use ps1emu_core::{
-    ControllerKind, MAIN_RAM_BYTES, PowerOn, Region, System, buttons, detect_disc_region,
-    disc_id_data,
+    ControllerKind, EXPANDED_RAM_BYTES, MAIN_RAM_BYTES, PowerOn, Region, System, buttons,
+    detect_disc_region, disc_id_data,
 };
 
 const fn btn(name: &'static str, pad: &'static str) -> Button {
@@ -92,9 +94,11 @@ static AXES: [Axis; 4] = [
     Axis { names: ["right_y_down", "right_y_up"], pad: "right_y", keys: i16::MAX },
 ];
 
-/// Memory regions exposed to tools and scripts.
+/// Memory regions exposed to tools and scripts (stock 2 MiB and expanded 8 MiB).
 static MEMORY: [Memory; 1] =
     [Memory { name: "ram", size: MAIN_RAM_BYTES as u64, about: "2 MiB Main RAM" }];
+static MEMORY_8M: [Memory; 1] =
+    [Memory { name: "ram", size: EXPANDED_RAM_BYTES as u64, about: "8 MiB Main RAM" }];
 
 const PORT1_DEVICES: Values = Values::Choice(&["DualShock (Analog)", "Digital Pad", "None"]);
 const PORT2_DEVICES: Values = Values::Choice(&["None", "DualShock (Analog)", "Digital Pad"]);
@@ -176,6 +180,15 @@ static SETTINGS: &[Setting] = &[
         "region",
         "Region",
         Values::Choice(&["Auto", "NTSC (60 Hz)", "PAL (50 Hz)"]),
+        0,
+        true,
+        false,
+    ),
+    #[cfg(feature = "ram8m")]
+    setting(
+        ps1_ram8m::SETTING_NAME,
+        ps1_ram8m::SETTING_LABEL,
+        Values::Choice(ps1_ram8m::CHOICES),
         0,
         true,
         false,
@@ -349,6 +362,8 @@ struct Game {
     turbo_circle: TurboRate,
     #[cfg(feature = "autofire")]
     autofire: [Autofire; PLAYERS],
+    #[cfg(feature = "ram8m")]
+    ram_mode: RamMode,
 }
 
 impl Game {
@@ -412,6 +427,8 @@ impl Game {
             turbo_circle: TurboRate::Off,
             #[cfg(feature = "autofire")]
             autofire: [Autofire::new(); PLAYERS],
+            #[cfg(feature = "ram8m")]
+            ram_mode: Self::resolve_ram_mode(settings),
         };
         for (idx, s) in SETTINGS.iter().enumerate() {
             if !s.at_reset {
@@ -430,12 +447,32 @@ impl Game {
         }
     }
 
+    #[cfg(feature = "ram8m")]
+    fn resolve_ram_mode(settings: &[i32]) -> RamMode {
+        RamMode::from_index(
+            usize::try_from(setting_value(settings, ps1_ram8m::SETTING_NAME)).unwrap_or(0),
+        )
+    }
+
+    fn resolve_ram_bytes(settings: &[i32]) -> usize {
+        #[cfg(feature = "ram8m")]
+        {
+            Self::resolve_ram_mode(settings).bytes()
+        }
+        #[cfg(not(feature = "ram8m"))]
+        {
+            let _ = settings;
+            MAIN_RAM_BYTES
+        }
+    }
+
     fn load_disc(mut disc: forge_disc::Disc, start: &Start) -> Result<Box<dyn Console>, String> {
         let id_data = disc_id_data(&mut disc);
         let disc_region = detect_disc_region(&mut disc);
         let region = Self::resolve_region(start.settings(), start.game_name(), disc_region);
+        let ram_bytes = Self::resolve_ram_bytes(start.settings());
 
-        let mut system = System::new(region, PowerOn::default());
+        let mut system = System::new_with_ram(region, PowerOn::default(), ram_bytes);
         system.bus.cdrom.set_region(match region {
             Region::Ntsc => CdRegion::NtscU,
             Region::Pal => CdRegion::Pal,
@@ -446,7 +483,8 @@ impl Game {
 
     fn load_exe(game: &[u8], start: &Start) -> Result<Self, String> {
         let region = Self::resolve_region(start.settings(), start.game_name(), None);
-        let mut system = System::new(region, PowerOn::default());
+        let ram_bytes = Self::resolve_ram_bytes(start.settings());
+        let mut system = System::new_with_ram(region, PowerOn::default(), ram_bytes);
         system.load_psx_exe(game)?;
         Self::init_common(system, game.to_vec(), false, Some(game.to_vec()), start)
     }
@@ -562,6 +600,7 @@ impl Console for Game {
             Region::Pal => "PAL 50 Hz",
         };
         let media = if self.is_disc { "CD-ROM" } else { "PS-X EXE" };
+        let ram = if self.system.ram_bytes() > MAIN_RAM_BYTES { ", 8 MiB RAM" } else { "" };
         let cpu = if self.system.has_cpu_runner() { ", CPU: JIT" } else { "" };
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref gpu) = self.gpu_label {
@@ -575,10 +614,10 @@ impl Console for Game {
             let mode = "";
             return (
                 "System",
-                format!("PlayStation ({region}, {media}{cpu}, Vulkan: {gpu}{mode})"),
+                format!("PlayStation ({region}, {media}{ram}{cpu}, Vulkan: {gpu}{mode})"),
             );
         }
-        ("System", format!("PlayStation ({region}, {media}{cpu})"))
+        ("System", format!("PlayStation ({region}, {media}{ram}{cpu})"))
     }
 
     fn axes(&self) -> &'static [Axis] {
@@ -632,6 +671,10 @@ impl Console for Game {
     }
 
     fn reset(&mut self) -> bool {
+        #[cfg(feature = "ram8m")]
+        if self.system.ram_bytes() != self.ram_mode.bytes() {
+            self.system.set_ram_bytes(self.ram_mode.bytes());
+        }
         if let Some(exe) = self.exe_backup.as_deref() {
             let _ = self.system.load_psx_exe(exe);
         } else {
@@ -941,6 +984,10 @@ impl Console for Game {
                 self.deinterlacer.set_mode(mode);
                 self.system.set_force_progressive(mode.forces_progressive());
             }
+            #[cfg(feature = "ram8m")]
+            ps1_ram8m::SETTING_NAME => {
+                self.ram_mode = RamMode::from_index(usize::try_from(value).unwrap_or(0));
+            }
             _ => {}
         }
     }
@@ -973,7 +1020,7 @@ impl Console for Game {
     }
 
     fn memory(&self) -> &'static [Memory] {
-        &MEMORY
+        if self.system.ram_bytes() > MAIN_RAM_BYTES { &MEMORY_8M } else { &MEMORY }
     }
 
     fn read_memory(&mut self, region: usize, at: u64, into: &mut [u8]) -> Result<(), String> {
@@ -983,7 +1030,7 @@ impl Console for Game {
         let ram = self.system.ram();
         let start = usize::try_from(at).map_err(|_| "address out of range")?;
         let end = start.checked_add(into.len()).ok_or("address out of range")?;
-        let slice = ram.get(start..end).ok_or("read runs past 2 MiB Main RAM")?;
+        let slice = ram.get(start..end).ok_or("read runs past Main RAM")?;
         into.copy_from_slice(slice);
         Ok(())
     }
@@ -995,7 +1042,7 @@ impl Console for Game {
         let ram = self.system.ram_mut();
         let start = usize::try_from(at).map_err(|_| "address out of range")?;
         let end = start.checked_add(from.len()).ok_or("address out of range")?;
-        let slice = ram.get_mut(start..end).ok_or("write runs past 2 MiB Main RAM")?;
+        let slice = ram.get_mut(start..end).ok_or("write runs past Main RAM")?;
         slice.copy_from_slice(from);
         Ok(())
     }
@@ -1361,5 +1408,41 @@ mod tests {
             game.set(idx, choice);
             assert_eq!(game.system.render_config().color_precision, expected);
         }
+    }
+
+    #[cfg(feature = "ram8m")]
+    #[test]
+    fn ram8m_setting_defaults_to_stock_and_switches_at_reset() {
+        let ram_idx = setting_index(ps1_ram8m::SETTING_NAME).expect("ram_size setting");
+        assert!(SETTINGS[ram_idx].at_reset);
+        assert_eq!(SETTINGS[ram_idx].default, 0);
+
+        // Stock default: 2 MiB Main RAM.
+        let mut stock = Game::load_exe(&minimal_psx_exe(), &Start::for_tests(&default_values()))
+            .expect("loads stock");
+        assert_eq!(stock.system_ram().unwrap().len(), MAIN_RAM_BYTES);
+        assert_eq!(stock.memory()[0].size, MAIN_RAM_BYTES as u64);
+        assert!(!stock.about().1.contains("8 MiB RAM"));
+        assert!(stock.write_memory(0, 0x007F_FFFC, &[1, 2, 3, 4]).is_err());
+
+        // Expanded 8 MiB at boot.
+        let mut vals = default_values();
+        vals[ram_idx] = 1;
+        let mut expanded =
+            Game::load_exe(&minimal_psx_exe(), &Start::for_tests(&vals)).expect("loads 8 MiB");
+        assert_eq!(expanded.system_ram().unwrap().len(), EXPANDED_RAM_BYTES);
+        assert_eq!(expanded.memory()[0].size, EXPANDED_RAM_BYTES as u64);
+        assert!(expanded.about().1.contains("8 MiB RAM"));
+        expanded.write_memory(0, 0x007F_FFFC, &[0xDE, 0xAD, 0xBE, 0xEF]).expect("write top 8 MiB");
+        let mut buf = [0u8; 4];
+        expanded.read_memory(0, 0x007F_FFFC, &mut buf).expect("read top 8 MiB");
+        assert_eq!(buf, [0xDE, 0xAD, 0xBE, 0xEF]);
+
+        // Switching back to stock via set + reset shrinks to 2 MiB cleanly.
+        expanded.set(ram_idx, 0);
+        assert!(expanded.reset());
+        assert_eq!(expanded.system_ram().unwrap().len(), MAIN_RAM_BYTES);
+        assert_eq!(expanded.memory()[0].size, MAIN_RAM_BYTES as u64);
+        assert!(!expanded.about().1.contains("8 MiB RAM"));
     }
 }

@@ -1427,16 +1427,16 @@ impl Cpu {
             const EMPTY: Self = Self { d: DecodedInstr::NOP, mem_is_sp: false, mem_off: 0 };
         }
 
-        #[inline(always)]
-        fn canonical_data_phys(phys: u32) -> Option<(bool, u32)> {
+        let ram_mask = bus.ram_mask();
+        let canonical_data_phys = |phys: u32| -> Option<(bool, u32)> {
             if phys < 0x0080_0000 {
-                Some((false, phys & 0x001F_FFFF))
+                Some((false, phys & ram_mask))
             } else if (0x1F80_0000..0x1F80_0400).contains(&phys) {
                 Some((true, phys & 0x3FF))
             } else {
                 None
             }
-        }
+        };
 
         if *cycles < self.mult_div_ready_cycle {
             return;

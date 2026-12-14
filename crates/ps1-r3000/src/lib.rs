@@ -55,6 +55,13 @@ pub enum Exception {
 /// Implementations are passed generically (`&mut impl Bus`) so hot RAM/scratchpad
 /// paths inline directly into the CPU execution loop with no virtual dispatch.
 pub trait Bus {
+    /// Bitmask applied to Main RAM physical addresses (`0x001F_FFFF` for stock 2 MiB,
+    /// `0x007F_FFFF` for expanded 8 MiB).
+    #[inline(always)]
+    fn ram_mask(&self) -> u32 {
+        0x001F_FFFF
+    }
+
     /// Fetch a 32-bit instruction word from physical address `phys_addr` (4-byte aligned).
     fn fetch32(&mut self, phys_addr: u32) -> u32 {
         self.read32(phys_addr)
