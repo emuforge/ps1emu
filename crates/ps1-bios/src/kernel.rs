@@ -372,6 +372,10 @@ impl KernelState {
                 write_ram32(ram, addr + (i as u32) * 4, *w);
             }
         };
+        // Address 0 is not empty after a console has booted, and a game that tests memory
+        // through a pointer it has not set yet depends on that (`docs/hw/bios.md`, finding 11).
+        // What stands there is our own choice: a second copy of the exception jump.
+        emit_jump(ram, 0x8000_0000, 26, EXC_HANDLER_PC);
         emit_jump(ram, 0x8000_0080, 26, EXC_HANDLER_PC); // $k0 -> ROM exception handler
         emit_jump(ram, 0x8000_00A0, 8, A0_DISPATCH_PC); // $t0 -> A0 RAM-table dispatcher
         emit_jump(ram, 0x8000_00B0, 8, B0_DISPATCH_PC); // $t0 -> B0 RAM-table dispatcher

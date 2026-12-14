@@ -436,6 +436,18 @@ mod tests {
         assert_eq!(a0_entry0, rom::stub_addr(0, 0));
     }
 
+    /// A game that tests the halfword at address 0 through a pointer it has not set yet
+    /// must find it non-zero, as on a console, or it takes memory at 0 for a free buffer.
+    #[test]
+    fn ram_at_address_zero_is_not_empty_after_boot() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        host.ram[0..4].fill(0);
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+        assert_ne!(u16::from_le_bytes(host.ram[0..2].try_into().unwrap()), 0);
+        assert_ne!(u32::from_le_bytes(host.ram[0..4].try_into().unwrap()), 0);
+    }
+
     #[test]
     fn open_enable_deliver_and_test_event_roundtrip() {
         let mut bios = Bios::new();
