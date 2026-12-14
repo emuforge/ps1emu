@@ -111,6 +111,24 @@ impl DecodedInstr {
     /// Canonical decoded `NOP` (`0x0000_0000`).
     pub const NOP: Self = Self(0);
 
+    /// Flag stored in bit 31 (unused high bit of `rd` on `BEQ`/`BNE`) marking short
+    /// backward branches eligible for idle-loop fast-forwarding.
+    const IDLE_CANDIDATE_BIT: u64 = 1u64 << 31;
+
+    /// Returns `true` if this instruction is a short backward `BEQ`/`BNE` still
+    /// eligible for bit-exact idle-loop fast-forwarding.
+    #[inline(always)]
+    pub const fn is_idle_candidate(self) -> bool {
+        (self.0 & Self::IDLE_CANDIDATE_BIT) != 0
+    }
+
+    /// Permanently clear the idle-loop candidate flag on an L1-cached branch proven
+    /// not to be a wait loop, avoiding repeat checks with zero memory lookups.
+    #[inline(always)]
+    pub fn clear_idle_candidate(&mut self) {
+        self.0 &= !Self::IDLE_CANDIDATE_BIT;
+    }
+
     #[inline(always)]
     const fn pack(op: u8, rs: u8, rt: u8, rd: u8, imm: u32) -> Self {
         Self(
@@ -315,8 +333,16 @@ impl DecodedInstr {
             0x03 => Self::pack(op::JAL, 0, 0, 31, (opcode & 0x03FF_FFFF) << 2),
 
             // Conditional branches
-            0x04 => Self::pack(op::BEQ, rs, rt, 0, imm_sext << 2),
-            0x05 => Self::pack(op::BNE, rs, rt, 0, imm_sext << 2),
+            0x04 => {
+                let off = imm_sext << 2;
+                let flag = if off.wrapping_add(128) <= 124 { 0x80 } else { 0 };
+                Self::pack(op::BEQ, rs, rt, flag, off)
+            }
+            0x05 => {
+                let off = imm_sext << 2;
+                let flag = if off.wrapping_add(128) <= 124 { 0x80 } else { 0 };
+                Self::pack(op::BNE, rs, rt, flag, off)
+            }
             0x06 => Self::pack(op::BLEZ, rs, 0, 0, imm_sext << 2),
             0x07 => Self::pack(op::BGTZ, rs, 0, 0, imm_sext << 2),
 

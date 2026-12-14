@@ -241,6 +241,8 @@ pub struct Cpu {
     pub icache: ICache,
     /// Total elapsed CPU cycles since reset.
     pub cycles: u64,
+    /// Derived negative-cache hint: last taken backward branch PC proven not to be an idle loop.
+    pub(crate) last_non_idle_br_pc: u32,
 }
 
 forge_state::state_struct!(Cpu {
@@ -256,7 +258,7 @@ forge_state::state_struct!(Cpu {
     cop0,
     icache,
     cycles,
-});
+} skip { last_non_idle_br_pc });
 
 impl Default for Cpu {
     fn default() -> Self {
@@ -280,6 +282,7 @@ impl Cpu {
             cop0: Cop0::new(),
             icache: ICache::new(),
             cycles: 0,
+            last_non_idle_br_pc: 0,
         }
     }
 
@@ -297,6 +300,7 @@ impl Cpu {
         self.cop0 = Cop0::new();
         self.icache.reset();
         self.cycles = 0;
+        self.last_non_idle_br_pc = 0;
     }
 
     /// Jump directly to `pc` (clearing branch and load delay pipeline state).
@@ -1225,6 +1229,188 @@ mod tests {
             assert_eq!(bus_a.read32(0x0000), 0);
             assert_eq!(bus_a.mem, bus_b.mem);
             assert_cpus_bit_exact(&mut cpu_a, &mut cpu_b);
+        }
+    }
+
+    #[test]
+    fn idle_loop_fast_forward_matches_step_bit_for_bit() {
+        // 1. Pure RAM-polling loop (`lw $2, 4($4); nop; slt $2, $2, $5; bne $2, $0, -4; nop`),
+        //    tested across every remainder mod iteration cycles (9) plus a mid-wait RAM update.
+        {
+            let mut template = FlatBus::new(4096);
+            template.write_word(0x404, 10); // polled counter
+            template.write_word(0x100, 0x8C82_0004); // lw   $2, 4($4)
+            template.write_word(0x104, 0x0000_0000); // nop
+            template.write_word(0x108, 0x0045_102A); // slt  $2, $2, $5
+            template.write_word(0x10C, 0x1440_FFFC); // bne  $2, $0, -4 (-> 0x100)
+            template.write_word(0x110, 0x0000_0000); // nop
+            template.write_word(0x114, 0x3406_1234); // ori  $6, $0, 0x1234 (exit marker)
+
+            for horizon in [40u64, 41, 42, 43, 44, 45, 46, 47, 48, 250, 500] {
+                let mut bus_a = FlatBus::new(4096);
+                bus_a.mem = template.mem.clone();
+                let mut bus_b = FlatBus::new(4096);
+                bus_b.mem = template.mem.clone();
+
+                let mut cpu_a = Cpu::new();
+                let mut cpu_b = Cpu::new();
+                for cpu in [&mut cpu_a, &mut cpu_b] {
+                    cpu.cop0.sr = 0;
+                    cpu.icache.control = 1 << 11;
+                    cpu.regs[4] = 0x8000_0400;
+                    cpu.regs[5] = 15;
+                    cpu.set_pc(0x8000_0100);
+                }
+
+                cpu_a.run_until(&mut bus_a, horizon);
+                while cpu_b.cycles < horizon {
+                    cpu_b.step(&mut bus_b);
+                }
+                assert_cpus_bit_exact(&mut cpu_a, &mut cpu_b);
+
+                // Simulate an IRQ incrementing the polled counter while still < target:
+                // must NOT permanently disable skipping, and must remain bit-exact!
+                bus_a.write_word(0x404, 12);
+                bus_b.write_word(0x404, 12);
+                let horizon2 = horizon + 200;
+                cpu_a.run_until(&mut bus_a, horizon2);
+                while cpu_b.cycles < horizon2 {
+                    cpu_b.step(&mut bus_b);
+                }
+                assert_cpus_bit_exact(&mut cpu_a, &mut cpu_b);
+
+                // Now satisfy the wait condition and verify clean exit.
+                bus_a.write_word(0x404, 15);
+                bus_b.write_word(0x404, 15);
+                let horizon3 = horizon2 + 50;
+                cpu_a.run_until(&mut bus_a, horizon3);
+                while cpu_b.cycles < horizon3 {
+                    cpu_b.step(&mut bus_b);
+                }
+                assert_eq!(cpu_a.regs[6], 0x1234);
+                assert_cpus_bit_exact(&mut cpu_a, &mut cpu_b);
+            }
+        }
+
+        // 2. KSEG1 infinite spin (`beq $0, $0, -1; nop`).
+        {
+            let mut bus_a = FlatBus::new(4096);
+            bus_a.write_word(0x100, 0x1000_FFFF); // beq $0, $0, -1
+            bus_a.write_word(0x104, 0x0000_0000); // nop
+            let mut bus_b = FlatBus::new(4096);
+            bus_b.mem = bus_a.mem.clone();
+
+            for horizon in [25u64, 28, 32, 33, 500] {
+                let mut cpu_a = Cpu::new();
+                let mut cpu_b = Cpu::new();
+                for cpu in [&mut cpu_a, &mut cpu_b] {
+                    cpu.set_pc(0xA000_0100);
+                }
+                cpu_a.run_until(&mut bus_a, horizon);
+                while cpu_b.cycles < horizon {
+                    cpu_b.step(&mut bus_b);
+                }
+                assert_cpus_bit_exact(&mut cpu_a, &mut cpu_b);
+            }
+        }
+
+        // 3. Single-word linear-counter wait loop with forward skip branch (Sony PsyQ `VSync` shape):
+        //    verifies exact counter value, exact cycles, and exact timeout trigger at `counter == -1`.
+        {
+            let mut template = FlatBus::new(4096);
+            template.write_word(0x400, 10); // vsync counter (< target 20)
+            // Stack at 0x8000_0500, timeout word at 0x510.
+            // 0x100: addiu $3, $0, -1       (v1 = -1)
+            // 0x104: lw    $2, 0x10($29)    (load timeout)
+            // 0x108: nop
+            // 0x10C: addiu $2, $2, -1       (decrement timeout)
+            // 0x110: sw    $2, 0x10($29)    (store timeout)
+            // 0x114: lw    $2, 0x10($29)    (reload timeout)
+            // 0x118: nop
+            // 0x11C: bne   $2, $3, +3       (skip 2-word panic block -> 0x12C)
+            // 0x120: nop
+            // 0x124: ori   $7, $0, 0xDEAD   (timeout panic marker!)
+            // 0x128: beq   $0, $0, +5       (exit loop -> 0x140)
+            // 0x12C: lw    $2, 0($4)        (check_vsync: load vsync counter)
+            // 0x130: nop
+            // 0x134: slt   $2, $2, $5       (vsync < target)
+            // 0x138: bne   $2, $0, -15      (-> 0x100)
+            // 0x13C: nop
+            // 0x140: ori   $8, $0, 0xCAFE   (done)
+            template.write_word(0x100, 0x2403_FFFF);
+            template.write_word(0x104, 0x8FA2_0010);
+            template.write_word(0x108, 0x0000_0000);
+            template.write_word(0x10C, 0x2442_FFFF);
+            template.write_word(0x110, 0xAFA2_0010);
+            template.write_word(0x114, 0x8FA2_0010);
+            template.write_word(0x118, 0x0000_0000);
+            template.write_word(0x11C, 0x1443_0003);
+            template.write_word(0x120, 0x0000_0000);
+            template.write_word(0x124, 0x3407_DEAD);
+            template.write_word(0x128, 0x1000_0005);
+            template.write_word(0x12C, 0x8C82_0000);
+            template.write_word(0x130, 0x0000_0000);
+            template.write_word(0x134, 0x0045_102A);
+            template.write_word(0x138, 0x1440_FFF1);
+            template.write_word(0x13C, 0x0000_0000);
+            template.write_word(0x140, 0x3408_CAFE);
+
+            // (a) Large timeout (1000): skips cleanly up to horizon without triggering panic.
+            for horizon in [120u64, 121, 130, 145, 1000] {
+                let mut bus_a = FlatBus::new(4096);
+                bus_a.mem = template.mem.clone();
+                bus_a.write_word(0x510, 1000);
+                let mut bus_b = FlatBus::new(4096);
+                bus_b.mem = bus_a.mem.clone();
+
+                let mut cpu_a = Cpu::new();
+                let mut cpu_b = Cpu::new();
+                for cpu in [&mut cpu_a, &mut cpu_b] {
+                    cpu.cop0.sr = 0;
+                    cpu.icache.control = 1 << 11;
+                    cpu.regs[4] = 0x8000_0400;
+                    cpu.regs[5] = 20;
+                    cpu.regs[29] = 0x8000_0500;
+                    cpu.set_pc(0x8000_0100);
+                }
+                cpu_a.run_until(&mut bus_a, horizon);
+                while cpu_b.cycles < horizon {
+                    cpu_b.step(&mut bus_b);
+                }
+                assert_eq!(cpu_a.regs[7], 0);
+                assert_eq!(bus_a.mem, bus_b.mem);
+                assert_cpus_bit_exact(&mut cpu_a, &mut cpu_b);
+            }
+
+            // (b) Small timeout (4): must stop skipping right before `-1` and trigger panic
+            //     at the exact same cycle as `Cpu::step`.
+            {
+                let mut bus_a = FlatBus::new(4096);
+                bus_a.mem = template.mem.clone();
+                bus_a.write_word(0x510, 4);
+                let mut bus_b = FlatBus::new(4096);
+                bus_b.mem = bus_a.mem.clone();
+
+                let mut cpu_a = Cpu::new();
+                let mut cpu_b = Cpu::new();
+                for cpu in [&mut cpu_a, &mut cpu_b] {
+                    cpu.cop0.sr = 0;
+                    cpu.icache.control = 1 << 11;
+                    cpu.regs[4] = 0x8000_0400;
+                    cpu.regs[5] = 20;
+                    cpu.regs[29] = 0x8000_0500;
+                    cpu.set_pc(0x8000_0100);
+                }
+                cpu_a.run_until(&mut bus_a, 400);
+                while cpu_b.cycles < 400 {
+                    cpu_b.step(&mut bus_b);
+                }
+                assert_eq!(cpu_a.regs[7], 0xDEAD);
+                assert_eq!(cpu_a.regs[8], 0xCAFE);
+                assert_eq!(bus_a.read32(0x510), 0xFFFF_FFFF);
+                assert_eq!(bus_a.mem, bus_b.mem);
+                assert_cpus_bit_exact(&mut cpu_a, &mut cpu_b);
+            }
         }
     }
 }

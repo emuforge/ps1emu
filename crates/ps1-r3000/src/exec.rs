@@ -166,6 +166,7 @@ impl Cpu {
                             (d, [d; 4], 0xFFFF_FFFF)
                         } else {
                             let (d, cost) = self.icache.refill_decoded(phys_pc, bus);
+                            self.last_non_idle_br_pc = 0;
                             if phys_pc >= 0x1F80_1000
                                 && !(0x1FC0_0000..0x1FC8_0000).contains(&phys_pc)
                             {
@@ -333,14 +334,14 @@ impl Cpu {
         let mut pc = self.pc;
         let mut next_pc = self.next_pc;
         let mut cycles = self.cycles.wrapping_add(u64::from(fetch_cycles));
-        let mut limit = u64::MAX;
+        let mut limit = 0u64;
         let mut load_delay = pack_load_delay(self.load_delay.0, self.load_delay.1);
         let init_delay = u32::from(in_delay) | (u32::from(was_taken) << 1);
         let mut flags = self.rebuild_flags(init_delay, false, false);
 
         self.exec_decoded::<B, false>(
             bus,
-            u64::MAX,
+            0,
             instr,
             cur_pc,
             &mut pc,
@@ -657,7 +658,19 @@ impl Cpu {
                 let taken = self.regs[instr.rs()] == self.regs[instr.rt()];
                 *flags |= FLAG_IN_DELAY | (u32::from(taken) << 1);
                 if taken {
-                    *next_pc = (*pc).wrapping_add(instr.imm());
+                    let target = (*pc).wrapping_add(instr.imm());
+                    *next_pc = target;
+                    if !FLAT_TEST
+                        && instr.is_idle_candidate()
+                        && prev_delay == 0
+                        && cur_pc != self.last_non_idle_br_pc
+                        && (*flags & FLAG_SLOW) == 0
+                        && (*cycles).wrapping_add(16) < *limit
+                    {
+                        commit_pending_now!();
+                        self.try_skip_idle_loop(bus, cur_pc, target, cycles, *limit);
+                        return;
+                    }
                 }
                 StepWrite::None
             }
@@ -665,7 +678,19 @@ impl Cpu {
                 let taken = self.regs[instr.rs()] != self.regs[instr.rt()];
                 *flags |= FLAG_IN_DELAY | (u32::from(taken) << 1);
                 if taken {
-                    *next_pc = (*pc).wrapping_add(instr.imm());
+                    let target = (*pc).wrapping_add(instr.imm());
+                    *next_pc = target;
+                    if !FLAT_TEST
+                        && instr.is_idle_candidate()
+                        && prev_delay == 0
+                        && cur_pc != self.last_non_idle_br_pc
+                        && (*flags & FLAG_SLOW) == 0
+                        && (*cycles).wrapping_add(16) < *limit
+                    {
+                        commit_pending_now!();
+                        self.try_skip_idle_loop(bus, cur_pc, target, cycles, *limit);
+                        return;
+                    }
                 }
                 StepWrite::None
             }
@@ -1343,6 +1368,903 @@ impl Cpu {
                 }
                 if dst != 0 {
                     *load_delay = pack_load_delay(dst, val);
+                }
+            }
+        }
+    }
+
+    /// Attempt bit-exact cycle fast-forwarding on a tight taken backward `BEQ`/`BNE` wait loop.
+    ///
+    /// Proves by 1-iteration dry-run fixed-point simulation that every instruction in
+    /// `[target..=br_pc + 4]` is L1-cached (or KSEG1 `beq/j; nop`), side-effect-free, and
+    /// leaves `self.regs` and `load_delay` bit-for-bit identical while still taking the branch.
+    /// Caches statically non-idle branches in `self.last_non_idle_br_pc` so compute loops
+    /// incur zero repeat analysis overhead.
+    /// Mark `br_pc` as a non-idle branch so hot compute loops do not re-enter
+    /// `try_skip_idle_loop`. Clearing the L1 candidate bit eliminates even memory loads
+    /// on multi-line loops, while `last_non_idle_br_pc` guards single-line loops whose
+    /// decoded line is still pinned in local registers.
+    #[inline]
+    fn mark_non_idle_branch(&mut self, br_pc: u32, clear_l1: bool) {
+        self.last_non_idle_br_pc = br_pc;
+        if clear_l1 && br_pc < 0xA000_0000 {
+            let phys = br_pc & 0x7FFF_FFFF;
+            let line = &mut self.icache.lines[((phys >> 4) & 0xFF) as usize];
+            let wi = ((phys >> 2) & 3) as usize;
+            if line.tag == (phys & 0xFFFF_F000) && (line.valid & (1u8 << wi)) != 0 {
+                line.decoded[wi].clear_idle_candidate();
+            }
+        }
+    }
+
+    /// Bit-exact idle-loop fast-forwarding for short backward `BEQ`/`BNE` wait loops.
+    ///
+    /// Supports two mathematically proven wait-loop classes with zero approximations:
+    /// 1. **Pure polling loops** (0 stores, optional forward internal branches): dry-runs
+    ///    one full iteration `[delay_pc, target..=br_pc]` on a local register copy; if all
+    ///    registers and load-delay slots return to their exact starting state and `br_pc`
+    ///    remains taken, skips `floor((limit - cycles - 1) / iter_cycles)` whole iterations.
+    /// 2. **Single-word linear-counter wait loops** (such as Sony PsyQ `VSync()`): exactly
+    ///    one aligned `SW` to RAM or scratchpad advancing a word by `+1` or `-1` per
+    ///    iteration, proven via affine taint tracking to leave every final register
+    ///    invariant and keep every branch outcome identical for `max_safe_skips` iterations.
+    ///    Advances `*cycles` by `skips * iter_cycles` and updates the single counter word
+    ///    by `skips * delta`.
+    #[cold]
+    #[inline(never)]
+    fn try_skip_idle_loop<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        br_pc: u32,
+        target: u32,
+        cycles: &mut u64,
+        limit: u64,
+    ) {
+        #[derive(Clone, Copy)]
+        struct TraceStep {
+            d: DecodedInstr,
+            mem_is_sp: bool,
+            mem_off: u32,
+        }
+        impl TraceStep {
+            const EMPTY: Self = Self { d: DecodedInstr::NOP, mem_is_sp: false, mem_off: 0 };
+        }
+
+        #[inline(always)]
+        fn canonical_data_phys(phys: u32) -> Option<(bool, u32)> {
+            if phys < 0x0080_0000 {
+                Some((false, phys & 0x001F_FFFF))
+            } else if (0x1F80_0000..0x1F80_0400).contains(&phys) {
+                Some((true, phys & 0x3FF))
+            } else {
+                None
+            }
+        }
+
+        if *cycles < self.mult_div_ready_cycle {
+            return;
+        }
+        let delay_pc = br_pc.wrapping_add(4);
+
+        // Fast KSEG1 pure infinite spin (`IDLE_LOOP_PC`: `beq $r,$r,-1; nop`).
+        if br_pc >= 0xA000_0000 {
+            if br_pc < 0xC000_0000 && target == br_pc {
+                let br_phys = br_pc & 0x1FFF_FFFF;
+                let delay_phys = delay_pc & 0x1FFF_FFFF;
+                let br_ok = br_phys < 0x0080_0000 || (0x1FC0_0000..0x1FC8_0000).contains(&br_phys);
+                let delay_ok =
+                    delay_phys < 0x0080_0000 || (0x1FC0_0000..0x1FC8_0000).contains(&delay_phys);
+                if br_ok && delay_ok {
+                    let delay_d = self.icache.fetch_uncached_decoded(delay_phys, bus);
+                    if delay_d.op() == op::NOP {
+                        let rem = limit - *cycles;
+                        if rem > 8 {
+                            let skips = (rem - 1) / 8;
+                            *cycles = (*cycles).wrapping_add(skips * 8);
+                        }
+                        return;
+                    }
+                }
+            }
+            self.last_non_idle_br_pc = br_pc;
+            return;
+        }
+
+        if target >= 0xA000_0000 || delay_pc >= 0xA000_0000 || target > br_pc {
+            self.mark_non_idle_branch(br_pc, true);
+            return;
+        }
+
+        // Pass 1: dry-run 1 full iteration along `[delay_pc, target..=br_pc]` from L1 I-cache.
+        let mut trace = [TraceStep::EMPTY; 32];
+        let mut trace_len: usize = 0;
+        let mut sim_regs = self.regs;
+        let mut sim_ld: u64 = 0;
+        let mut sim_pc = delay_pc;
+        let mut sim_next_pc = target;
+        let mut sim_in_delay = true;
+        let mut iter_cycles: u64 = 0;
+
+        let mut sw_count: u8 = 0;
+        let mut sw_phys: u32 = 0;
+        let mut sw_is_sp = false;
+        let mut sw_off: u32 = 0;
+        let mut sw_old_val: u32 = 0;
+        let mut sw_new_val: u32 = 0;
+
+        for (step, slot) in trace.iter_mut().enumerate() {
+            let cur = sim_pc;
+            if cur >= 0xA000_0000 {
+                self.mark_non_idle_branch(br_pc, true);
+                return;
+            }
+            let phys_pc = cur & 0x7FFF_FFFF;
+            let line = &self.icache.lines[((phys_pc >> 4) & 0xFF) as usize];
+            let wi = ((phys_pc >> 2) & 3) as usize;
+            if line.tag != (phys_pc & 0xFFFF_F000) || (line.valid & (1u8 << wi)) == 0 {
+                // Instruction not yet resident in L1: do not negative-cache, retry next trip.
+                return;
+            }
+            let d = line.decoded[wi];
+
+            let is_back_br = cur == br_pc;
+            let was_in_delay = sim_in_delay;
+            sim_pc = sim_next_pc;
+            sim_next_pc = sim_next_pc.wrapping_add(4);
+            sim_in_delay = false;
+            iter_cycles += 1;
+
+            let pending = sim_ld;
+            sim_ld = 0;
+            let mut write_reg: u8 = 0;
+            let mut write_val: u32 = 0;
+            let mut next_ld: u64 = 0;
+            let mut mem_is_sp = false;
+            let mut mem_off: u32 = 0;
+
+            match d.op() {
+                op::NOP => {}
+                op::LUI => {
+                    write_reg = d.rt_u8();
+                    write_val = d.imm();
+                }
+                op::ADDIU => {
+                    write_reg = d.rt_u8();
+                    write_val = sim_regs[d.rs()].wrapping_add(d.imm());
+                }
+                op::ANDI => {
+                    write_reg = d.rt_u8();
+                    write_val = sim_regs[d.rs()] & d.imm();
+                }
+                op::ORI => {
+                    write_reg = d.rt_u8();
+                    write_val = sim_regs[d.rs()] | d.imm();
+                }
+                op::XORI => {
+                    write_reg = d.rt_u8();
+                    write_val = sim_regs[d.rs()] ^ d.imm();
+                }
+                op::SLTI => {
+                    write_reg = d.rt_u8();
+                    write_val = u32::from((sim_regs[d.rs()] as i32) < (d.imm() as i32));
+                }
+                op::SLTIU => {
+                    write_reg = d.rt_u8();
+                    write_val = u32::from(sim_regs[d.rs()] < d.imm());
+                }
+                op::ADDU => {
+                    write_reg = d.rd_u8();
+                    write_val = sim_regs[d.rs()].wrapping_add(sim_regs[d.rt()]);
+                }
+                op::SUBU => {
+                    write_reg = d.rd_u8();
+                    write_val = sim_regs[d.rs()].wrapping_sub(sim_regs[d.rt()]);
+                }
+                op::AND => {
+                    write_reg = d.rd_u8();
+                    write_val = sim_regs[d.rs()] & sim_regs[d.rt()];
+                }
+                op::OR => {
+                    write_reg = d.rd_u8();
+                    write_val = sim_regs[d.rs()] | sim_regs[d.rt()];
+                }
+                op::XOR => {
+                    write_reg = d.rd_u8();
+                    write_val = sim_regs[d.rs()] ^ sim_regs[d.rt()];
+                }
+                op::NOR => {
+                    write_reg = d.rd_u8();
+                    write_val = !(sim_regs[d.rs()] | sim_regs[d.rt()]);
+                }
+                op::SLT => {
+                    write_reg = d.rd_u8();
+                    write_val = u32::from((sim_regs[d.rs()] as i32) < (sim_regs[d.rt()] as i32));
+                }
+                op::SLTU => {
+                    write_reg = d.rd_u8();
+                    write_val = u32::from(sim_regs[d.rs()] < sim_regs[d.rt()]);
+                }
+                op::SLL => {
+                    write_reg = d.rd_u8();
+                    write_val = sim_regs[d.rt()] << d.shamt();
+                }
+                op::SRL => {
+                    write_reg = d.rd_u8();
+                    write_val = sim_regs[d.rt()] >> d.shamt();
+                }
+                op::SRA => {
+                    write_reg = d.rd_u8();
+                    write_val = ((sim_regs[d.rt()] as i32) >> d.shamt()) as u32;
+                }
+                op::SLLV => {
+                    write_reg = d.rd_u8();
+                    write_val = sim_regs[d.rt()] << (sim_regs[d.rs()] & 31);
+                }
+                op::SRLV => {
+                    write_reg = d.rd_u8();
+                    write_val = sim_regs[d.rt()] >> (sim_regs[d.rs()] & 31);
+                }
+                op::SRAV => {
+                    write_reg = d.rd_u8();
+                    write_val = ((sim_regs[d.rt()] as i32) >> (sim_regs[d.rs()] & 31)) as u32;
+                }
+                op::LB | op::LBU => {
+                    let vaddr = sim_regs[d.rs()].wrapping_add(d.imm());
+                    let phys = virt_to_phys(vaddr);
+                    let Some((is_sp, off)) = canonical_data_phys(phys) else {
+                        self.mark_non_idle_branch(br_pc, false);
+                        return;
+                    };
+                    if sw_count != 0 && is_sp == sw_is_sp && off >= sw_off && off < sw_off + 4 {
+                        self.mark_non_idle_branch(br_pc, true);
+                        return;
+                    }
+                    mem_is_sp = is_sp;
+                    mem_off = off;
+                    let byte = if is_sp {
+                        bus.scratchpad_read8(phys)
+                    } else {
+                        iter_cycles += 4;
+                        bus.ram_read8(phys)
+                    };
+                    let val =
+                        if d.op() == op::LB { byte as i8 as i32 as u32 } else { u32::from(byte) };
+                    next_ld = pack_load_delay(d.rt_u8(), val);
+                }
+                op::LH | op::LHU => {
+                    let vaddr = sim_regs[d.rs()].wrapping_add(d.imm());
+                    if (vaddr & 1) != 0 {
+                        return;
+                    }
+                    let phys = virt_to_phys(vaddr);
+                    let Some((is_sp, off)) = canonical_data_phys(phys) else {
+                        self.mark_non_idle_branch(br_pc, false);
+                        return;
+                    };
+                    if sw_count != 0 && is_sp == sw_is_sp && !(off + 2 <= sw_off || off >= sw_off + 4)
+                    {
+                        self.mark_non_idle_branch(br_pc, true);
+                        return;
+                    }
+                    mem_is_sp = is_sp;
+                    mem_off = off;
+                    let hw = if is_sp {
+                        bus.scratchpad_read16(phys)
+                    } else {
+                        iter_cycles += 4;
+                        bus.ram_read16(phys)
+                    };
+                    let val =
+                        if d.op() == op::LH { hw as i16 as i32 as u32 } else { u32::from(hw) };
+                    next_ld = pack_load_delay(d.rt_u8(), val);
+                }
+                op::LW => {
+                    let vaddr = sim_regs[d.rs()].wrapping_add(d.imm());
+                    if (vaddr & 3) != 0 {
+                        return;
+                    }
+                    let phys = virt_to_phys(vaddr);
+                    let Some((is_sp, off)) = canonical_data_phys(phys) else {
+                        self.mark_non_idle_branch(br_pc, false);
+                        return;
+                    };
+                    mem_is_sp = is_sp;
+                    mem_off = off;
+                    let w = if sw_count != 0 && is_sp == sw_is_sp && off == sw_off {
+                        if !is_sp {
+                            iter_cycles += 4;
+                        }
+                        sw_new_val
+                    } else if sw_count != 0
+                        && is_sp == sw_is_sp
+                        && !(off + 4 <= sw_off || off >= sw_off + 4)
+                    {
+                        self.mark_non_idle_branch(br_pc, true);
+                        return;
+                    } else if is_sp {
+                        bus.scratchpad_read32(phys)
+                    } else {
+                        iter_cycles += 4;
+                        bus.ram_read32(phys)
+                    };
+                    next_ld = pack_load_delay(d.rt_u8(), w);
+                }
+                op::SW => {
+                    if sw_count != 0 {
+                        self.mark_non_idle_branch(br_pc, true);
+                        return;
+                    }
+                    let vaddr = sim_regs[d.rs()].wrapping_add(d.imm());
+                    if (vaddr & 3) != 0 {
+                        return;
+                    }
+                    let phys = virt_to_phys(vaddr);
+                    let Some((is_sp, off)) = canonical_data_phys(phys) else {
+                        self.mark_non_idle_branch(br_pc, false);
+                        return;
+                    };
+                    sw_count = 1;
+                    sw_phys = phys;
+                    sw_is_sp = is_sp;
+                    sw_off = off;
+                    sw_new_val = sim_regs[d.rt()];
+                    sw_old_val = if is_sp {
+                        bus.scratchpad_read32(phys)
+                    } else {
+                        bus.ram_read32(phys)
+                    };
+                    mem_is_sp = is_sp;
+                    mem_off = off;
+                }
+                op::BEQ | op::BNE | op::BLEZ | op::BGTZ | op::BLTZ | op::BGEZ => {
+                    if was_in_delay {
+                        self.mark_non_idle_branch(br_pc, true);
+                        return;
+                    }
+                    let taken = match d.op() {
+                        op::BEQ => sim_regs[d.rs()] == sim_regs[d.rt()],
+                        op::BNE => sim_regs[d.rs()] != sim_regs[d.rt()],
+                        op::BLEZ => (sim_regs[d.rs()] as i32) <= 0,
+                        op::BGTZ => (sim_regs[d.rs()] as i32) > 0,
+                        op::BLTZ => (sim_regs[d.rs()] as i32) < 0,
+                        op::BGEZ => (sim_regs[d.rs()] as i32) >= 0,
+                        _ => false,
+                    };
+                    if is_back_br {
+                        if !taken || !matches!(d.op(), op::BEQ | op::BNE) {
+                            return;
+                        }
+                        if pending != 0 {
+                            sim_regs[((pending >> 32) as usize) & 31] = pending as u32;
+                        }
+                        *slot = TraceStep { d, mem_is_sp: false, mem_off: 0 };
+                        trace_len = step + 1;
+                        break;
+                    }
+                    if taken {
+                        let br_target = sim_pc.wrapping_add(d.imm());
+                        if br_target <= cur.wrapping_add(4) || br_target > br_pc {
+                            self.mark_non_idle_branch(br_pc, true);
+                            return;
+                        }
+                        sim_next_pc = br_target;
+                    }
+                    sim_in_delay = true;
+                }
+                _ => {
+                    self.mark_non_idle_branch(br_pc, true);
+                    return;
+                }
+            }
+
+            if is_back_br {
+                // `br_pc` was not a branch instruction (should be unreachable).
+                self.mark_non_idle_branch(br_pc, true);
+                return;
+            }
+
+            if write_reg != 0 {
+                if pending != 0 && ((pending >> 32) as u8) != write_reg {
+                    sim_regs[((pending >> 32) as usize) & 31] = pending as u32;
+                }
+                sim_regs[(write_reg as usize) & 31] = write_val;
+            } else if next_ld != 0 {
+                let dst = (next_ld >> 32) as u8;
+                if pending != 0 && ((pending >> 32) as u8) != dst {
+                    sim_regs[((pending >> 32) as usize) & 31] = pending as u32;
+                }
+                sim_ld = next_ld;
+            } else if pending != 0 {
+                sim_regs[((pending >> 32) as usize) & 31] = pending as u32;
+            }
+
+            *slot = TraceStep { d, mem_is_sp, mem_off };
+            if sim_pc < target || sim_pc > br_pc {
+                self.mark_non_idle_branch(br_pc, true);
+                return;
+            }
+        }
+
+        if trace_len == 0 {
+            self.mark_non_idle_branch(br_pc, true);
+            return;
+        }
+
+        if sim_ld != 0 || sim_regs != self.regs {
+            // Distinguish a transient 1-iteration state change (e.g. an IRQ updated a
+            // polled RAM counter right between `lw` and `bne`) from a true register-
+            // mutating compute loop by checking if a 2nd iteration stabilizes.
+            if sw_count == 0 {
+                let mut sim2_regs = sim_regs;
+                let mut sim2_ld = sim_ld;
+                let mut stabilized = true;
+                for &step in &trace[..trace_len] {
+                    let d = step.d;
+                    let pending = sim2_ld;
+                    sim2_ld = 0;
+                    let mut write_reg: u8 = 0;
+                    let mut write_val: u32 = 0;
+                    let mut next_ld: u64 = 0;
+                    match d.op() {
+                        op::NOP => {}
+                        op::LUI => {
+                            write_reg = d.rt_u8();
+                            write_val = d.imm();
+                        }
+                        op::ADDIU => {
+                            write_reg = d.rt_u8();
+                            write_val = sim2_regs[d.rs()].wrapping_add(d.imm());
+                        }
+                        op::ANDI => {
+                            write_reg = d.rt_u8();
+                            write_val = sim2_regs[d.rs()] & d.imm();
+                        }
+                        op::ORI => {
+                            write_reg = d.rt_u8();
+                            write_val = sim2_regs[d.rs()] | d.imm();
+                        }
+                        op::XORI => {
+                            write_reg = d.rt_u8();
+                            write_val = sim2_regs[d.rs()] ^ d.imm();
+                        }
+                        op::SLTI => {
+                            write_reg = d.rt_u8();
+                            write_val = u32::from((sim2_regs[d.rs()] as i32) < (d.imm() as i32));
+                        }
+                        op::SLTIU => {
+                            write_reg = d.rt_u8();
+                            write_val = u32::from(sim2_regs[d.rs()] < d.imm());
+                        }
+                        op::ADDU => {
+                            write_reg = d.rd_u8();
+                            write_val = sim2_regs[d.rs()].wrapping_add(sim2_regs[d.rt()]);
+                        }
+                        op::SUBU => {
+                            write_reg = d.rd_u8();
+                            write_val = sim2_regs[d.rs()].wrapping_sub(sim2_regs[d.rt()]);
+                        }
+                        op::AND => {
+                            write_reg = d.rd_u8();
+                            write_val = sim2_regs[d.rs()] & sim2_regs[d.rt()];
+                        }
+                        op::OR => {
+                            write_reg = d.rd_u8();
+                            write_val = sim2_regs[d.rs()] | sim2_regs[d.rt()];
+                        }
+                        op::XOR => {
+                            write_reg = d.rd_u8();
+                            write_val = sim2_regs[d.rs()] ^ sim2_regs[d.rt()];
+                        }
+                        op::NOR => {
+                            write_reg = d.rd_u8();
+                            write_val = !(sim2_regs[d.rs()] | sim2_regs[d.rt()]);
+                        }
+                        op::SLT => {
+                            write_reg = d.rd_u8();
+                            write_val = u32::from(
+                                (sim2_regs[d.rs()] as i32) < (sim2_regs[d.rt()] as i32),
+                            );
+                        }
+                        op::SLTU => {
+                            write_reg = d.rd_u8();
+                            write_val = u32::from(sim2_regs[d.rs()] < sim2_regs[d.rt()]);
+                        }
+                        op::SLL => {
+                            write_reg = d.rd_u8();
+                            write_val = sim2_regs[d.rt()] << d.shamt();
+                        }
+                        op::SRL => {
+                            write_reg = d.rd_u8();
+                            write_val = sim2_regs[d.rt()] >> d.shamt();
+                        }
+                        op::SRA => {
+                            write_reg = d.rd_u8();
+                            write_val = ((sim2_regs[d.rt()] as i32) >> d.shamt()) as u32;
+                        }
+                        op::SLLV => {
+                            write_reg = d.rd_u8();
+                            write_val = sim2_regs[d.rt()] << (sim2_regs[d.rs()] & 31);
+                        }
+                        op::SRLV => {
+                            write_reg = d.rd_u8();
+                            write_val = sim2_regs[d.rt()] >> (sim2_regs[d.rs()] & 31);
+                        }
+                        op::SRAV => {
+                            write_reg = d.rd_u8();
+                            write_val =
+                                ((sim2_regs[d.rt()] as i32) >> (sim2_regs[d.rs()] & 31)) as u32;
+                        }
+                        op::LB | op::LBU | op::LH | op::LHU | op::LW => {
+                            let vaddr = sim2_regs[d.rs()].wrapping_add(d.imm());
+                            let phys = virt_to_phys(vaddr);
+                            let Some((is_sp, _)) = canonical_data_phys(phys) else {
+                                stabilized = false;
+                                break;
+                            };
+                            let val = match d.op() {
+                                op::LB | op::LBU => {
+                                    let b = if is_sp {
+                                        bus.scratchpad_read8(phys)
+                                    } else {
+                                        bus.ram_read8(phys)
+                                    };
+                                    if d.op() == op::LB {
+                                        b as i8 as i32 as u32
+                                    } else {
+                                        u32::from(b)
+                                    }
+                                }
+                                op::LH | op::LHU => {
+                                    if (vaddr & 1) != 0 {
+                                        stabilized = false;
+                                        break;
+                                    }
+                                    let h = if is_sp {
+                                        bus.scratchpad_read16(phys)
+                                    } else {
+                                        bus.ram_read16(phys)
+                                    };
+                                    if d.op() == op::LH {
+                                        h as i16 as i32 as u32
+                                    } else {
+                                        u32::from(h)
+                                    }
+                                }
+                                _ => {
+                                    if (vaddr & 3) != 0 {
+                                        stabilized = false;
+                                        break;
+                                    }
+                                    if is_sp {
+                                        bus.scratchpad_read32(phys)
+                                    } else {
+                                        bus.ram_read32(phys)
+                                    }
+                                }
+                            };
+                            next_ld = pack_load_delay(d.rt_u8(), val);
+                        }
+                        op::BEQ | op::BNE | op::BLEZ | op::BGTZ | op::BLTZ | op::BGEZ => {}
+                        _ => {
+                            stabilized = false;
+                            break;
+                        }
+                    }
+                    if write_reg != 0 {
+                        if pending != 0 && ((pending >> 32) as u8) != write_reg {
+                            sim2_regs[((pending >> 32) as usize) & 31] = pending as u32;
+                        }
+                        sim2_regs[(write_reg as usize) & 31] = write_val;
+                    } else if next_ld != 0 {
+                        let dst = (next_ld >> 32) as u8;
+                        if pending != 0 && ((pending >> 32) as u8) != dst {
+                            sim2_regs[((pending >> 32) as usize) & 31] = pending as u32;
+                        }
+                        sim2_ld = next_ld;
+                    } else if pending != 0 {
+                        sim2_regs[((pending >> 32) as usize) & 31] = pending as u32;
+                    }
+                }
+                if stabilized && sim2_ld == 0 && sim2_regs == sim_regs {
+                    // Transient 1-trip state (e.g. IRQ updated polled value): let 1 real
+                    // iteration update `self.regs`, then skip on the next trip.
+                    return;
+                }
+            }
+            let delay_op = trace[0].d.op();
+            let clear_l1 = delay_op == op::NOP
+                || (delay_op == op::ADDIU && trace[0].d.rs() == trace[0].d.rt());
+            self.mark_non_idle_branch(br_pc, clear_l1);
+            return;
+        }
+
+        // Case 1: Pure polling loop (no memory change).
+        if sw_count == 0 || sw_new_val == sw_old_val {
+            let rem = limit - *cycles;
+            if rem > iter_cycles {
+                let skips = (rem - 1) / iter_cycles;
+                *cycles = (*cycles).wrapping_add(skips * iter_cycles);
+            }
+            return;
+        }
+
+        // Case 2: Single-word linear-counter wait loop (e.g. Sony PsyQ `VSync()`).
+        let delta = sw_new_val.wrapping_sub(sw_old_val);
+        if delta != 0xFFFF_FFFF && delta != 1 {
+            self.mark_non_idle_branch(br_pc, true);
+            return;
+        }
+
+        // Pass 2: Affine taint proof over `trace[..trace_len]`.
+        // A bit `r` in `tainted` proves `reg[r](k) == reg[r](0) + k * delta` on iteration `k`.
+        let mut t_regs = self.regs;
+        let mut t_ld: u64 = 0;
+        let mut tainted: u32 = 0;
+        let mut ld_tainted = false;
+        let mut seen_sw = false;
+        let mut max_safe_skips: u64 = u64::MAX;
+
+        for &step in &trace[..trace_len] {
+            let d = step.d;
+            let pending = t_ld;
+            let pending_tainted = ld_tainted;
+            t_ld = 0;
+            ld_tainted = false;
+            let mut write_reg: u8 = 0;
+            let mut write_val: u32 = 0;
+            let mut write_tainted = false;
+            let mut next_ld: u64 = 0;
+            let mut next_ld_tainted = false;
+
+            let rs_t = (tainted & (1u32 << d.rs())) != 0;
+            let rt_t = (tainted & (1u32 << d.rt())) != 0;
+
+            match d.op() {
+                op::NOP => {}
+                op::LUI => {
+                    write_reg = d.rt_u8();
+                    write_val = d.imm();
+                }
+                op::ADDIU => {
+                    write_reg = d.rt_u8();
+                    write_val = t_regs[d.rs()].wrapping_add(d.imm());
+                    write_tainted = rs_t;
+                }
+                op::ADDU => {
+                    if rs_t && rt_t {
+                        self.mark_non_idle_branch(br_pc, true);
+                        return;
+                    }
+                    write_reg = d.rd_u8();
+                    write_val = t_regs[d.rs()].wrapping_add(t_regs[d.rt()]);
+                    write_tainted = rs_t || rt_t;
+                }
+                op::SUBU => {
+                    if rt_t {
+                        self.mark_non_idle_branch(br_pc, true);
+                        return;
+                    }
+                    write_reg = d.rd_u8();
+                    write_val = t_regs[d.rs()].wrapping_sub(t_regs[d.rt()]);
+                    write_tainted = rs_t;
+                }
+                op::ANDI | op::ORI | op::XORI | op::SLTI | op::SLTIU => {
+                    if rs_t {
+                        self.mark_non_idle_branch(br_pc, true);
+                        return;
+                    }
+                    write_reg = d.rt_u8();
+                    write_val = match d.op() {
+                        op::ANDI => t_regs[d.rs()] & d.imm(),
+                        op::ORI => t_regs[d.rs()] | d.imm(),
+                        op::XORI => t_regs[d.rs()] ^ d.imm(),
+                        op::SLTI => u32::from((t_regs[d.rs()] as i32) < (d.imm() as i32)),
+                        op::SLTIU => u32::from(t_regs[d.rs()] < d.imm()),
+                        _ => 0,
+                    };
+                }
+                op::AND | op::OR | op::XOR | op::NOR | op::SLT | op::SLTU | op::SLLV
+                | op::SRLV | op::SRAV => {
+                    if rs_t || rt_t {
+                        self.mark_non_idle_branch(br_pc, true);
+                        return;
+                    }
+                    write_reg = d.rd_u8();
+                    write_val = match d.op() {
+                        op::AND => t_regs[d.rs()] & t_regs[d.rt()],
+                        op::OR => t_regs[d.rs()] | t_regs[d.rt()],
+                        op::XOR => t_regs[d.rs()] ^ t_regs[d.rt()],
+                        op::NOR => !(t_regs[d.rs()] | t_regs[d.rt()]),
+                        op::SLT => u32::from((t_regs[d.rs()] as i32) < (t_regs[d.rt()] as i32)),
+                        op::SLTU => u32::from(t_regs[d.rs()] < t_regs[d.rt()]),
+                        op::SLLV => t_regs[d.rt()] << (t_regs[d.rs()] & 31),
+                        op::SRLV => t_regs[d.rt()] >> (t_regs[d.rs()] & 31),
+                        op::SRAV => ((t_regs[d.rt()] as i32) >> (t_regs[d.rs()] & 31)) as u32,
+                        _ => 0,
+                    };
+                }
+                op::SLL | op::SRL | op::SRA => {
+                    if rt_t {
+                        self.mark_non_idle_branch(br_pc, true);
+                        return;
+                    }
+                    write_reg = d.rd_u8();
+                    write_val = match d.op() {
+                        op::SLL => t_regs[d.rt()] << d.shamt(),
+                        op::SRL => t_regs[d.rt()] >> d.shamt(),
+                        op::SRA => ((t_regs[d.rt()] as i32) >> d.shamt()) as u32,
+                        _ => 0,
+                    };
+                }
+                op::LB | op::LBU => {
+                    if rs_t
+                        || (step.mem_is_sp == sw_is_sp
+                            && step.mem_off >= sw_off
+                            && step.mem_off < sw_off + 4)
+                    {
+                        self.mark_non_idle_branch(br_pc, true);
+                        return;
+                    }
+                    let phys = if step.mem_is_sp { 0x1F80_0000 | step.mem_off } else { step.mem_off };
+                    let byte = if step.mem_is_sp {
+                        bus.scratchpad_read8(phys)
+                    } else {
+                        bus.ram_read8(phys)
+                    };
+                    let val =
+                        if d.op() == op::LB { byte as i8 as i32 as u32 } else { u32::from(byte) };
+                    next_ld = pack_load_delay(d.rt_u8(), val);
+                }
+                op::LH | op::LHU => {
+                    if rs_t
+                        || (step.mem_is_sp == sw_is_sp
+                            && !(step.mem_off + 2 <= sw_off || step.mem_off >= sw_off + 4))
+                    {
+                        self.mark_non_idle_branch(br_pc, true);
+                        return;
+                    }
+                    let phys = if step.mem_is_sp { 0x1F80_0000 | step.mem_off } else { step.mem_off };
+                    let hw = if step.mem_is_sp {
+                        bus.scratchpad_read16(phys)
+                    } else {
+                        bus.ram_read16(phys)
+                    };
+                    let val =
+                        if d.op() == op::LH { hw as i16 as i32 as u32 } else { u32::from(hw) };
+                    next_ld = pack_load_delay(d.rt_u8(), val);
+                }
+                op::LW => {
+                    if rs_t {
+                        self.mark_non_idle_branch(br_pc, true);
+                        return;
+                    }
+                    if step.mem_is_sp == sw_is_sp && step.mem_off == sw_off {
+                        let w = if seen_sw { sw_new_val } else { sw_old_val };
+                        next_ld = pack_load_delay(d.rt_u8(), w);
+                        next_ld_tainted = d.rt_u8() != 0;
+                    } else if step.mem_is_sp == sw_is_sp
+                        && !(step.mem_off + 4 <= sw_off || step.mem_off >= sw_off + 4)
+                    {
+                        self.mark_non_idle_branch(br_pc, true);
+                        return;
+                    } else {
+                        let phys =
+                            if step.mem_is_sp { 0x1F80_0000 | step.mem_off } else { step.mem_off };
+                        let w = if step.mem_is_sp {
+                            bus.scratchpad_read32(phys)
+                        } else {
+                            bus.ram_read32(phys)
+                        };
+                        next_ld = pack_load_delay(d.rt_u8(), w);
+                    }
+                }
+                op::SW => {
+                    if rs_t || !rt_t {
+                        self.mark_non_idle_branch(br_pc, true);
+                        return;
+                    }
+                    seen_sw = true;
+                }
+                op::BEQ | op::BNE => {
+                    if rs_t && rt_t {
+                        self.mark_non_idle_branch(br_pc, true);
+                        return;
+                    }
+                    if rs_t || rt_t {
+                        let (x0, c) = if rs_t {
+                            (t_regs[d.rs()], t_regs[d.rt()])
+                        } else {
+                            (t_regs[d.rt()], t_regs[d.rs()])
+                        };
+                        if x0 == c {
+                            // Equal on iteration 0 will flip on iteration 1: cannot skip.
+                            return;
+                        }
+                        let until_eq = if delta == 0xFFFF_FFFF {
+                            x0.wrapping_sub(c)
+                        } else {
+                            c.wrapping_sub(x0)
+                        };
+                        max_safe_skips = max_safe_skips.min(u64::from(until_eq));
+                    }
+                }
+                op::BLEZ | op::BGTZ | op::BLTZ | op::BGEZ => {
+                    if rs_t {
+                        if delta != 0xFFFF_FFFF {
+                            self.mark_non_idle_branch(br_pc, true);
+                            return;
+                        }
+                        let x0 = t_regs[d.rs()] as i32;
+                        let until_flip = match d.op() {
+                            op::BGTZ | op::BLEZ if x0 > 0 => x0 as u64,
+                            op::BGEZ | op::BLTZ if x0 >= 0 => (x0 as u64) + 1,
+                            _ => return,
+                        };
+                        max_safe_skips = max_safe_skips.min(until_flip);
+                    }
+                }
+                _ => {
+                    self.mark_non_idle_branch(br_pc, true);
+                    return;
+                }
+            }
+
+            if write_reg != 0 {
+                let wr = (write_reg as usize) & 31;
+                if pending != 0 && ((pending >> 32) as u8) != write_reg {
+                    let pr = ((pending >> 32) as usize) & 31;
+                    t_regs[pr] = pending as u32;
+                    if pending_tainted {
+                        tainted |= 1u32 << pr;
+                    } else {
+                        tainted &= !(1u32 << pr);
+                    }
+                }
+                t_regs[wr] = write_val;
+                if write_tainted {
+                    tainted |= 1u32 << wr;
+                } else {
+                    tainted &= !(1u32 << wr);
+                }
+            } else if next_ld != 0 {
+                let dst = (next_ld >> 32) as u8;
+                if pending != 0 && ((pending >> 32) as u8) != dst {
+                    let pr = ((pending >> 32) as usize) & 31;
+                    t_regs[pr] = pending as u32;
+                    if pending_tainted {
+                        tainted |= 1u32 << pr;
+                    } else {
+                        tainted &= !(1u32 << pr);
+                    }
+                }
+                t_ld = next_ld;
+                ld_tainted = next_ld_tainted;
+            } else if pending != 0 {
+                let pr = ((pending >> 32) as usize) & 31;
+                t_regs[pr] = pending as u32;
+                if pending_tainted {
+                    tainted |= 1u32 << pr;
+                } else {
+                    tainted &= !(1u32 << pr);
+                }
+            }
+        }
+
+        if !seen_sw || tainted != 0 || ld_tainted || max_safe_skips == 0 {
+            self.mark_non_idle_branch(br_pc, true);
+            return;
+        }
+
+        let rem = limit - *cycles;
+        if rem > iter_cycles {
+            let skips = ((rem - 1) / iter_cycles).min(max_safe_skips);
+            if skips > 0 {
+                *cycles = (*cycles).wrapping_add(skips * iter_cycles);
+                let final_val = sw_old_val.wrapping_add((skips as u32).wrapping_mul(delta));
+                if sw_is_sp {
+                    bus.scratchpad_write32(sw_phys, final_val);
+                } else {
+                    bus.ram_write32(sw_phys, final_val);
                 }
             }
         }
