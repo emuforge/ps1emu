@@ -5,9 +5,12 @@
 //! Processing Unit (GPU).
 #![forbid(unsafe_code)]
 
+pub mod backend;
 mod raster;
 
-use raster::{Vertex, sign_extend_11, unpack_rgb};
+pub use backend::{DisplayInfo, GpuBackend, GpuDrawCmd, RenderConfig, TexFilter};
+pub use raster::{TexParams, Vertex, div_by_area_exact, edge_bias_i32, edge_i32};
+use raster::{sign_extend_11, unpack_rgb};
 
 /// VRAM width in 16-bit pixels.
 pub const VRAM_WIDTH: usize = 1024;
@@ -88,7 +91,6 @@ struct VramRead {
 }
 
 /// PlayStation GPU state.
-#[derive(Clone)]
 pub struct Gpu {
     pub(crate) vram: Box<[u16; VRAM_HALFWORD_COUNT]>,
     gpuread: u32,
@@ -152,6 +154,71 @@ pub struct Gpu {
     // Scanline/field status for GPUSTAT bit 31 and bit 13.
     odd_line: bool,
     interlace_field: bool,
+
+    // Optional hardware rasterization backend (not serialized; zero cost when None).
+    backend: Option<Box<dyn GpuBackend>>,
+    /// Staging buffer for `GP0(A0h)` CPU-to-VRAM uploads when a backend is attached.
+    upload_buf: Vec<u16>,
+    /// `true` when the backend has queued commands not yet synced into `self.vram`.
+    vram_dirty: bool,
+}
+
+impl Clone for Gpu {
+    fn clone(&self) -> Self {
+        Self {
+            vram: self.vram.clone(),
+            gpuread: self.gpuread,
+            irq_flag: self.irq_flag,
+            irq_edge: self.irq_edge,
+            cmd_buf: self.cmd_buf,
+            cmd_len: self.cmd_len,
+            cmd_expected: self.cmd_expected,
+            mode: self.mode.clone(),
+            vram_read: self.vram_read,
+            tpage_x: self.tpage_x,
+            tpage_y: self.tpage_y,
+            semi_trans_mode: self.semi_trans_mode,
+            tex_depth: self.tex_depth,
+            dither: self.dither,
+            draw_to_display: self.draw_to_display,
+            tpage_y2: self.tpage_y2,
+            tex_rect_x_flip: self.tex_rect_x_flip,
+            tex_rect_y_flip: self.tex_rect_y_flip,
+            texwin_mask_x: self.texwin_mask_x,
+            texwin_mask_y: self.texwin_mask_y,
+            texwin_off_x: self.texwin_off_x,
+            texwin_off_y: self.texwin_off_y,
+            draw_area_x1: self.draw_area_x1,
+            draw_area_y1: self.draw_area_y1,
+            draw_area_x2: self.draw_area_x2,
+            draw_area_y2: self.draw_area_y2,
+            draw_offset_x: self.draw_offset_x,
+            draw_offset_y: self.draw_offset_y,
+            set_mask_bit: self.set_mask_bit,
+            check_mask_bit: self.check_mask_bit,
+            display_disabled: self.display_disabled,
+            dma_direction: self.dma_direction,
+            allow_tex_disable: self.allow_tex_disable,
+            display_vram_x: self.display_vram_x,
+            display_vram_y: self.display_vram_y,
+            display_horiz_x1: self.display_horiz_x1,
+            display_horiz_x2: self.display_horiz_x2,
+            display_vert_y1: self.display_vert_y1,
+            display_vert_y2: self.display_vert_y2,
+            hres1: self.hres1,
+            hres2: self.hres2,
+            vres_480: self.vres_480,
+            pal_mode: self.pal_mode,
+            rgb24_display: self.rgb24_display,
+            interlace: self.interlace,
+            reverse_flag: self.reverse_flag,
+            odd_line: self.odd_line,
+            interlace_field: self.interlace_field,
+            backend: None,
+            upload_buf: Vec::new(),
+            vram_dirty: false,
+        }
+    }
 }
 
 impl forge_state::Stateful for Gp0Mode {
@@ -212,56 +279,69 @@ impl forge_state::Stateful for Gp0Mode {
 }
 
 forge_state::state_struct!(VramRead { active, src_x, src_y, width, height, cur_x, cur_y });
-forge_state::state_struct!(Gpu {
-    vram,
-    gpuread,
-    irq_flag,
-    irq_edge,
-    cmd_buf,
-    cmd_len,
-    cmd_expected,
-    mode,
-    vram_read,
-    tpage_x,
-    tpage_y,
-    semi_trans_mode,
-    tex_depth,
-    dither,
-    draw_to_display,
-    tpage_y2,
-    tex_rect_x_flip,
-    tex_rect_y_flip,
-    texwin_mask_x,
-    texwin_mask_y,
-    texwin_off_x,
-    texwin_off_y,
-    draw_area_x1,
-    draw_area_y1,
-    draw_area_x2,
-    draw_area_y2,
-    draw_offset_x,
-    draw_offset_y,
-    set_mask_bit,
-    check_mask_bit,
-    display_disabled,
-    dma_direction,
-    allow_tex_disable,
-    display_vram_x,
-    display_vram_y,
-    display_horiz_x1,
-    display_horiz_x2,
-    display_vert_y1,
-    display_vert_y2,
-    hres1,
-    hres2,
-    vres_480,
-    pal_mode,
-    rgb24_display,
-    interlace,
-    reverse_flag,
-    odd_line,
-    interlace_field,
-});
+
+impl forge_state::Stateful for Gpu {
+    fn state(&mut self, io: &mut forge_state::StateIo) {
+        if !io.loading() {
+            self.sync_vram();
+        }
+        io.io(&mut self.vram);
+        io.io(&mut self.gpuread);
+        io.io(&mut self.irq_flag);
+        io.io(&mut self.irq_edge);
+        io.io(&mut self.cmd_buf);
+        io.io(&mut self.cmd_len);
+        io.io(&mut self.cmd_expected);
+        io.io(&mut self.mode);
+        io.io(&mut self.vram_read);
+        io.io(&mut self.tpage_x);
+        io.io(&mut self.tpage_y);
+        io.io(&mut self.semi_trans_mode);
+        io.io(&mut self.tex_depth);
+        io.io(&mut self.dither);
+        io.io(&mut self.draw_to_display);
+        io.io(&mut self.tpage_y2);
+        io.io(&mut self.tex_rect_x_flip);
+        io.io(&mut self.tex_rect_y_flip);
+        io.io(&mut self.texwin_mask_x);
+        io.io(&mut self.texwin_mask_y);
+        io.io(&mut self.texwin_off_x);
+        io.io(&mut self.texwin_off_y);
+        io.io(&mut self.draw_area_x1);
+        io.io(&mut self.draw_area_y1);
+        io.io(&mut self.draw_area_x2);
+        io.io(&mut self.draw_area_y2);
+        io.io(&mut self.draw_offset_x);
+        io.io(&mut self.draw_offset_y);
+        io.io(&mut self.set_mask_bit);
+        io.io(&mut self.check_mask_bit);
+        io.io(&mut self.display_disabled);
+        io.io(&mut self.dma_direction);
+        io.io(&mut self.allow_tex_disable);
+        io.io(&mut self.display_vram_x);
+        io.io(&mut self.display_vram_y);
+        io.io(&mut self.display_horiz_x1);
+        io.io(&mut self.display_horiz_x2);
+        io.io(&mut self.display_vert_y1);
+        io.io(&mut self.display_vert_y2);
+        io.io(&mut self.hres1);
+        io.io(&mut self.hres2);
+        io.io(&mut self.vres_480);
+        io.io(&mut self.pal_mode);
+        io.io(&mut self.rgb24_display);
+        io.io(&mut self.interlace);
+        io.io(&mut self.reverse_flag);
+        io.io(&mut self.odd_line);
+        io.io(&mut self.interlace_field);
+        if io.loading() {
+            self.upload_buf.clear();
+            self.vram_dirty = false;
+            if let Some(backend) = self.backend.as_mut() {
+                backend.upload_full_vram(&self.vram);
+            }
+        }
+    }
+}
 
 impl Default for Gpu {
     fn default() -> Self {
@@ -324,9 +404,139 @@ impl Gpu {
             reverse_flag: false,
             odd_line: false,
             interlace_field: true,
+            backend: None,
+            upload_buf: Vec::new(),
+            vram_dirty: false,
         };
         gpu.soft_reset();
         gpu
+    }
+
+    /// Attach or detach a hardware [`GpuBackend`].
+    ///
+    /// Detaching synchronizes the outgoing backend's canonical 1x VRAM back to CPU
+    /// first, and attaching uploads the current 1 MiB VRAM to the new backend so live
+    /// backend switching preserves every pixel.
+    pub fn set_backend(&mut self, backend: Option<Box<dyn GpuBackend>>) {
+        self.sync_vram();
+        self.backend = backend;
+        self.upload_buf.clear();
+        self.vram_dirty = false;
+        if let Some(b) = self.backend.as_mut() {
+            b.upload_full_vram(&self.vram);
+        }
+    }
+
+    /// Returns `true` when an external hardware backend is attached.
+    #[inline]
+    pub fn has_backend(&self) -> bool {
+        self.backend.is_some()
+    }
+
+    /// Mutable access to the attached hardware backend, if any.
+    #[inline]
+    pub fn backend_mut(&mut self) -> Option<&mut (dyn GpuBackend + 'static)> {
+        match self.backend.as_mut() {
+            Some(b) => Some(&mut **b),
+            None => None,
+        }
+    }
+
+    /// Update runtime rendering configuration on the attached backend (no-op on software).
+    pub fn set_render_config(&mut self, config: RenderConfig) {
+        if let Some(b) = self.backend.as_mut() {
+            b.set_config(config);
+        }
+    }
+
+    /// Current runtime rendering configuration (default 1x nearest when software).
+    pub fn render_config(&self) -> RenderConfig {
+        self.backend.as_ref().map_or_else(RenderConfig::default, |b| b.config())
+    }
+
+    /// Snapshot of GP1 display state for presentation.
+    #[inline]
+    pub const fn display_info(&self) -> DisplayInfo {
+        let (width, height) = self.display_resolution();
+        DisplayInfo {
+            disabled: self.display_disabled,
+            rgb24: self.rgb24_display,
+            vram_x: self.display_vram_x,
+            vram_y: self.display_vram_y,
+            width,
+            height,
+            interlace: self.interlace,
+            vres_480: self.vres_480,
+            interlace_field: self.interlace_field,
+        }
+    }
+
+    /// Output display resolution `(width, height)` in pixels, accounting for backend scale.
+    #[inline]
+    pub fn output_resolution(&self) -> (usize, usize) {
+        let info = self.display_info();
+        match self.backend.as_ref() {
+            Some(b) => b.output_resolution(info),
+            None => (info.width, info.height),
+        }
+    }
+
+    /// Flush any partially buffered `GP0(A0h)` upload rows to the attached backend.
+    fn flush_partial_upload(&mut self) {
+        if self.upload_buf.is_empty() {
+            return;
+        }
+        let Some(backend) = self.backend.as_mut() else {
+            self.upload_buf.clear();
+            return;
+        };
+        if let Gp0Mode::CpuToVram { dst_x, dst_y, width, .. } = self.mode {
+            let count = self.upload_buf.len();
+            let full_rows = count.checked_div(width).unwrap_or(0);
+            let rem = count.checked_rem(width).unwrap_or(0);
+            if full_rows > 0 {
+                backend.upload_rect(
+                    dst_x as u16,
+                    dst_y as u16,
+                    width as u16,
+                    full_rows as u16,
+                    self.set_mask_bit,
+                    self.check_mask_bit,
+                    &self.upload_buf[..full_rows * width],
+                );
+                self.vram_dirty = true;
+            }
+            if rem > 0 {
+                let row_y = (dst_y + full_rows) & (VRAM_HEIGHT - 1);
+                backend.upload_rect(
+                    dst_x as u16,
+                    row_y as u16,
+                    rem as u16,
+                    1,
+                    self.set_mask_bit,
+                    self.check_mask_bit,
+                    &self.upload_buf[full_rows * width..],
+                );
+                self.vram_dirty = true;
+            }
+        }
+        self.upload_buf.clear();
+    }
+
+    /// Synchronize canonical 1x VRAM from the attached backend into `self.vram`.
+    ///
+    /// No-op when running on the software rasterizer or when no backend commands have run.
+    pub fn sync_vram(&mut self) {
+        if self.backend.is_none() {
+            return;
+        }
+        self.flush_partial_upload();
+        if self.vram_dirty
+            && let Some(backend) = self.backend.as_mut()
+        {
+            backend.sync_vram_to_cpu(&mut self.vram);
+            self.vram_dirty = false;
+        }
     }
 
     /// Hard reset GPU registers and clear VRAM.
@@ -336,11 +546,17 @@ impl Gpu {
         self.odd_line = false;
         self.interlace_field = true;
         self.allow_tex_disable = false;
+        self.upload_buf.clear();
+        self.vram_dirty = false;
         self.soft_reset();
+        if let Some(backend) = self.backend.as_mut() {
+            backend.upload_full_vram(&self.vram);
+        }
     }
 
     /// Soft reset (`GP1(00h)`): resets registers and FIFO while preserving VRAM contents.
     pub fn soft_reset(&mut self) {
+        self.flush_partial_upload();
         self.irq_flag = false;
         self.irq_edge = false;
         self.cmd_len = 0;
@@ -471,6 +687,50 @@ impl Gpu {
                     let h = *height;
                     let mut cx = *cur_x;
                     let mut cy = *cur_y;
+                    if self.backend.is_some() {
+                        let total = w * h;
+                        let mut rem_halfs = total.saturating_sub(self.upload_buf.len());
+                        while i < words.len() && rem_halfs > 0 {
+                            let wb = words[i];
+                            i += 1;
+                            self.upload_buf.push(u16::from_le_bytes([wb[0], wb[1]]));
+                            rem_halfs -= 1;
+                            cx += 1;
+                            if cx >= w {
+                                cx = 0;
+                                cy += 1;
+                            }
+                            if rem_halfs > 0 {
+                                self.upload_buf.push(u16::from_le_bytes([wb[2], wb[3]]));
+                                rem_halfs -= 1;
+                                cx += 1;
+                                if cx >= w {
+                                    cx = 0;
+                                    cy += 1;
+                                }
+                            }
+                        }
+                        if rem_halfs == 0 {
+                            if let Some(backend) = self.backend.as_mut() {
+                                backend.upload_rect(
+                                    d_x as u16,
+                                    d_y as u16,
+                                    w as u16,
+                                    h as u16,
+                                    self.set_mask_bit,
+                                    self.check_mask_bit,
+                                    &self.upload_buf,
+                                );
+                                self.vram_dirty = true;
+                            }
+                            self.upload_buf.clear();
+                            self.mode = Gp0Mode::Command;
+                        } else {
+                            *cur_x = cx;
+                            *cur_y = cy;
+                        }
+                        continue;
+                    }
                     let mask = if self.set_mask_bit { 0x8000 } else { 0 };
                     let check_mask = self.check_mask_bit;
 
@@ -553,6 +813,39 @@ impl Gpu {
                 let h = *height;
                 let mut cx = *cur_x;
                 let mut cy = *cur_y;
+                if self.backend.is_some() {
+                    let total = w * h;
+                    for half in [word as u16, (word >> 16) as u16] {
+                        if self.upload_buf.len() < total {
+                            self.upload_buf.push(half);
+                        }
+                        cx += 1;
+                        if cx >= w {
+                            cx = 0;
+                            cy += 1;
+                            if cy >= h {
+                                if let Some(backend) = self.backend.as_mut() {
+                                    backend.upload_rect(
+                                        d_x as u16,
+                                        d_y as u16,
+                                        w as u16,
+                                        h as u16,
+                                        self.set_mask_bit,
+                                        self.check_mask_bit,
+                                        &self.upload_buf,
+                                    );
+                                    self.vram_dirty = true;
+                                }
+                                self.upload_buf.clear();
+                                self.mode = Gp0Mode::Command;
+                                return;
+                            }
+                        }
+                    }
+                    *cur_x = cx;
+                    *cur_y = cy;
+                    return;
+                }
                 let mask = if self.set_mask_bit { 0x8000 } else { 0 };
                 let check_mask = self.check_mask_bit;
                 // Fast path: two halfwords fit on the same scanline without X wrapping or mask check.
@@ -628,7 +921,27 @@ impl Gpu {
                     *has_prev = true;
                     *expecting_color = g;
                     if let Some(p) = prev_vert {
-                        self.draw_line(p, v, g, st);
+                        if let Some(backend) = self.backend.as_mut() {
+                            backend.push_cmd(GpuDrawCmd::Line {
+                                v0: p,
+                                v1: v,
+                                gouraud: g,
+                                semi_trans: st,
+                                dither: self.dither,
+                                semi_trans_mode: self.semi_trans_mode,
+                                set_mask_bit: self.set_mask_bit,
+                                check_mask_bit: self.check_mask_bit,
+                                draw_area: [
+                                    self.draw_area_x1,
+                                    self.draw_area_y1,
+                                    self.draw_area_x2,
+                                    self.draw_area_y2,
+                                ],
+                            });
+                            self.vram_dirty = true;
+                        } else {
+                            self.draw_line(p, v, g, st);
+                        }
                     }
                 }
             }
@@ -777,6 +1090,17 @@ impl Gpu {
                 if w == 0 || h == 0 {
                     return;
                 }
+                if let Some(backend) = self.backend.as_mut() {
+                    backend.push_cmd(GpuDrawCmd::QuickFill {
+                        x: x0 as u16,
+                        y: y0 as u16,
+                        w: w as u16,
+                        h: h as u16,
+                        color15: fill,
+                    });
+                    self.vram_dirty = true;
+                    return;
+                }
                 if x0 + w <= VRAM_WIDTH {
                     for dy in 0..h {
                         let row = ((y0 + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
@@ -847,13 +1171,52 @@ impl Gpu {
                 }
 
                 let tex = self.make_tex_params(tpage, clut);
-                self.draw_triangle(
-                    verts[0], verts[1], verts[2], gouraud, textured, raw_tex, semi_trans, &tex,
-                );
-                if quad {
+                if let Some(backend) = self.backend.as_mut() {
+                    let draw_area = [
+                        self.draw_area_x1,
+                        self.draw_area_y1,
+                        self.draw_area_x2,
+                        self.draw_area_y2,
+                    ];
+                    backend.push_cmd(GpuDrawCmd::Triangle {
+                        v: [verts[0], verts[1], verts[2]],
+                        gouraud,
+                        textured,
+                        raw_tex,
+                        semi_trans,
+                        dither: self.dither,
+                        semi_trans_mode: self.semi_trans_mode,
+                        set_mask_bit: self.set_mask_bit,
+                        check_mask_bit: self.check_mask_bit,
+                        draw_area,
+                        tex,
+                    });
+                    if quad {
+                        backend.push_cmd(GpuDrawCmd::Triangle {
+                            v: [verts[1], verts[2], verts[3]],
+                            gouraud,
+                            textured,
+                            raw_tex,
+                            semi_trans,
+                            dither: self.dither,
+                            semi_trans_mode: self.semi_trans_mode,
+                            set_mask_bit: self.set_mask_bit,
+                            check_mask_bit: self.check_mask_bit,
+                            draw_area,
+                            tex,
+                        });
+                    }
+                    self.vram_dirty = true;
+                } else {
                     self.draw_triangle(
-                        verts[1], verts[2], verts[3], gouraud, textured, raw_tex, semi_trans, &tex,
+                        verts[0], verts[1], verts[2], gouraud, textured, raw_tex, semi_trans, &tex,
                     );
+                    if quad {
+                        self.draw_triangle(
+                            verts[1], verts[2], verts[3], gouraud, textured, raw_tex, semi_trans,
+                            &tex,
+                        );
+                    }
                 }
             }
             // Single Line (0x40..=0x57)
@@ -885,7 +1248,27 @@ impl Gpu {
                     u: 0,
                     v: 0,
                 };
-                self.draw_line(v0, v1, gouraud, semi_trans);
+                if let Some(backend) = self.backend.as_mut() {
+                    backend.push_cmd(GpuDrawCmd::Line {
+                        v0,
+                        v1,
+                        gouraud,
+                        semi_trans,
+                        dither: self.dither,
+                        semi_trans_mode: self.semi_trans_mode,
+                        set_mask_bit: self.set_mask_bit,
+                        check_mask_bit: self.check_mask_bit,
+                        draw_area: [
+                            self.draw_area_x1,
+                            self.draw_area_y1,
+                            self.draw_area_x2,
+                            self.draw_area_y2,
+                        ],
+                    });
+                    self.vram_dirty = true;
+                } else {
+                    self.draw_line(v0, v1, gouraud, semi_trans);
+                }
             }
             // Rectangles / Sprites (0x60..=0x7F)
             3 => {
@@ -922,7 +1305,39 @@ impl Gpu {
                     | (u16::from(self.semi_trans_mode & 3) << 5)
                     | (u16::from(self.tex_depth & 3) << 7);
                 let tex = self.make_tex_params(tpage, clut);
-                self.draw_rect(x0, y0, w, h, r, g, b, u0, v0, textured, raw_tex, semi_trans, &tex);
+                if let Some(backend) = self.backend.as_mut() {
+                    backend.push_cmd(GpuDrawCmd::Rect {
+                        x0,
+                        y0,
+                        w,
+                        h,
+                        r: r as u8,
+                        g: g as u8,
+                        b: b as u8,
+                        u0,
+                        v0,
+                        textured,
+                        raw_tex,
+                        semi_trans,
+                        tex_x_flip: self.tex_rect_x_flip,
+                        tex_y_flip: self.tex_rect_y_flip,
+                        semi_trans_mode: self.semi_trans_mode,
+                        set_mask_bit: self.set_mask_bit,
+                        check_mask_bit: self.check_mask_bit,
+                        draw_area: [
+                            self.draw_area_x1,
+                            self.draw_area_y1,
+                            self.draw_area_x2,
+                            self.draw_area_y2,
+                        ],
+                        tex,
+                    });
+                    self.vram_dirty = true;
+                } else {
+                    self.draw_rect(
+                        x0, y0, w, h, r, g, b, u0, v0, textured, raw_tex, semi_trans, &tex,
+                    );
+                }
             }
             // VRAM-to-VRAM blit (0x80..=0x9F)
             4 => {
@@ -935,6 +1350,20 @@ impl Gpu {
                 let dst_y = ((dst_xy >> 16) & 0x1FF) as usize;
                 let w = (((wh & 0x3FF).wrapping_sub(1)) & 0x3FF) as usize + 1;
                 let h = ((((wh >> 16) & 0x1FF).wrapping_sub(1)) & 0x1FF) as usize + 1;
+                if let Some(backend) = self.backend.as_mut() {
+                    backend.push_cmd(GpuDrawCmd::VramCopy {
+                        src_x: src_x as u16,
+                        src_y: src_y as u16,
+                        dst_x: dst_x as u16,
+                        dst_y: dst_y as u16,
+                        w: w as u16,
+                        h: h as u16,
+                        set_mask_bit: self.set_mask_bit,
+                        check_mask_bit: self.check_mask_bit,
+                    });
+                    self.vram_dirty = true;
+                    return;
+                }
                 let mask = if self.set_mask_bit { 0x8000 } else { 0 };
                 let check_mask = self.check_mask_bit;
                 let no_x_wrap = src_x + w <= VRAM_WIDTH && dst_x + w <= VRAM_WIDTH;
@@ -987,10 +1416,15 @@ impl Gpu {
                 let dst_y = ((dst_xy >> 16) & 0x1FF) as usize;
                 let width = (((wh & 0x3FF).wrapping_sub(1)) & 0x3FF) as usize + 1;
                 let height = ((((wh >> 16) & 0x1FF).wrapping_sub(1)) & 0x1FF) as usize + 1;
+                if self.backend.is_some() {
+                    self.upload_buf.clear();
+                    self.upload_buf.reserve(width * height);
+                }
                 self.mode = Gp0Mode::CpuToVram { dst_x, dst_y, width, height, cur_x: 0, cur_y: 0 };
             }
             // VRAM-to-CPU blit (0xC0..=0xDF)
             6 => {
+                self.sync_vram();
                 let src_xy = self.cmd_buf[1];
                 let wh = self.cmd_buf[2];
                 let src_x = (src_xy & 0x3FF) as usize;
@@ -1011,6 +1445,7 @@ impl Gpu {
         match cmd {
             0x00 => self.soft_reset(),
             0x01 => {
+                self.flush_partial_upload();
                 self.cmd_len = 0;
                 self.cmd_expected = 0;
                 self.mode = Gp0Mode::Command;
@@ -1080,6 +1515,9 @@ impl Gpu {
     /// Read from `GPUREAD` (`0x1F80_1810`).
     pub fn read_gpuread(&mut self) -> u32 {
         if self.vram_read.active {
+            if self.vram_dirty {
+                self.sync_vram();
+            }
             let mut halves = [0u16; 2];
             for slot in &mut halves {
                 let vx = (self.vram_read.src_x + self.vram_read.cur_x) & (VRAM_WIDTH - 1);
@@ -1223,6 +1661,52 @@ impl Gpu {
         }
 
         (width, height)
+    }
+
+    /// Render the active display region into an `RGBA8888` byte buffer (`width * height * 4`),
+    /// returning `(width, height)`.
+    ///
+    /// Uses the attached hardware backend when present (at its configured render scale) and
+    /// falls back to the 1x software display readout otherwise.
+    pub fn present_rgba(&mut self, out: &mut Vec<u8>) -> (usize, usize) {
+        let (width, height) = self.output_resolution();
+        out.resize(width * height * 4, 0);
+        self.present_rgba_into(out)
+    }
+
+    /// Render the active display region directly into a caller-provided `RGBA8888` slice
+    /// of length at least `out_w * out_h * 4`, returning `(out_w, out_h)`.
+    ///
+    /// Uses the attached hardware backend when present (at its configured render scale) and
+    /// falls back to the 1x software display readout otherwise.
+    pub fn present_rgba_into(&mut self, out: &mut [u8]) -> (usize, usize) {
+        let info = self.display_info();
+        if self.backend.is_some() {
+            self.flush_partial_upload();
+            if let Some(backend) = self.backend.as_mut() {
+                return backend.read_display_rgba_into(info, out);
+            }
+        }
+        self.read_display_rgba_into(out)
+    }
+
+    /// Render the active display region into an `RGB888` byte buffer (`out_w * out_h * 3`),
+    /// returning `(out_w, out_h)`.
+    ///
+    /// Uses the attached hardware backend when present (at its configured render scale) and
+    /// falls back to the 1x software display readout otherwise.
+    pub fn present_rgb24(&mut self, out: &mut Vec<u8>) -> (usize, usize) {
+        if self.backend.is_none() {
+            return self.read_display_rgb24(out);
+        }
+        let mut rgba = Vec::new();
+        let (w, h) = self.present_rgba(&mut rgba);
+        out.resize(w * h * 3, 0);
+        for (src, dst) in rgba.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<3>().0.iter_mut())
+        {
+            *dst = [src[0], src[1], src[2]];
+        }
+        (w, h)
     }
 
     /// Render the active display region into an `RGBA8888` byte buffer (`width * height * 4`),
@@ -1670,5 +2154,139 @@ mod tests {
             );
             assert_ne!(gpu.read_gpustat() & (1 << 26), 0, "GPU should return to Command mode");
         }
+    }
+
+    /// Minimal software-backed `GpuBackend` test double verifying the backend seam,
+    /// `GP0(A0h)` buffering, `GP0(C0h)` readback sync, live attach/detach, and savestates.
+    struct ShadowBackend {
+        vram: Box<[u16; VRAM_HALFWORD_COUNT]>,
+        cmds: usize,
+        uploads: usize,
+        syncs: usize,
+        config: RenderConfig,
+    }
+
+    impl ShadowBackend {
+        fn new() -> Self {
+            Self {
+                vram: vec![0u16; VRAM_HALFWORD_COUNT]
+                    .into_boxed_slice()
+                    .try_into()
+                    .expect("exact VRAM size"),
+                cmds: 0,
+                uploads: 0,
+                syncs: 0,
+                config: RenderConfig::default(),
+            }
+        }
+    }
+
+    impl GpuBackend for ShadowBackend {
+        fn push_cmd(&mut self, cmd: GpuDrawCmd) {
+            self.cmds += 1;
+            if let GpuDrawCmd::QuickFill { x, y, w, h, color15 } = cmd {
+                for dy in 0..usize::from(h) {
+                    let row = ((usize::from(y) + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                    for dx in 0..usize::from(w) {
+                        self.vram[row + ((usize::from(x) + dx) & (VRAM_WIDTH - 1))] = color15;
+                    }
+                }
+            }
+        }
+
+        fn upload_rect(
+            &mut self,
+            dst_x: u16,
+            dst_y: u16,
+            w: u16,
+            h: u16,
+            set_mask_bit: bool,
+            check_mask_bit: bool,
+            pixels: &[u16],
+        ) {
+            self.uploads += 1;
+            let mask = if set_mask_bit { 0x8000 } else { 0 };
+            for dy in 0..usize::from(h) {
+                let row = ((usize::from(dst_y) + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                for dx in 0..usize::from(w) {
+                    let idx = row + ((usize::from(dst_x) + dx) & (VRAM_WIDTH - 1));
+                    if !check_mask_bit || (self.vram[idx] & 0x8000) == 0 {
+                        self.vram[idx] = pixels[dy * usize::from(w) + dx] | mask;
+                    }
+                }
+            }
+        }
+
+        fn upload_full_vram(&mut self, vram: &[u16; VRAM_HALFWORD_COUNT]) {
+            self.vram.copy_from_slice(vram);
+        }
+
+        fn sync_vram_to_cpu(&mut self, vram: &mut [u16; VRAM_HALFWORD_COUNT]) {
+            self.syncs += 1;
+            vram.copy_from_slice(self.vram.as_slice());
+        }
+
+        fn set_config(&mut self, config: RenderConfig) {
+            self.config = config;
+        }
+
+        fn config(&self) -> RenderConfig {
+            self.config
+        }
+
+        fn read_display_rgba_into(&mut self, info: DisplayInfo, out: &mut [u8]) -> (usize, usize) {
+            let s = self.config.scale.max(1) as usize;
+            let w = info.width * s;
+            let h = info.height * s;
+            for px in out[..w * h * 4].as_chunks_mut::<4>().0 {
+                *px = [1, 2, 3, 255];
+            }
+            (w, h)
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn gpu_backend_seam_forwards_commands_syncs_readbacks_and_roundtrips_savestate() {
+        let mut gpu = Gpu::new();
+        gpu.set_backend(Some(Box::new(ShadowBackend::new())));
+
+        // GP0(02h) quick fill -> forwarded to backend.
+        gpu.write_gp0(0x0200_00FF);
+        gpu.write_gp0((8 << 16) | 16);
+        gpu.write_gp0((4 << 16) | 16);
+
+        // GP0(A0h) CPU-to-VRAM upload of 2x1 at (16, 8) with mask bit set.
+        gpu.write_gp0(0xE600_0001);
+        gpu.write_gp0(0xA000_0000);
+        gpu.write_gp0((8 << 16) | 16);
+        gpu.write_gp0((1 << 16) | 2);
+        gpu.write_gp0(0x03E0_001F);
+
+        // GP0(C0h) VRAM-to-CPU read must sync backend VRAM automatically.
+        gpu.write_gp0(0xC000_0000);
+        gpu.write_gp0((8 << 16) | 16);
+        gpu.write_gp0((1 << 16) | 2);
+        assert_eq!(gpu.read_gpuread(), 0x83E0_801F);
+
+        // Savestate saved with backend attached loads cleanly into a software Gpu.
+        let mut save_io = forge_state::StateIo::save();
+        forge_state::Stateful::state(&mut gpu, &mut save_io);
+        let bytes = save_io.into_bytes();
+
+        let mut sw = Gpu::new();
+        let mut load_io = forge_state::StateIo::load(bytes);
+        forge_state::Stateful::state(&mut sw, &mut load_io);
+        assert!(load_io.failed().is_none());
+        assert_eq!(sw.vram[8 * VRAM_WIDTH + 16], 0x801F);
+        assert_eq!(sw.vram[8 * VRAM_WIDTH + 17], 0x83E0);
+        assert_eq!(sw.vram[9 * VRAM_WIDTH + 16], 0x001F);
+
+        // Detaching backend preserves synced VRAM.
+        gpu.set_backend(None);
+        assert_eq!(gpu.vram.as_slice(), sw.vram.as_slice());
     }
 }

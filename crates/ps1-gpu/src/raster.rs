@@ -182,7 +182,7 @@ fn blend_5bit(bg: u16, fr: i32, fg: i32, fb: i32, mode: u8) -> (i32, i32, i32) {
 /// Safe whenever vertex and sample deltas satisfy `|dx| < 1024` and `|dy| < 512`
 /// (maximum magnitude `1023 * 511 * 2 = 1_045_506`, well within `i32`).
 #[inline(always)]
-const fn edge_i32(ax: i32, ay: i32, bx: i32, by: i32, px: i32, py: i32) -> i32 {
+pub const fn edge_i32(ax: i32, ay: i32, bx: i32, by: i32, px: i32, py: i32) -> i32 {
     (bx - ax) * (py - ay) - (by - ay) * (px - ax)
 }
 
@@ -192,7 +192,7 @@ const fn edge_i32(ax: i32, ay: i32, bx: i32, by: i32, px: i32, py: i32) -> i32 {
 /// - Left edges run bottom-to-top (`by < ay`) -> `0` (included)
 /// - Bottom and right edges -> `-1` (excluded)
 #[inline(always)]
-const fn edge_bias_i32(ax: i32, ay: i32, bx: i32, by: i32) -> i32 {
+pub const fn edge_bias_i32(ax: i32, ay: i32, bx: i32, by: i32) -> i32 {
     if (ay == by && bx > ax) || by < ay { 0 } else { -1 }
 }
 
@@ -216,7 +216,7 @@ static INV_EDGE_512: [u32; 512] = {
 /// Exact for all `area in 1..=1_045_506` (`< 2^20`) and `|num| < 2^42` (covering all 15
 /// PlayStation triangle gradient and initial-attribute numerators with >2x headroom).
 #[inline(always)]
-fn div_by_area_exact(num: i64, inv_area: u64) -> i32 {
+pub fn div_by_area_exact(num: i64, inv_area: u64) -> i32 {
     let q = ((u128::from(num.unsigned_abs()) * u128::from(inv_area)) >> 63) as i32;
     if num < 0 { q.wrapping_neg() } else { q }
 }

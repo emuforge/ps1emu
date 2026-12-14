@@ -217,6 +217,48 @@ impl System {
         self.bus.gpu.display_resolution()
     }
 
+    /// Active output display resolution `(width, height)` in pixels, accounting for any
+    /// attached hardware GPU backend's render scale.
+    #[must_use]
+    pub fn output_resolution(&self) -> (usize, usize) {
+        self.bus.gpu.output_resolution()
+    }
+
+    /// Attach or detach a hardware [`ps1_gpu::GpuBackend`] (e.g. Vulkan).
+    pub fn set_gpu_backend(&mut self, backend: Option<Box<dyn ps1_gpu::GpuBackend>>) {
+        self.bus.gpu.set_backend(backend);
+    }
+
+    /// Update runtime rendering configuration on an attached hardware GPU backend.
+    pub fn set_render_config(&mut self, config: ps1_gpu::RenderConfig) {
+        self.bus.gpu.set_render_config(config);
+    }
+
+    /// Current runtime rendering configuration.
+    #[must_use]
+    pub fn render_config(&self) -> ps1_gpu::RenderConfig {
+        self.bus.gpu.render_config()
+    }
+
+    /// Render the active display region into `out` as `RGBA8888`, using the attached hardware
+    /// GPU backend when present or the exact 1x software readout otherwise.
+    pub fn present_rgba(&mut self, out: &mut Vec<u8>) -> (usize, usize) {
+        self.bus.gpu.present_rgba(out)
+    }
+
+    /// Render the active display region directly into a caller-provided `RGBA8888` slice,
+    /// using the attached hardware GPU backend when present or the exact 1x software readout
+    /// otherwise.
+    pub fn present_rgba_into(&mut self, out: &mut [u8]) -> (usize, usize) {
+        self.bus.gpu.present_rgba_into(out)
+    }
+
+    /// Render the active display region into `out` as `RGB888`, using the attached hardware
+    /// GPU backend when present or the exact 1x software readout otherwise.
+    pub fn present_rgb24(&mut self, out: &mut Vec<u8>) -> (usize, usize) {
+        self.bus.gpu.present_rgb24(out)
+    }
+
     /// Render the active display region into `out` as `RGBA8888`, returning `(width, height)`.
     pub fn read_display_rgba(&self, out: &mut Vec<u8>) -> (usize, usize) {
         self.bus.gpu.read_display_rgba(out)

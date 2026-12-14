@@ -1,0 +1,237 @@
+//! Pluggable hardware GPU backend boundary for [`crate::Gpu`].
+//!
+//! Keeps `crates/ps1-gpu` pure safe Rust (`#![forbid(unsafe_code)]`) with zero
+//! dependency on Vulkan or host graphics crates, while allowing native backends
+//! (such as `ps1-gpu-vk`) to execute GP0 drawing, blits, upscaling, filtering,
+//! and zero-copy presentation directly on the host GPU.
+
+use core::any::Any;
+
+use crate::VRAM_HALFWORD_COUNT;
+use crate::raster::{TexParams, Vertex};
+
+/// Texture filtering mode for upscaled hardware rendering (`scale > 1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TexFilter {
+    /// Exact nearest-neighbor texel lookup.
+    #[default]
+    Nearest,
+    /// Bilinear 2x2 texel interpolation within the active texture page/window.
+    Bilinear,
+}
+
+/// Runtime rendering configuration for an attached [`GpuBackend`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RenderConfig {
+    /// Internal resolution multiplier (`1`, `2`, or `4`).
+    pub scale: u32,
+    /// Texture filtering mode applied when `scale > 1`.
+    pub filter: TexFilter,
+    /// Anisotropic filtering sample count (`1` = off, `2`, `4`, `8`, or `16`) when `scale > 1`.
+    pub anisotropy: u32,
+    /// Fast Approximate Anti-Aliasing post-process on the presented display output.
+    pub fxaa: bool,
+}
+
+impl Default for RenderConfig {
+    fn default() -> Self {
+        Self { scale: 1, filter: TexFilter::Nearest, anisotropy: 1, fxaa: false }
+    }
+}
+
+/// Snapshot of GP1 display state needed to render the active screen region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayInfo {
+    /// `true` when `GP1(03h)` has blanked display output.
+    pub disabled: bool,
+    /// `true` when `GP1(08h)` selects 24-bit RGB display output instead of 15-bit RGB555.
+    pub rgb24: bool,
+    /// Display top-left X origin in 1x VRAM halfwords (`GP1(05h)`).
+    pub vram_x: u16,
+    /// Display top-left Y origin in 1x VRAM scanlines (`GP1(05h)`).
+    pub vram_y: u16,
+    /// Active 1x display width in pixels.
+    pub width: usize,
+    /// Active 1x display height in pixels.
+    pub height: usize,
+    /// `true` when interlaced display mode is enabled (`GP1(08h)` bit 5).
+    pub interlace: bool,
+    /// `true` when 480-line vertical resolution is selected (`GP1(08h)` bit 2).
+    pub vres_480: bool,
+    /// Active interlace field parity (`false` = even, `true` = odd).
+    pub interlace_field: bool,
+}
+
+/// Hardware-accurate GP0 draw or VRAM-copy command forwarded to a [`GpuBackend`].
+#[derive(Clone, Copy, Debug)]
+pub enum GpuDrawCmd {
+    /// `GP0(02h)` Quick Rectangle Fill (16-pixel aligned, mask bit ignored).
+    QuickFill {
+        /// Top-left X origin in 1x VRAM (`0..=1008`, multiple of 16).
+        x: u16,
+        /// Top-left Y origin in 1x VRAM (`0..=511`).
+        y: u16,
+        /// Fill width in pixels (multiple of 16, `16..=1024`).
+        w: u16,
+        /// Fill height in scanlines (`1..=511`).
+        h: u16,
+        /// Packed 15-bit RGB555 fill halfword (bit 15 always 0).
+        color15: u16,
+    },
+    /// Single triangle (or one half of a quad) with full PS1 rasterizer state.
+    Triangle {
+        /// Three screen-space vertices (drawing offset already applied).
+        v: [Vertex; 3],
+        /// Gouraud color interpolation enabled.
+        gouraud: bool,
+        /// Texture mapping enabled.
+        textured: bool,
+        /// Raw texture (skip color modulation) enabled.
+        raw_tex: bool,
+        /// Semi-transparency enabled.
+        semi_trans: bool,
+        /// `GP0(E1h)` dither enable bit.
+        dither: bool,
+        /// `GP0(E1h)` semi-transparency mode (`0..=3`, used for untextured polygons).
+        semi_trans_mode: u8,
+        /// `GP0(E6h)` force bit 15 on written pixels.
+        set_mask_bit: bool,
+        /// `GP0(E6h)` skip writes where destination bit 15 is already 1.
+        check_mask_bit: bool,
+        /// Drawing area clip rectangle `[x1, y1, x2, y2]` inclusive.
+        draw_area: [i32; 4],
+        /// Texture page, CLUT, depth, blend mode, and texture window parameters.
+        tex: TexParams,
+    },
+    /// Line segment (single line or polyline segment).
+    Line {
+        /// Start vertex (drawing offset already applied).
+        v0: Vertex,
+        /// End vertex (drawing offset already applied).
+        v1: Vertex,
+        /// Gouraud color interpolation enabled.
+        gouraud: bool,
+        /// Semi-transparency enabled.
+        semi_trans: bool,
+        /// `GP0(E1h)` dither enable bit.
+        dither: bool,
+        /// `GP0(E1h)` semi-transparency mode (`0..=3`).
+        semi_trans_mode: u8,
+        /// `GP0(E6h)` force bit 15 on written pixels.
+        set_mask_bit: bool,
+        /// `GP0(E6h)` skip writes where destination bit 15 is already 1.
+        check_mask_bit: bool,
+        /// Drawing area clip rectangle `[x1, y1, x2, y2]` inclusive.
+        draw_area: [i32; 4],
+    },
+    /// Axis-aligned rectangle / sprite (`GP0(60h..=7Fh)`).
+    Rect {
+        /// Top-left X coordinate (drawing offset already applied).
+        x0: i32,
+        /// Top-left Y coordinate (drawing offset already applied).
+        y0: i32,
+        /// Width in pixels.
+        w: i32,
+        /// Height in pixels.
+        h: i32,
+        /// 8-bit red channel.
+        r: u8,
+        /// 8-bit green channel.
+        g: u8,
+        /// 8-bit blue channel.
+        b: u8,
+        /// Starting U texel coordinate.
+        u0: i32,
+        /// Starting V texel coordinate.
+        v0: i32,
+        /// Texture mapping enabled.
+        textured: bool,
+        /// Raw texture (skip color modulation) enabled.
+        raw_tex: bool,
+        /// Semi-transparency enabled.
+        semi_trans: bool,
+        /// `GP0(E1h)` textured-rectangle X flip.
+        tex_x_flip: bool,
+        /// `GP0(E1h)` textured-rectangle Y flip.
+        tex_y_flip: bool,
+        /// `GP0(E1h)` semi-transparency mode (`0..=3`).
+        semi_trans_mode: u8,
+        /// `GP0(E6h)` force bit 15 on written pixels.
+        set_mask_bit: bool,
+        /// `GP0(E6h)` skip writes where destination bit 15 is already 1.
+        check_mask_bit: bool,
+        /// Drawing area clip rectangle `[x1, y1, x2, y2]` inclusive.
+        draw_area: [i32; 4],
+        /// Texture page, CLUT, depth, blend mode, and texture window parameters.
+        tex: TexParams,
+    },
+    /// `GP0(80h..=9Fh)` VRAM-to-VRAM copy with wrapping and mask bits.
+    VramCopy {
+        /// Source X origin (`0..=1023`).
+        src_x: u16,
+        /// Source Y origin (`0..=511`).
+        src_y: u16,
+        /// Destination X origin (`0..=1023`).
+        dst_x: u16,
+        /// Destination Y origin (`0..=511`).
+        dst_y: u16,
+        /// Copy width (`1..=1024`).
+        w: u16,
+        /// Copy height (`1..=512`).
+        h: u16,
+        /// `GP0(E6h)` force bit 15 on written pixels.
+        set_mask_bit: bool,
+        /// `GP0(E6h)` skip writes where destination bit 15 is already 1.
+        check_mask_bit: bool,
+    },
+}
+
+/// External hardware GPU backend attached to [`crate::Gpu`].
+///
+/// When attached, [`crate::Gpu`] forwards drawing commands, VRAM copies, and
+/// `GP0(A0h)` uploads to this backend instead of running the 1x CPU software
+/// rasterizer, and calls [`GpuBackend::sync_vram_to_cpu`] only when canonical
+/// 1x VRAM is needed (`GP0(C0h)` VRAM-to-CPU reads, savestates, or detachment).
+pub trait GpuBackend: Send {
+    /// Queue a GP0 draw or VRAM-copy command.
+    fn push_cmd(&mut self, cmd: GpuDrawCmd);
+
+    /// Upload a `GP0(A0h)` rectangular region of 16-bit halfwords (`pixels.len() == w * h`,
+    /// row-major, wrapping at 1024x512).
+    #[allow(clippy::too_many_arguments)]
+    fn upload_rect(
+        &mut self,
+        dst_x: u16,
+        dst_y: u16,
+        w: u16,
+        h: u16,
+        set_mask_bit: bool,
+        check_mask_bit: bool,
+        pixels: &[u16],
+    );
+
+    /// Replace the backend's entire 1 MiB 1x VRAM image (on attach, `reset`, or `load_state`).
+    fn upload_full_vram(&mut self, vram: &[u16; VRAM_HALFWORD_COUNT]);
+
+    /// Flush all pending GPU work and synchronize canonical 1x VRAM back into `vram`.
+    fn sync_vram_to_cpu(&mut self, vram: &mut [u16; VRAM_HALFWORD_COUNT]);
+
+    /// Update runtime rendering configuration (scale, filter, anisotropy, FXAA).
+    fn set_config(&mut self, config: RenderConfig);
+
+    /// Current runtime rendering configuration.
+    fn config(&self) -> RenderConfig;
+
+    /// Output display dimensions `(width, height)` in pixels, accounting for internal scale.
+    fn output_resolution(&self, info: DisplayInfo) -> (usize, usize) {
+        let s = self.config().scale.max(1) as usize;
+        (info.width * s, info.height * s)
+    }
+
+    /// Render the active display region into a caller-provided `RGBA8888` slice of length
+    /// at least `out_w * out_h * 4`, returning `(out_w, out_h)`.
+    fn read_display_rgba_into(&mut self, info: DisplayInfo, out: &mut [u8]) -> (usize, usize);
+
+    /// Downcast hook for host apps (for example, zero-copy Vulkan external-memory presentation).
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+}
