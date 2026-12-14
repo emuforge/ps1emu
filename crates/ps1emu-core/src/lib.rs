@@ -680,6 +680,31 @@ mod tests {
         assert_eq!(sys.bus.spu.ram()[0x20001], 0x55);
     }
 
+    /// A byte or halfword write to the low part of `DICR` leaves a pending channel flag
+    /// set; writing 1 to the flag itself clears it.
+    #[test]
+    fn narrow_write_to_dicr_keeps_pending_flags() {
+        use ps1_r3000::Bus;
+        let mut sys = System::default();
+        sys.cpu.set_pc(ps1_bios::rom::IDLE_LOOP_PC);
+        sys.bus.write32(0x1F80_10F0, 0x0800_0000); // enable DMA6
+        sys.bus.write32(0x1F80_10F4, 0x00C8_0000); // master, DMA6 and DMA3 interrupts
+        sys.bus.write32(0x1F80_10E0, 0x0000_1000);
+        sys.bus.write32(0x1F80_10E4, 1);
+        sys.bus.write32(0x1F80_10E8, 0x1100_0002);
+        assert_eq!(sys.bus.read32(0x1F80_10F4), 0xC0C8_0000);
+
+        sys.bus.write8(0x1F80_10F6, 0xC0); // DMA3 interrupt off
+        assert_eq!(sys.bus.read32(0x1F80_10F4), 0xC0C0_0000);
+        sys.bus.write16(0x1F80_10F6, 0x00C8); // and on again
+        assert_eq!(sys.bus.read32(0x1F80_10F4), 0xC0C8_0000);
+        sys.bus.write16(0x1F80_10F4, 0x0000);
+        assert_eq!(sys.bus.read32(0x1F80_10F4), 0xC0C8_0000);
+
+        sys.bus.write8(0x1F80_10F7, 0x40);
+        assert_eq!(sys.bus.read32(0x1F80_10F4), 0x00C8_0000);
+    }
+
     #[test]
     fn spu_irq9_fires_mid_frame_for_ping_pong_voice_timers() {
         let mut sys = System::default();

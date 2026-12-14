@@ -30,5 +30,6 @@ Hardware facts rest on `psx-spx` (`stable` commit `6d7d1bc1`), Memory Map, I/O M
 ## Known gaps and guesses
 
 - **DMA bus timing and chopping:** DMA transfers currently complete instantaneously on trigger rather than stealing CPU cycles word-by-word or interleaving with chopping windows (`dma/chopping` and `dma/dpcr` priority interleaving are deferred until games require cycle-accurate bus contention).
+- **Byte and halfword writes to `DICR`:** A narrow write changes the part of `DICR` it covers and leaves the channel flags (bits 24..=30) alone unless it covers them. A game turns one channel's interrupt off with a byte write to `0x1F80_10F6` while another channel's flag is waiting for its handler; merging the byte into the value read back wrote that flag as 1 and cleared it, so the handler never saw the transfer end and the game waited for ever. What a console puts in the bytes a narrow write does not cover was not measured; that the flags survive is taken from the game going on.
 - **Timer reset 2-cycle hold:** Hardware holds `COUNT` for 2 cycles after `MODE`/`COUNT` write or target reset; currently counting resumes on the next cycle.
 - **SIO0/SIO1:** Currently stubbed with basic status bits (`TX ready`); full controller and memory card serial protocol comes in the SIO0 milestone.
