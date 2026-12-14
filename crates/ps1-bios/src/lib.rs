@@ -726,6 +726,41 @@ mod tests {
     }
 
     #[test]
+    fn bzero_and_memset_write_nothing_for_a_negative_length_or_a_null_pointer() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+        host.ram[0x200..0x210].fill(0x5A);
+        host.ram[0xF_8DD8..0xF_8DE8].fill(0x5A);
+        let before = host.ram.clone();
+
+        // bzero(0x800F_8DD8, 0x800F_8E00): an end address where the length belongs.
+        host.regs[2] = 1;
+        host.regs[4] = 0x800F_8DD8;
+        host.regs[5] = 0x800F_8E00;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x28));
+        assert_eq!(host.regs[2], 0);
+        assert!(host.ram == before);
+
+        // memset(NULL, 0, 0x85E00)
+        host.regs[4] = 0;
+        host.regs[5] = 0;
+        host.regs[6] = 0x8_5E00;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x2B));
+        assert_eq!(host.regs[2], 0);
+        assert!(host.ram == before);
+
+        // A plain call still clears.
+        host.regs[4] = 0x800F_8DD8;
+        host.regs[5] = 8;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x28));
+        assert_eq!(
+            host.ram[0xF_8DD8..0xF_8DE8],
+            [0, 0, 0, 0, 0, 0, 0, 0, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A]
+        );
+    }
+
+    #[test]
     fn card_info_returns_zero_while_the_call_before_it_is_pending() {
         let mut bios = Bios::new();
         let mut host = MockHost::new();

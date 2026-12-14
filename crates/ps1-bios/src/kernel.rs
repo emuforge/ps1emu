@@ -1457,7 +1457,10 @@ impl KernelState {
             // bzero(dst, len)
             0x28 => {
                 let n = a1 as usize;
-                if let Some(dst) = main_ram_range(a0, n) {
+                if a0 == 0 || a1 as i32 <= 0 {
+                    // A null pointer or a length that is not positive: nothing is written.
+                    host.regs_mut()[2] = 0;
+                } else if let Some(dst) = main_ram_range(a0, n) {
                     host.ram_mut()[dst..dst + n].fill(0);
                     host.mark_ram_dirty(dst, n);
                 } else {
@@ -1511,7 +1514,9 @@ impl KernelState {
             0x2B => {
                 let fill = a1 as u8;
                 let n = a2 as usize;
-                if let Some(dst) = main_ram_range(a0, n) {
+                if a0 == 0 || a2 as i32 <= 0 {
+                    // A null pointer or a length that is not positive: nothing is written.
+                } else if let Some(dst) = main_ram_range(a0, n) {
                     host.ram_mut()[dst..dst + n].fill(fill);
                     host.mark_ram_dirty(dst, n);
                 } else {
