@@ -956,12 +956,7 @@ impl Bus for BusState {
     #[inline(always)]
     fn ram_read32(&mut self, phys_addr: u32) -> u32 {
         let idx = (phys_addr & 0x001F_FFFC) as usize;
-        u32::from_le_bytes([
-            self.ram[idx],
-            self.ram[idx + 1],
-            self.ram[idx + 2],
-            self.ram[idx + 3],
-        ])
+        u32::from_le_bytes([self.ram[idx], self.ram[idx + 1], self.ram[idx + 2], self.ram[idx + 3]])
     }
 
     #[inline(always)]

@@ -184,8 +184,7 @@ impl Mdec {
 
     fn update_scale_flags(&mut self) {
         let mut sym = true;
-        for z in 0..8 {
-            let row = &self.scale_shifted[z];
+        for (z, row) in self.scale_shifted.iter().enumerate() {
             let odd = (z & 1) != 0;
             for x in 0..4 {
                 let expected = if odd { -row[x] } else { row[x] };

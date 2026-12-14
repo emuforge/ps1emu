@@ -173,11 +173,8 @@ impl Cpu {
                                 b_cycles = b_cycles.wrapping_add(u64::from(cost));
                                 b_limit = target_cycle.min(bus.next_event());
                                 self.cop0.set_irq_pending(bus.irq_pending());
-                                b_flags = self.rebuild_flags(
-                                    b_flags,
-                                    self.cop0.interrupt_ready(),
-                                    false,
-                                );
+                                b_flags =
+                                    self.rebuild_flags(b_flags, self.cop0.interrupt_ready(), false);
                                 self.exec_one_cold(
                                     bus,
                                     target_cycle,
@@ -1641,7 +1638,9 @@ impl Cpu {
                         self.mark_non_idle_branch(br_pc, false);
                         return;
                     };
-                    if sw_count != 0 && is_sp == sw_is_sp && !(off + 2 <= sw_off || off >= sw_off + 4)
+                    if sw_count != 0
+                        && is_sp == sw_is_sp
+                        && !(off + 2 <= sw_off || off >= sw_off + 4)
                     {
                         self.mark_non_idle_branch(br_pc, true);
                         return;
@@ -1708,11 +1707,8 @@ impl Cpu {
                     sw_is_sp = is_sp;
                     sw_off = off;
                     sw_new_val = sim_regs[d.rt()];
-                    sw_old_val = if is_sp {
-                        bus.scratchpad_read32(phys)
-                    } else {
-                        bus.ram_read32(phys)
-                    };
+                    sw_old_val =
+                        if is_sp { bus.scratchpad_read32(phys) } else { bus.ram_read32(phys) };
                     mem_is_sp = is_sp;
                     mem_off = off;
                 }
@@ -1861,9 +1857,8 @@ impl Cpu {
                         }
                         op::SLT => {
                             write_reg = d.rd_u8();
-                            write_val = u32::from(
-                                (sim2_regs[d.rs()] as i32) < (sim2_regs[d.rt()] as i32),
-                            );
+                            write_val =
+                                u32::from((sim2_regs[d.rs()] as i32) < (sim2_regs[d.rt()] as i32));
                         }
                         op::SLTU => {
                             write_reg = d.rd_u8();
@@ -2063,8 +2058,15 @@ impl Cpu {
                         _ => 0,
                     };
                 }
-                op::AND | op::OR | op::XOR | op::NOR | op::SLT | op::SLTU | op::SLLV
-                | op::SRLV | op::SRAV => {
+                op::AND
+                | op::OR
+                | op::XOR
+                | op::NOR
+                | op::SLT
+                | op::SLTU
+                | op::SLLV
+                | op::SRLV
+                | op::SRAV => {
                     if rs_t || rt_t {
                         self.mark_non_idle_branch(br_pc, true);
                         return;
@@ -2105,7 +2107,8 @@ impl Cpu {
                         self.mark_non_idle_branch(br_pc, true);
                         return;
                     }
-                    let phys = if step.mem_is_sp { 0x1F80_0000 | step.mem_off } else { step.mem_off };
+                    let phys =
+                        if step.mem_is_sp { 0x1F80_0000 | step.mem_off } else { step.mem_off };
                     let byte = if step.mem_is_sp {
                         bus.scratchpad_read8(phys)
                     } else {
@@ -2123,7 +2126,8 @@ impl Cpu {
                         self.mark_non_idle_branch(br_pc, true);
                         return;
                     }
-                    let phys = if step.mem_is_sp { 0x1F80_0000 | step.mem_off } else { step.mem_off };
+                    let phys =
+                        if step.mem_is_sp { 0x1F80_0000 | step.mem_off } else { step.mem_off };
                     let hw = if step.mem_is_sp {
                         bus.scratchpad_read16(phys)
                     } else {

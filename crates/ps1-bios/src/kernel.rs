@@ -2767,11 +2767,7 @@ fn main_ram_range(addr: u32, len: usize) -> Option<usize> {
         return None;
     }
     let off = (phys & 0x001F_FFFF) as usize;
-    if off.checked_add(len).is_some_and(|end| end <= 0x0020_0000) {
-        Some(off)
-    } else {
-        None
-    }
+    if off.checked_add(len).is_some_and(|end| end <= 0x0020_0000) { Some(off) } else { None }
 }
 
 #[inline]

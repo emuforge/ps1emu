@@ -687,7 +687,8 @@ impl Spu {
         let addr = (self.transfer_cur_addr as usize) & (SPU_RAM_BYTES - 2);
         if (self.transfer_cur_addr & 1) == 0 && addr + len <= SPU_RAM_BYTES {
             if (self.spu_cnt & 0x8040) == 0x8040 && !self.irq_flag {
-                let target = ((u32::from(self.irq_addr) << 3) & (SPU_RAM_BYTES as u32 - 1)) as usize;
+                let target =
+                    ((u32::from(self.irq_addr) << 3) & (SPU_RAM_BYTES as u32 - 1)) as usize;
                 // `ram_write16` triggers IRQ when `(addr & !7) == (target & !7)`.
                 let t_lo = target & !7;
                 let t_hi = t_lo + 8;
@@ -713,7 +714,8 @@ impl Spu {
         let addr = (self.transfer_cur_addr as usize) & (SPU_RAM_BYTES - 2);
         if (self.transfer_cur_addr & 1) == 0 && addr + len <= SPU_RAM_BYTES {
             if (self.spu_cnt & 0x8040) == 0x8040 && !self.irq_flag {
-                let target = ((u32::from(self.irq_addr) << 3) & (SPU_RAM_BYTES as u32 - 1)) as usize;
+                let target =
+                    ((u32::from(self.irq_addr) << 3) & (SPU_RAM_BYTES as u32 - 1)) as usize;
                 let t_lo = target & !7;
                 let t_hi = t_lo + 8;
                 if addr < t_hi && addr + len > t_lo {
@@ -1629,8 +1631,8 @@ impl Spu {
         // Determine if chunked voice-outer execution is safe: either IRQ9 is unarmed, or
         // `irq_target` is guaranteed outside capture RAM and active reverb RAM (per-voice
         // reachability is checked per chunk below).
-        let irq_global_safe = !CHECK_IRQ
-            || (!irq_in_cap && (!reverb_active || irq_target < reverb_base_bytes));
+        let irq_global_safe =
+            !CHECK_IRQ || (!irq_in_cap && (!reverb_active || irq_target < reverb_base_bytes));
 
         if irq_global_safe && samples >= 4 && active_mask != 0 {
             const CHUNK: usize = 128;
@@ -1662,9 +1664,10 @@ impl Spu {
                         let bit = 1u32 << i;
                         let v = &self.voices[i];
                         let use_pmon = (pmon & bit) != 0;
-                        let max_step = if use_pmon { 0x4000u32 } else { u32::from(v.pitch).min(0x4000) };
-                        let max_pc = u64::from(v.pitch_counter)
-                            + (chunk_len as u64) * u64::from(max_step);
+                        let max_step =
+                            if use_pmon { 0x4000u32 } else { u32::from(v.pitch).min(0x4000) };
+                        let max_pc =
+                            u64::from(v.pitch_counter) + (chunk_len as u64) * u64::from(max_step);
                         if v.has_block && max_pc < (28 << 12) {
                             // Voice stays inside its already-decoded 28-sample block: zero RAM reads.
                             continue;
@@ -1674,7 +1677,9 @@ impl Spu {
                         let cur = v.cur_addr & (SPU_RAM_BYTES as u32 - 16);
                         if cur < 0x1000
                             || cur.saturating_add(span) > ram_safe_end
-                            || (CHECK_IRQ && irq_block >= cur && irq_block < cur.saturating_add(span))
+                            || (CHECK_IRQ
+                                && irq_block >= cur
+                                && irq_block < cur.saturating_add(span))
                         {
                             ram_safe = false;
                             break;
@@ -1684,7 +1689,9 @@ impl Spu {
                         let rep = (u32::from(v.repeat_addr) << 3) & (SPU_RAM_BYTES as u32 - 16);
                         let rep_safe = rep >= 0x1000
                             && rep.saturating_add(span) <= ram_safe_end
-                            && (!CHECK_IRQ || irq_block < rep || irq_block >= rep.saturating_add(span));
+                            && (!CHECK_IRQ
+                                || irq_block < rep
+                                || irq_block >= rep.saturating_add(span));
                         if !rep_safe {
                             let mut can_jump_old_rep = false;
                             let mut overridden = false;

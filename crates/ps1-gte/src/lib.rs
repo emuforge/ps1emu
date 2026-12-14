@@ -829,6 +829,7 @@ impl Gte {
     }
 
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     fn rtps_vertex_local<const SF: u32, const LM: bool>(
         flag: &mut u32,
         rt: &[[i16; 3]; 3],
@@ -949,17 +950,16 @@ impl Gte {
         let rt = self.rt;
         let tr = self.tr;
         let tr_safe = Self::tx3_all_safe(tr);
-        let (mac1, mac2, mac3, ir1, ir2, ir3, sz3, xy, div) =
-            Self::rtps_vertex_local::<SF, LM>(
-                &mut flag,
-                &rt,
-                tr,
-                tr_safe,
-                self.h,
-                i64::from(self.ofx),
-                i64::from(self.ofy),
-                self.v[0],
-            );
+        let (mac1, mac2, mac3, ir1, ir2, ir3, sz3, xy, div) = Self::rtps_vertex_local::<SF, LM>(
+            &mut flag,
+            &rt,
+            tr,
+            tr_safe,
+            self.h,
+            i64::from(self.ofx),
+            i64::from(self.ofy),
+            self.v[0],
+        );
         self.mac[1] = mac1;
         self.mac[2] = mac2;
         self.mac[3] = mac3;
@@ -1313,13 +1313,7 @@ impl Gte {
         let bk = self.bk;
         let bk_safe = Self::tx3_all_safe(bk);
         let (mac, ir, c0) = Self::nccs_vertex_local::<SF, LM>(
-            &mut flag,
-            &self.llm,
-            &self.lcm,
-            bk,
-            bk_safe,
-            self.rgbc,
-            self.v[0],
+            &mut flag, &self.llm, &self.lcm, bk, bk_safe, self.rgbc, self.v[0],
         );
         self.mac[1..=3].copy_from_slice(&mac);
         self.ir[1..=3].copy_from_slice(&ir);
@@ -1349,6 +1343,7 @@ impl Gte {
     }
 
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     fn ncds_vertex_local<const SF: u32, const LM: bool>(
         flag: &mut u32,
         llm: &[[i16; 3]; 3],

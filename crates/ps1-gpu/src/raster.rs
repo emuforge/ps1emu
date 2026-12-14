@@ -841,13 +841,29 @@ impl Gpu {
         if !check_mask && !clut_overlaps {
             if no_texwin {
                 self.draw_triangle_tex_unmasked::<false>(
-                    edges, grads, flat_rgb, eff_gouraud, raw_tex, semi_trans, dither, blend_mode,
-                    set_mask, tex,
+                    edges,
+                    grads,
+                    flat_rgb,
+                    eff_gouraud,
+                    raw_tex,
+                    semi_trans,
+                    dither,
+                    blend_mode,
+                    set_mask,
+                    tex,
                 );
             } else {
                 self.draw_triangle_tex_unmasked::<true>(
-                    edges, grads, flat_rgb, eff_gouraud, raw_tex, semi_trans, dither, blend_mode,
-                    set_mask, tex,
+                    edges,
+                    grads,
+                    flat_rgb,
+                    eff_gouraud,
+                    raw_tex,
+                    semi_trans,
+                    dither,
+                    blend_mode,
+                    set_mask,
+                    tex,
                 );
             }
             return;
@@ -993,9 +1009,7 @@ impl Gpu {
 
     fn draw_triangle_flat_opaque(&mut self, mut e: TriEdges, px: u16, check_mask: bool) {
         for y in e.min_y..=e.max_y {
-            if let Some((d_start, d_end)) =
-                e.span()
-            {
+            if let Some((d_start, d_end)) = e.span() {
                 let row = (y as usize) * VRAM_WIDTH;
                 let x_start = (e.min_x + d_start) as usize;
                 let x_end = (e.min_x + d_end) as usize;
@@ -1026,9 +1040,7 @@ impl Gpu {
         check_mask: bool,
     ) {
         for y in e.min_y..=e.max_y {
-            if let Some((d_start, d_end)) =
-                e.span()
-            {
+            if let Some((d_start, d_end)) = e.span() {
                 let row = (y as usize) * VRAM_WIDTH;
                 let x_start = (e.min_x + d_start) as usize;
                 let x_end = (e.min_x + d_end) as usize;
@@ -1055,9 +1067,7 @@ impl Gpu {
         set_mask: u16,
     ) {
         for y in e.min_y..=e.max_y {
-            if let Some((d_start, d_end)) =
-                e.span()
-            {
+            if let Some((d_start, d_end)) = e.span() {
                 let mut r_cur = g.r_row.wrapping_add(d_start.wrapping_mul(g.r_dx));
                 let mut g_cur = g.g_row.wrapping_add(d_start.wrapping_mul(g.g_dx));
                 let mut b_cur = g.b_row.wrapping_add(d_start.wrapping_mul(g.b_dx));
@@ -1266,9 +1276,7 @@ impl Gpu {
         set_mask: u16,
     ) {
         for y in e.min_y..=e.max_y {
-            if let Some((d_start, d_end)) =
-                e.span()
-            {
+            if let Some((d_start, d_end)) = e.span() {
                 let mut r_cur = g.r_row.wrapping_add(d_start.wrapping_mul(g.r_dx));
                 let mut g_cur = g.g_row.wrapping_add(d_start.wrapping_mul(g.g_dx));
                 let mut b_cur = g.b_row.wrapping_add(d_start.wrapping_mul(g.b_dx));
@@ -1333,9 +1341,7 @@ impl Gpu {
     ) {
         let vram = &mut *self.vram;
         for y in e.min_y..=e.max_y {
-            if let Some((d_start, d_end)) =
-                e.span()
-            {
+            if let Some((d_start, d_end)) = e.span() {
                 let mut u_cur = g.u_row.wrapping_add(d_start.wrapping_mul(g.u_dx));
                 let mut v_cur = g.v_row.wrapping_add(d_start.wrapping_mul(g.v_dx));
                 let row = ((y as usize) & (VRAM_HEIGHT - 1)) << 10;
@@ -1613,18 +1619,25 @@ impl Gpu {
                             let (chunks, tail) = dst.as_chunks_mut::<4>();
                             for chunk in chunks {
                                 let nib0 = sample_nibble_4bpp_half::<HAS_TEXWIN>(
-                                    tex_half, tex, u_cur >> 12, v_cur >> 12,
+                                    tex_half,
+                                    tex,
+                                    u_cur >> 12,
+                                    v_cur >> 12,
                                 );
                                 let c0 = unpacked[nib0];
-                                chunk[0] = DITHER_CLAMP5_R
-                                    [(((i32::from(c0.r) * (r_cur >> 12)) >> 4) + d0) as usize & 0x1FF]
-                                    | DITHER_CLAMP5_G[(((i32::from(c0.g) * (g_cur >> 12)) >> 4) + d0)
+                                chunk[0] =
+                                    DITHER_CLAMP5_R[(((i32::from(c0.r) * (r_cur >> 12)) >> 4) + d0)
                                         as usize
                                         & 0x1FF]
-                                    | DITHER_CLAMP5_B[(((i32::from(c0.b) * (b_cur >> 12)) >> 4) + d0)
-                                        as usize
-                                        & 0x1FF]
-                                    | c0.mask;
+                                        | DITHER_CLAMP5_G[(((i32::from(c0.g) * (g_cur >> 12)) >> 4)
+                                            + d0)
+                                            as usize
+                                            & 0x1FF]
+                                        | DITHER_CLAMP5_B[(((i32::from(c0.b) * (b_cur >> 12)) >> 4)
+                                            + d0)
+                                            as usize
+                                            & 0x1FF]
+                                        | c0.mask;
                                 u_cur = u_cur.wrapping_add(g.u_dx);
                                 v_cur = v_cur.wrapping_add(g.v_dx);
                                 r_cur = r_cur.wrapping_add(g.r_dx);
@@ -1632,18 +1645,25 @@ impl Gpu {
                                 b_cur = b_cur.wrapping_add(g.b_dx);
 
                                 let nib1 = sample_nibble_4bpp_half::<HAS_TEXWIN>(
-                                    tex_half, tex, u_cur >> 12, v_cur >> 12,
+                                    tex_half,
+                                    tex,
+                                    u_cur >> 12,
+                                    v_cur >> 12,
                                 );
                                 let c1 = unpacked[nib1];
-                                chunk[1] = DITHER_CLAMP5_R
-                                    [(((i32::from(c1.r) * (r_cur >> 12)) >> 4) + d1) as usize & 0x1FF]
-                                    | DITHER_CLAMP5_G[(((i32::from(c1.g) * (g_cur >> 12)) >> 4) + d1)
+                                chunk[1] =
+                                    DITHER_CLAMP5_R[(((i32::from(c1.r) * (r_cur >> 12)) >> 4) + d1)
                                         as usize
                                         & 0x1FF]
-                                    | DITHER_CLAMP5_B[(((i32::from(c1.b) * (b_cur >> 12)) >> 4) + d1)
-                                        as usize
-                                        & 0x1FF]
-                                    | c1.mask;
+                                        | DITHER_CLAMP5_G[(((i32::from(c1.g) * (g_cur >> 12)) >> 4)
+                                            + d1)
+                                            as usize
+                                            & 0x1FF]
+                                        | DITHER_CLAMP5_B[(((i32::from(c1.b) * (b_cur >> 12)) >> 4)
+                                            + d1)
+                                            as usize
+                                            & 0x1FF]
+                                        | c1.mask;
                                 u_cur = u_cur.wrapping_add(g.u_dx);
                                 v_cur = v_cur.wrapping_add(g.v_dx);
                                 r_cur = r_cur.wrapping_add(g.r_dx);
@@ -1651,18 +1671,25 @@ impl Gpu {
                                 b_cur = b_cur.wrapping_add(g.b_dx);
 
                                 let nib2 = sample_nibble_4bpp_half::<HAS_TEXWIN>(
-                                    tex_half, tex, u_cur >> 12, v_cur >> 12,
+                                    tex_half,
+                                    tex,
+                                    u_cur >> 12,
+                                    v_cur >> 12,
                                 );
                                 let c2 = unpacked[nib2];
-                                chunk[2] = DITHER_CLAMP5_R
-                                    [(((i32::from(c2.r) * (r_cur >> 12)) >> 4) + d2) as usize & 0x1FF]
-                                    | DITHER_CLAMP5_G[(((i32::from(c2.g) * (g_cur >> 12)) >> 4) + d2)
+                                chunk[2] =
+                                    DITHER_CLAMP5_R[(((i32::from(c2.r) * (r_cur >> 12)) >> 4) + d2)
                                         as usize
                                         & 0x1FF]
-                                    | DITHER_CLAMP5_B[(((i32::from(c2.b) * (b_cur >> 12)) >> 4) + d2)
-                                        as usize
-                                        & 0x1FF]
-                                    | c2.mask;
+                                        | DITHER_CLAMP5_G[(((i32::from(c2.g) * (g_cur >> 12)) >> 4)
+                                            + d2)
+                                            as usize
+                                            & 0x1FF]
+                                        | DITHER_CLAMP5_B[(((i32::from(c2.b) * (b_cur >> 12)) >> 4)
+                                            + d2)
+                                            as usize
+                                            & 0x1FF]
+                                        | c2.mask;
                                 u_cur = u_cur.wrapping_add(g.u_dx);
                                 v_cur = v_cur.wrapping_add(g.v_dx);
                                 r_cur = r_cur.wrapping_add(g.r_dx);
@@ -1670,18 +1697,25 @@ impl Gpu {
                                 b_cur = b_cur.wrapping_add(g.b_dx);
 
                                 let nib3 = sample_nibble_4bpp_half::<HAS_TEXWIN>(
-                                    tex_half, tex, u_cur >> 12, v_cur >> 12,
+                                    tex_half,
+                                    tex,
+                                    u_cur >> 12,
+                                    v_cur >> 12,
                                 );
                                 let c3 = unpacked[nib3];
-                                chunk[3] = DITHER_CLAMP5_R
-                                    [(((i32::from(c3.r) * (r_cur >> 12)) >> 4) + d3) as usize & 0x1FF]
-                                    | DITHER_CLAMP5_G[(((i32::from(c3.g) * (g_cur >> 12)) >> 4) + d3)
+                                chunk[3] =
+                                    DITHER_CLAMP5_R[(((i32::from(c3.r) * (r_cur >> 12)) >> 4) + d3)
                                         as usize
                                         & 0x1FF]
-                                    | DITHER_CLAMP5_B[(((i32::from(c3.b) * (b_cur >> 12)) >> 4) + d3)
-                                        as usize
-                                        & 0x1FF]
-                                    | c3.mask;
+                                        | DITHER_CLAMP5_G[(((i32::from(c3.g) * (g_cur >> 12)) >> 4)
+                                            + d3)
+                                            as usize
+                                            & 0x1FF]
+                                        | DITHER_CLAMP5_B[(((i32::from(c3.b) * (b_cur >> 12)) >> 4)
+                                            + d3)
+                                            as usize
+                                            & 0x1FF]
+                                        | c3.mask;
                                 u_cur = u_cur.wrapping_add(g.u_dx);
                                 v_cur = v_cur.wrapping_add(g.v_dx);
                                 r_cur = r_cur.wrapping_add(g.r_dx);
@@ -1690,12 +1724,17 @@ impl Gpu {
                             }
                             for (i, slot) in tail.iter_mut().enumerate() {
                                 let nib = sample_nibble_4bpp_half::<HAS_TEXWIN>(
-                                    tex_half, tex, u_cur >> 12, v_cur >> 12,
+                                    tex_half,
+                                    tex,
+                                    u_cur >> 12,
+                                    v_cur >> 12,
                                 );
                                 let c = unpacked[nib];
                                 let d4 = dither_row[(x_phase + i) & 3];
-                                *slot = DITHER_CLAMP5_R
-                                    [(((i32::from(c.r) * (r_cur >> 12)) >> 4) + d4) as usize & 0x1FF]
+                                *slot = DITHER_CLAMP5_R[(((i32::from(c.r) * (r_cur >> 12)) >> 4)
+                                    + d4)
+                                    as usize
+                                    & 0x1FF]
                                     | DITHER_CLAMP5_G[(((i32::from(c.g) * (g_cur >> 12)) >> 4) + d4)
                                         as usize
                                         & 0x1FF]
@@ -1712,7 +1751,10 @@ impl Gpu {
                         } else {
                             for slot in dst {
                                 let nib = sample_nibble_4bpp_half::<HAS_TEXWIN>(
-                                    tex_half, tex, u_cur >> 12, v_cur >> 12,
+                                    tex_half,
+                                    tex,
+                                    u_cur >> 12,
+                                    v_cur >> 12,
                                 );
                                 let c = unpacked[nib];
                                 *slot = MOD_CLAMP5_R
@@ -1732,7 +1774,10 @@ impl Gpu {
                     } else if rgb_in_range {
                         for (i, slot) in dst.iter_mut().enumerate() {
                             let nib = sample_nibble_4bpp_half::<HAS_TEXWIN>(
-                                tex_half, tex, u_cur >> 12, v_cur >> 12,
+                                tex_half,
+                                tex,
+                                u_cur >> 12,
+                                v_cur >> 12,
                             );
                             if (opaque_mask & (1u16 << nib)) != 0 {
                                 let c = unpacked[nib];
@@ -1764,7 +1809,10 @@ impl Gpu {
                     } else {
                         for (i, slot) in dst.iter_mut().enumerate() {
                             let nib = sample_nibble_4bpp_half::<HAS_TEXWIN>(
-                                tex_half, tex, u_cur >> 12, v_cur >> 12,
+                                tex_half,
+                                tex,
+                                u_cur >> 12,
+                                v_cur >> 12,
                             );
                             if (opaque_mask & (1u16 << nib)) != 0 {
                                 let c = unpacked[nib];
@@ -2085,9 +2133,7 @@ impl Gpu {
     ) {
         let vram = &mut *self.vram;
         for y in e.min_y..=e.max_y {
-            if let Some((d_start, d_end)) =
-                e.span()
-            {
+            if let Some((d_start, d_end)) = e.span() {
                 let mut u_cur = g.u_row.wrapping_add(d_start.wrapping_mul(g.u_dx));
                 let mut v_cur = g.v_row.wrapping_add(d_start.wrapping_mul(g.v_dx));
                 let mut r_cur =
@@ -2242,9 +2288,7 @@ impl Gpu {
         let check_mask = self.check_mask_bit;
         let vram = &mut *self.vram;
         for y in e.min_y..=e.max_y {
-            if let Some((d_start, d_end)) =
-                e.span()
-            {
+            if let Some((d_start, d_end)) = e.span() {
                 let mut u_cur = g.u_row.wrapping_add(d_start.wrapping_mul(g.u_dx));
                 let mut v_cur = g.v_row.wrapping_add(d_start.wrapping_mul(g.v_dx));
                 let mut r_cur = g.r_row.wrapping_add(d_start.wrapping_mul(g.r_dx));
