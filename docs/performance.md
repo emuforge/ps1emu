@@ -11,36 +11,38 @@ All derived caches (pre-decoded instruction lines, reverb work-area offset table
 | Change | Why output is bit-exact |
 |---|---|
 | **64-byte-aligned pre-decoded `ICache` (`DecodedInstr(u64)`)** | Mirrors the 4 KiB hardware instruction cache directly: entries are populated only on I-cache refills and isolated-cache data writes (`SR.IsC`), so RAM and DMA writes cannot desynchronize it. Non-trapping `$0`-destination ALU ops fold to `NOP` while preserving traps (`ADD`, `SUB`, `ADDI`) and `MFHI`/`MFLO` stalls. Rebuilt from cached raw words on `load_state`. |
-| **Self-validating 4,096-line L2 decoded line cache** | On an L1 I-cache miss, `refill_decoded` fetches the exact same bus words in the exact same order and validates `l2.tag == base_addr` and per-word raw word equality before copying pre-decoded instructions. Any self-modifying code or DMA overwrite misses raw-word validation and re-decodes immediately with zero write-side tracking cost. |
-| **Registerized `Cpu::run_until` with intra-line fast burst and lazy IRQ/event refresh** | Keeps `pc`, `next_pc`, `cycles`, `limit`, packed `load_delay`, and `flags` in scalar locals. Stays inside a full valid 4-word L1 cache line (`((pc ^ line_base_pc) & !0xC) == 0`) while kernel-mode, cacheable, non-isolated, and non-IRQ-dirty. Refreshes `limit` and sets `FLAG_IRQ_DIRTY` on every MMIO access (`phys >= 0x1F80_1000`), `MTC0`, `RFE`, `0xFFFE_0130`, exception, or BIOS trap. Preserves exact `Cause.IP2`, GTE-at-IRQ quirk, and `LWL`/`LWR` load-delay merging. |
-| **Split `BusState` RAM/Scratchpad fast paths + HBlank timer catch-up** | Only Main RAM (`phys < 0x0080_0000`) and Scratchpad (`0x1F80_0000..0x1F80_0400`) inline into the CPU loop; BIOS ROM (`watch_bios_reads`), SIO0, CD-ROM, SPU, and IO ports move into `#[cold] #[inline(never)]` helpers. `Timers::on_hblank` avoids a redundant second `catch_up` on every scanline. |
+| **Self-validating 4,096-line L2 decoded line cache + `flush_l1()`** | On an L1 I-cache miss or uncached KSEG1 fetch (`fetch_uncached_decoded`), fetches the exact same bus words in the exact same order and validates `l2.tag == base_addr` and per-word raw word equality before reusing pre-decoded instructions. BIOS `FlushCache` clears only L1 (`flush_l1()`), keeping the self-validating L2 warm across flushes. Any self-modifying code or DMA overwrite misses raw-word validation and re-decodes immediately with zero write-side tracking cost. |
+| **Registerized `Cpu::run_until` with multi-line burst, KSEG1 fast path, and immediate MMIO IRQ refresh** | Keeps `pc`, `next_pc`, `cycles`, `limit`, packed `load_delay`, and `flags` (including `FLAG_NO_CU2`) in scalar locals without extra live registers (using a `0xFFFF_FFFF` sentinel for partial lines and KSEG1). Handles full L1 lines, partial L1 lines, and uncached KSEG1 fetches inside the same hot loop, and resolves `bus.irq_pending()` immediately inside `data_*_slow` and `try_bios_trap_slow` so MMIO accesses no longer force the following instruction through `fetch_slow` / `exec_one_cold`. Preserves exact `Cause.IP2`, GTE-at-IRQ quirk, and `LWL`/`LWR` load-delay merging. |
+| **Bit-exact idle-loop and linear-counter wait fast-forwarding (`try_skip_idle_loop`)** | Short backward `BEQ`/`BNE` branches (`-128..=-4` bytes) carry an L1 candidate bit in unused bit 31 of `DecodedInstr` (cleared on non-idle compute loops so compute loops never re-enter). Supports two mathematically proven wait-loop classes up to `limit - 1`: (1) pure polling loops (0 stores, optional forward internal branches, plus KSEG1 self-spins) whose dry-run returns every register and load-delay slot to its exact starting state; and (2) single-word linear-counter wait loops (such as Sony PsyQ `VSync()`), proven via affine taint tracking over the executed trace to advance one RAM/scratchpad word by `+1` or `-1` per iteration while keeping every final register invariant and every branch outcome identical for `max_safe_skips` iterations. Stops before any timeout boundary, IRQ, or scanline event, and distinguishes 1-trip IRQ counter updates from compute loops via a 2nd-iteration stabilization check. |
+| **Direct `Bus` RAM/Scratchpad/DMA slice paths + `events_dirty` BIOS view** | Exposes `ram_read*`/`ram_write*`/`scratchpad_read*`/`scratchpad_write*`/`fetch_line4` directly on `trait Bus` so `exec_decoded` avoids redundant address classification. Bulk slice transfers accelerate DMA2 (`CpuToVram`), DMA3 (CD-ROM), DMA4 (SPU), DMA6 (OTC), and BIOS `memcpy`/`memmove`/`memset`/`memcmp`/`memchr`/`bcopy`/`bzero`/`bcmp`. `BusHostView::events_dirty` skips redundant `recompute_next_event()` on BIOS traps that touch no scheduled devices, and `deliver_event` avoids heap allocations. |
 
-### GPU Rasterizer and Display Readout (`ps1-gpu`)
+### GPU Rasterizer and Display Readout (`ps1-gpu`, `apps/ps1emu`)
 
 | Change | Why output is bit-exact |
 |---|---|
-| **`i32` triangle edge math and exact scanline span clipping** | Vertex span culling (`|dx| >= 1024 || |dy| >= 512`) runs before edge evaluation, bounding all edge values within `|e| <= 1_045_506` (`i32`). Top-left tie-breaker biases bake into row edge values after one-time `i64` gradient setup; integer ceil/floor division computes the exact inclusive `[d_start..=d_end]` span per scanline and steps attributes with identical wrapping `i32` arithmetic. |
-| **Const-generic inner loops, clamp/dither LUTs, and CLUT/rect LUTs** | Dispatches triangles and rectangles once per primitive across `DEPTH`, `GOURAUD`, `DITHER`, `SEMI_TRANS`, `HAS_TEXWIN`, and `MODE`. Static `DITHER_CLAMP5_{R,G,B}` and `MOD_CLAMP5_{R,G,B}` tables replace per-pixel `.min(255)`/`.clamp(0, 255)`/shift/pack (exhaustively verified across all `32 x 256 x 8` inputs). Monotone span-endpoint checks skip redundant Gouraud clamps when both endpoints lie in `0..=255`. Non-overlapping 4bpp flat triangles precompute 16-entry or 8x16 Bayer pixel LUTs; 4bpp/8bpp rectangles hoist `tv`, split disjoint VRAM slices, cache CLUT/modulated LUTs, and unpack 4 or 2 pixels per halfword. Opaque unmasked draws skip background VRAM reads. |
-| **LUT-based `read_display_rgba` / `read_display_rgb24` and GP0 fills/blits** | Uses a 32,768-entry `RGB555_TO_RGBA` lookup table (exhaustively checked for all 65,536 `u16` values) with contiguous non-wrapping and 2-slice wrapping scanline paths, chunked 24-bit readout, slice `.fill()` for `GP0(02h)`, and `copy_within` for non-overlapping `GP0(80h)` VRAM blits. |
+| **`i32` triangle edge math, single-reciprocal setup, and table-driven span clipping** | Vertex span culling (`|dx| >= 1024 || |dy| >= 512`) bounds all edge values within `|e| <= 1_045_506` (`i32`). One-time triangle setup computes a single 63-bit reciprocal `inv_area = (1u64 << 63).div_ceil(area)` (`div_by_area_exact`) replacing up to 15 `i64` divisions per triangle, and `TriEdges::span()` uses a static 512-entry `INV_EDGE_512` reciprocal table for zero divisions per scanline while matching exact integer ceil/floor bounds. |
+| **Const-generic inner loops, demotions, SIMD Gouraud chunking, and 4bpp/8bpp fast paths** | Demotes constant-color Gouraud triangles to flat (`const_rgb`) and 4bpp semi-transparent triangles with no CLUT bit-15 entries to opaque. Unrolls 4-pixel chunks on disjoint half-VRAM slices (`tex_half`/`dst_half`) for all-opaque 4bpp Gouraud triangles, chunks opaque Gouraud triangles into 4-lane `[i32; 4]` SIMD-friendly loops, caches 8bpp 256-entry CLUTs on the stack for large triangles, and unpacks 4 pixels per halfword in `draw_rect_4bpp_semi_span`. |
+| **Zero-copy `Game::present` and arithmetic `rgb555_to_rgba` readout** | Replaces the 128 KiB static `RGB555_TO_RGBA` lookup table with auto-vectorizable shift/or bit expansion (`(c << 3) | (c >> 2)`, exhaustively verified across all 65,536 `u16` inputs), shrinking `.rodata` and Wasm binary size while avoiding gather misses. `Gpu::read_display_rgba_into` writes directly into `screen.pixels(w, h)` when post-processing is off, eliminating a per-frame RGBA copy. |
 
 ### SPU Audio Mixer (`ps1-spu`)
 
 | Change | Why output is bit-exact |
 |---|---|
 | **Branchless Gaussian interpolation and contiguous sample window** | Merges `prev_tail` (3 samples) and `decoded` (28 samples) into `[i16; 31]` with pre-packed `GAUSS_QUAD: [[i16; 4]; 256]`, eliminating per-tap branches and bounds checks while keeping identical `forge-state` bytes. |
-| **Cached reverb offsets, silent-voice culling, and RAM-safe 128-sample chunking** | Caches pre-reduced `rem_euclid` offsets in `ReverbCache`, deduplicates repeated `same`/`diff` reads, and skips dead reverb RAM work only when writes are off, reverb output volumes are zero, and IRQ9 is unarmed. Hoists batch invariants in `catch_up`, skips silent static voices, accelerates zero-block and filter-0 ADPCM decode, and runs a 128-sample voice-outer chunk loop only when IRQ9 is unarmed and all active voice address spans stay clear of capture (`0x0000..0x0FFF`) and active reverb RAM. |
+| **Exact chunk reachability, filter-1 ADPCM fast path, and bulk DMA** | Uses exact per-voice block reachability, repeat-address loop-flag verification, and chunk-level IRQ9 reachability so the 128-sample voice-outer chunk loop stays active even when IRQ9 is armed or unused voices carry `repeat_addr == 0`. Adds a dedicated filter-1 ADPCM decode path, removes redundant clamps, and exposes bulk `write_dma_bytes`/`read_dma_bytes`/`push_cd_audio_slice` helpers. |
 
-### GTE, MDEC, CD-ROM, and Apps (`ps1-gte`, `ps1-mdec`, `ps1-cdrom`, `apps/*`)
+### GTE, MDEC, CD-ROM, and Build Profile (`ps1-gte`, `ps1-mdec`, `ps1-cdrom`, `Cargo.toml`)
 
 | Change | Why output is bit-exact |
 |---|---|
-| **Sparse `i32` MDEC IDCT, hoisted 2x2 chroma, and batched FIFO output** | Tracks a 64-bit non-zero AC mask (`rle_nz_mask`) and cached shifted `scale_table` rows to skip zero columns/rows while preserving the uploaded `scale_table` math exactly; hoists BT.601 chroma deltas once per 2x2 luma quad and packs words directly into `out_fifo`. |
-| **Tightened GTE MAC/clamp/UNR helpers** | Removes mathematically impossible 44-bit overflow checks on zero-translation ops, adds a single-compare safe-`tx` path with a `#[cold]` checked fallback, factors `NCLIP` to 3 multiplies, narrows `unr_divide` intermediates to `u32` (exhaustively verified across all 65,536 `sz3` values), and monomorphizes `sf`/`lm` helpers. |
-| **Zero-allocation CD-ROM responses/sectors and app frame buffers** | Replaces per-command/sector `Vec<u8>` allocations with inline `Copy` `QueuedResponse` and a fixed 16-slot `Box<[[u8; 2352]; 16]>` sector pool with manual `forge-state` wire-format compatibility, optimizes XA-ADPCM 29-tap zigzag resampling, and removes redundant overscan/RGB copies in `apps/ps1emu` and `apps/ps1emu-lab`. |
+| **Monomorphized GTE hot paths, direct FIFO writes, and cold rare variants** | Specializes `RTPT`, `RTPS`, `MVMVA`, `NCDT`, `NCCT`, `NCDS`, and `NCCS` on `(SF, LM)` with rare combinations moved to `#[cold] #[inline(never)]` helpers so hot `(12, false)` paths inline directly into `Gte::execute`. Writes `sz`/`sxy`/`rgb` directly without 3x FIFO shifts, eliminates dead vertex 0/1 writes, combines `tx` safety checks into `tx3_all_safe`, accumulates `flag` in a local `u32`, and borrows matrices in `MVMVA`. |
+| **Symmetric butterfly MDEC IDCT and uniform DC fast path** | Caches `scale_symmetric` and `scale_row0_uniform` when the 64-word `scale_table` is uploaded, enabling a 2-multiply uniform DC-only IDCT and a 4-lane even/odd symmetric butterfly IDCT (50% fewer MACs) that produces bit-identical sums. |
+| **Unity-ATV, mono, and 32-lane XA-ADPCM resampling + bulk CD DMA** | Fast-paths unity ATV `[0x80, 0, 0x80, 0]` mixing, skips duplicate right-channel filtering on mono XA sectors, uses a 32-lane zero-padded zigzag FIR kernel, and adds bulk `read_dma_slice`. |
+| **Release profile `lto = "thin"` + `codegen-units = 1`** | Enables full intra-crate IPO across the hot CPU/GPU/SPU modules while keeping fast build times. |
 
 ## Measured results
 
-Measured on **2026-12-13** on an **AMD Ryzen 9 5950X** (16 cores / 32 threads, Linux x86_64), comparing baseline commit `16ea653` against optimized commit `f2d1344` using release builds of `ps1emu-dev` (`cargo build --release -p ps1emu-dev`).
+Measured on **2026-12-13** on an **AMD Ryzen 9 5950X** (16 cores / 32 threads, Linux x86_64) using release builds of `ps1emu-dev` (`cargo build --release -p ps1emu-dev`). Round 1 compared `16ea653` to `f2d1344`; Round 2 compared `41500d2` (post-Round-1 `main`) to `4867e7e`.
 
 ### Single-threaded headless (`ps1emu-dev boot-disc` + `perf stat`)
 
@@ -53,17 +55,19 @@ perf stat -e cycles:u,instructions:u ./target/release/ps1emu-dev boot-disc <disc
   --press 1500:15:cross --press 1800:15:start --press 2100:15:cross
 ```
 
-| Workload | Frames | Baseline FPS | Optimized FPS | Speedup | `cycles:u` delta | `instructions:u` delta |
-|---|---:|---:|---:|---:|---:|---:|
-| *Bloody Roar II* (3D fighter, `.zip`) | 2400 | 255.9 | **723.5** | **2.83x** | -58.1% | -60.7% |
-| *Tobal 2* (512x484i 3D fighter, `.zip`) | 3600 | 245.2 | **574.8** | **2.34x** | -51.8% | -55.1% |
-| *Castlevania: Symphony of the Night* (`.chd`) | 2400 | 337.0 | **711.3** | **2.11x** | -52.7% | -52.6% |
-| *Spyro the Dragon* (3D platformer, `.chd`) | 3600 | 287.4 | **604.1** | **2.10x** | -52.1% | -53.1% |
-| *Crash Bandicoot: Warped* (3D, `.chd`) | 2400 | 323.2 | **671.4** | **2.08x** | -51.5% | -49.4% |
-| *Tekken 3* (368x480i 3D fighter, `.zip`) | 3600 | 237.8 | **485.4** | **2.04x** | -45.8% | -50.0% |
-| *Chrono Cross* (640x432, `.chd`) | 2400 | 304.6 | **611.3** | **2.01x** | -49.7% | -51.6% |
+| Workload | Frames | Original (`16ea653`) | Round-1 (`41500d2`) | Round-2 (`4867e7e`) | Round-2 vs Round-1 | `cycles:u` vs Round-1 | `instructions:u` vs Round-1 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| *Gran Turismo 2* (`.chd`) | 2400 | - | 843.3 fps | **2,382.1 fps** | **2.82x** | -64.8% | -71.8% |
+| *Castlevania: Symphony of the Night* (`.chd`) | 2400 | 337.0 fps | 763.1 fps | **1,669.5 fps** | **2.19x** | -54.3% | -58.2% |
+| *Bloody Roar II* (3D fighter, `.zip`) | 2400 | 255.9 fps | 776.9 fps | **1,573.9 fps** | **2.03x** | -38.2% | -51.7% |
+| *Crash Bandicoot: Warped* (3D, `.chd`) | 2400 | 323.2 fps | 696.3 fps | **1,124.4 fps** | **1.61x** | -38.2% | -45.2% |
+| *Spyro the Dragon* (3D platformer, `.chd`) | 3600 | 287.4 fps | 638.0 fps | **866.7 fps** | **1.36x** | -26.3% | -35.1% |
+| *Tobal 2* (512x484i 3D fighter, `.zip`) | 3600 | 245.2 fps | 593.4 fps | **723.3 fps** | **1.22x** | -14.7% | -20.7% |
+| *Chrono Cross* (640x432, `.chd`) | 2400 | 304.6 fps | 648.3 fps | **772.2 fps** | **1.19x** | -16.8% | -24.6% |
+| *Tekken 3* (368x480i 3D fighter, `.zip`) | 3600 | 237.8 fps | 521.7 fps | **545.4 fps** | **1.05x** | -4.4% | -5.7% |
+| *Metal Gear Solid* (`.chd`) | 2400 | - | 574.1 fps | **587.0 fps** | **1.02x** | -2.4% | -6.7% |
 
-Note: `.zip` titles include one-time deflate decompression inside the `cycles:u`/`instructions:u` totals; pure emulation gains are slightly higher than the process-wide `cycles:u` percentage.
+Note: `.zip` and `.chd` streaming titles include disc decompression (`miniz_oxide` accounts for 16% to 19% of total CPU time on *Tekken 3* and *Metal Gear Solid*); pure emulation gains are higher than process-wide totals.
 
 ### Multi-threaded 145-disc library sweep (16 threads, 2400 frames per disc)
 
@@ -73,32 +77,39 @@ Reproduce command:
 ./target/release/ps1emu-dev sweep-compare /path/to/discs --threads 16 --frames 2400
 ```
 
-| Metric (145 discs, 348,000 frames) | Baseline (`16ea653`) | Optimized (`f2d1344`) | Change |
-|---|---:|---:|---:|
-| Total wall time (incl. disc I/O & decompression) | 88.6 s | **47.5 s** | **1.87x faster (-46.4%)** |
-| Total emulation CPU time (`sum(2400 / fps)`) | 1,192.8 s | **589.9 s** | **2.02x faster (-50.5% CPU)** |
-| Mean FPS across 145 discs (16 threads) | 299.0 fps | **614.6 fps** | **2.06x** |
-| Median FPS across 145 discs (16 threads) | 303.0 fps | **631.0 fps** | **2.08x** |
-| P10 / P90 FPS | 239 / 352 fps | **454 / 734 fps** | **1.90x / 2.09x** |
-| Min / Max FPS | 192 / 413 fps | **326 / 897 fps** | **1.70x / 2.17x** |
-| Telemetry parity across all 145 discs | 145 / 145 | **145 / 145 exact** | **0 mismatches** |
+| Metric (145 discs, 348,000 frames) | Original (`16ea653`) | Round-1 (`41500d2`) | Round-2 (`4867e7e`) | Round-2 vs Round-1 (vs Original) |
+|---|---:|---:|---:|---:|
+| Total wall time (incl. disc I/O & decompression) | 88.6 s | 49.2 s | **31.9 s** | **1.54x** (**2.77x**) |
+| Total emulation CPU time (`sum(2400 / fps)`) | 1,192.8 s | 617.7 s | **344.2 s** | **1.79x / -44.3%** (**3.47x / -71.1%**) |
+| Mean FPS across 145 discs (16 threads) | 299.0 fps | 587.6 fps | **1,362.2 fps** | **2.32x** (**4.56x**) |
+| Median FPS across 145 discs (16 threads) | 303.0 fps | 599.0 fps | **1,134.0 fps** | **1.89x** (**3.74x**) |
+| P10 / P90 FPS | 239 / 352 fps | 442 / 696 fps | **529 / 2,623 fps** | **1.20x / 3.77x** |
+| Min / Max FPS | 192 / 413 fps | 311 / 870 fps | **467 / 3,563 fps** | **1.50x / 4.10x** |
+| Telemetry parity across all 145 discs | 145 / 145 | 145 / 145 | **145 / 145 exact** | **0 mismatches (0 regressions, min +14%)** |
+
+Notable 16-thread library peaks at `4867e7e`: *Final Fantasy Tactics* (`3,563 fps`, 5.46x vs Round-1), *Final Fantasy IX* (`3,421 fps`, 3.93x), *Resident Evil 3* (`3,290 fps`, 4.88x), *Resident Evil 2* (`3,178 fps`, 4.65x), *Castlevania Chronicles* (`2,942 fps`, 4.06x), *Xenogears* (`2,920 fps`, 3.79x), *Breath of Fire IV* (`2,664 fps`, 3.83x), and *Final Fantasy VII* (`2,623 fps`, 3.83x).
 
 ### WebAssembly (`apps/ps1emu-wasm`)
 
 Verified with `forge/release/build-wasm.sh` (`wasm32-unknown-unknown`, `-C target-feature=+simd128`, `opt-level=3`, fat LTO, `codegen-units=1`, `panic=abort`, strip, and Node instantiation smoke test):
 
-- Output: `ps1emu.wasm` (`1216.5 KiB` raw, `439 KiB` zipped), **0 host imports**, 15 settings, 16 buttons.
+- Output: `ps1emu.wasm` (`1195.8 KiB` raw, `433 KiB` zipped, down 20.7 KiB from Round-1 after removing the 128 KiB `RGB555_TO_RGBA` LUT), **0 host imports**, 15 settings, 16 buttons.
 
 ## How equivalence was proved
 
-1. **Per-frame video hashes and WAV audio parity:** On 8 diverse discs (*Crash Bandicoot: Warped*, *Castlevania: Symphony of the Night*, *Chrono Cross*, *Gran Turismo 2*, *Metal Gear Solid*, *Tekken 3*, *Tobal 2*, and *Spyro the Dragon*; 22,800 frames total), `boot-disc --trace-frames --dump-wav` produced zero diff on every frame's display hash/PC/IRQ trace and byte-for-byte identical PCM WAV audio after every single commit.
-2. **145-disc library parity:** All 145 discs in the 16-thread `sweep-compare` run matched baseline `16ea653` on every reported metric (`nb`, `uq`, `tu`, `ta`, `si`, `aud`, `flt`, `to`, `pc`, and health status).
+1. **Per-frame video hashes and WAV audio parity:** On 9 diverse discs (*Bloody Roar II*, *Tobal 2*, *Castlevania: Symphony of the Night*, *Spyro the Dragon*, *Crash Bandicoot: Warped*, *Tekken 3*, *Chrono Cross*, *Gran Turismo 2*, and *Metal Gear Solid*; 25,200 frames total), `boot-disc --trace-frames --dump-wav` produced zero diff on every frame's display hash/PC/IRQ trace and byte-for-byte identical PCM WAV audio after every single commit.
+2. **145-disc library parity:** All 145 discs in the 16-thread `sweep-compare` run matched baseline `41500d2` (and original `16ea653`) on every reported metric (`nb`, `uq`, `tu`, `ta`, `si`, `aud`, `flt`, `to`, `pc`, and health status).
 3. **Hardware and randomized reference unit tests:**
-   - All 55,000 `SingleStepTests/r3000` hardware instruction tests plus unit tests for `run_until` vs `step`, L2 self-modifying-code validation, intra-line misalignment/control exits, GTE-at-IRQ quirk, and `ICache` savestate reload.
-   - Exhaustive and randomized verbatim-reference equivalence tests in `ps1-gpu` (span math, 1,000+ randomized triangles/rects, all 65,536 RGB555 values, all `32 x 256 x 8` modulation/dither inputs), `ps1-spu` (voices, ADPCM, noise, chained PMON, reverb, capture, IRQ9, randomized fuzzing), `ps1-gte` (all 22 commands, all 256 `MVMVA` variants, all 65,536 `UNR` divide inputs, all 20 `FLAG` bits), `ps1-mdec` (all 4 output depths, tables, mid-stream savestates), and `ps1-cdrom` (sector pool cycling, XA-ADPCM modes, and legacy `forge-state` wire-format parity).
+   - All 55,000 `SingleStepTests/r3000` hardware instruction tests plus unit tests for `run_until` vs `step`, idle-loop and linear-counter fast-forwarding (including mid-wait IRQ counter updates and exact timeout triggers), L2 self-modifying-code validation, intra-line misalignment/control exits, GTE-at-IRQ quirk, and `ICache` savestate reload.
+   - Exhaustive and randomized verbatim-reference equivalence tests in `ps1-gpu` (span math, 1,000+ randomized triangles/rects, all 65,536 RGB555 values, all `32 x 256 x 8` modulation/dither inputs), `ps1-spu` (voices, ADPCM, noise, chained PMON, reverb, capture, IRQ9, randomized fuzzing), `ps1-gte` (all 22 commands, all 256 `MVMVA` variants, all 65,536 `UNR` divide inputs, all 20 `FLAG` bits), `ps1-mdec` (all 4 output depths, symmetric/DC IDCT, tables, mid-stream savestates), and `ps1-cdrom` (sector pool cycling, XA-ADPCM modes, and legacy `forge-state` wire-format parity).
 
 ## What was tried and left out
 
 | Idea | Result |
 |---|---|
 | Unconditional branchless `regs[0] = 0` writeback in `Cpu::exec_decoded` | Regressed all three CPU microbenchmarks by 6% to 10% due to store-buffer pressure on `$0`; left out in favor of folding `$0`-destination ALU ops to `NOP` at decode time. |
+| Removing `#[cold]` from `ICache::refill_decoded` | Regressed `instructions:u` by +0.6% to +0.9% across 4/5 titles because LLVM stopped prioritizing the L1 hit path in `Cpu::run_until`; kept `#[cold]`. |
+| Adding extra live state (`line_valid` or `max_words`) to `Cpu::run_until` inner loop | Exhausted x86_64 GPRs, adding +955M branches or +1.5B to +2.3B instructions from stack spills; replaced with a zero-extra-register `0xFFFF_FFFF` sentinel in `line_base_pc`. |
+| Deferring `next_scanline_cycle` or skipping `Timers::catch_up` in `on_hblank` | Caused 1-instruction PC drifts on `chrono_cross`, `bloody_roar2`, and `mgs` because `BusState::on_bios_trap` observes `self.current_cycle` updated at scanline events; kept exact scanline event cadence and skipped wait cycles inside each scanline instead. |
+| Unguarded `try_skip_idle_loop` across all 7 branch opcodes | Added +1.3B to +2.6B instructions on compute loops; replaced with L1 candidate bit clearing on `BEQ`/`BNE` plus `last_non_idle_br_pc` for single-line loops. |
+| `lto = "fat"` + `codegen-units = 1` in `[profile.release]` | Flat total cycles (-0.3%) vs `lto = "thin"` + `codegen-units = 4` while increasing retired instructions (+1.5%) and link time (18.6s); `lto = "thin"` + `codegen-units = 1` beat both (-1.5% cycles, 10.8s build). |
