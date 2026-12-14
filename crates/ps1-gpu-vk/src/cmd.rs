@@ -1009,7 +1009,9 @@ mod tests {
             tex,
             pgxp: None,
         };
-        assert!(pack_draw_cmd_into(&tri, &mut prim_buf, &mut bbox_buf, None, false, false).is_some());
+        assert!(
+            pack_draw_cmd_into(&tri, &mut prim_buf, &mut bbox_buf, None, false, false).is_some()
+        );
         let aux2 = u32::from_ne_bytes(prim_buf[38 * 4..39 * 4].try_into().unwrap());
         assert_eq!(aux2, 16 | (32 << 8) | (47 << 16) | (63 << 24));
 
@@ -1035,7 +1037,9 @@ mod tests {
             draw_area: [0, 0, 319, 239],
             tex,
         };
-        assert!(pack_draw_cmd_into(&rect, &mut prim_buf, &mut bbox_buf, None, false, false).is_some());
+        assert!(
+            pack_draw_cmd_into(&rect, &mut prim_buf, &mut bbox_buf, None, false, false).is_some()
+        );
         let aux2_rect = u32::from_ne_bytes(prim_buf[38 * 4..39 * 4].try_into().unwrap());
         assert_eq!(aux2_rect, 20 | (40 << 8) | (35 << 16) | (47 << 24));
 
@@ -1061,7 +1065,10 @@ mod tests {
             draw_area: [0, 0, 319, 239],
             tex,
         };
-        assert!(pack_draw_cmd_into(&wrap_rect, &mut prim_buf, &mut bbox_buf, None, false, false).is_some());
+        assert!(
+            pack_draw_cmd_into(&wrap_rect, &mut prim_buf, &mut bbox_buf, None, false, false)
+                .is_some()
+        );
         let aux2_wrap = u32::from_ne_bytes(prim_buf[38 * 4..39 * 4].try_into().unwrap());
         assert_eq!(aux2_wrap, (40 << 8) | (255 << 16) | (47 << 24));
     }

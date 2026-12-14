@@ -22,7 +22,7 @@ on ps1emu belongs in its compatibility database on emuforge.org, and never here.
 
 | App | Crate | State |
 |---|---|---|
-| Standalone desktop app | `apps/ps1emu` | Implemented on `forge-app`: window/fullscreen, menu overlay, live CPU execution mode (Automatic/JIT/Interpreter on x86_64 Unix) and Vulkan/CPU GPU backend & render scale (1x/2x/4x, texture filtering, anisotropic filtering, FXAA) on native builds, DualShock/Digital controls with `ps1emu-controller.svg`, 10 savestate slots, two 128 KiB memory card slots, default-built extras (autofire, overscan, NTSC blend) |
+| Standalone desktop app | `apps/ps1emu` | Implemented on `forge-app`: window/fullscreen, menu overlay, live CPU execution mode (Automatic/JIT/Interpreter on x86_64 Unix) and Vulkan/CPU GPU backend & render scale (1x/2x/4x, texture filtering, anisotropic filtering, FXAA) on native builds, DualShock/Digital controls with `ps1emu-controller.svg`, 10 savestate slots, two 128 KiB memory card slots, default-built extras (`autofire`, `overscan`, `ntsc`, `ps1-pgxp`, `ps1-truecolor`, `ps1-mdec-chroma`, `ps1-deinterlace`, `ps1-ram8m`, `ps1-texfilter`, `ps1-downsample`) |
 | Libretro & C API core | `apps/ps1emu-libretro` | Implemented on `forge-libretro` and `forge-c` |
 | Compatibility lab | `apps/ps1emu-lab` | Implemented on `forge-sweep` |
 | WebAssembly build | `apps/ps1emu-wasm` | Implemented on `forge-wasm`: standalone `wasm32-unknown-unknown` core with zero host imports |
@@ -36,7 +36,6 @@ and what is missing here. Take a row out when a test shows that it is kept.
 | | Missing |
 |---|---|
 | 6 | Rewind and fast forward (shared in forge) |
-| 7 | Optional PGXP and true-color extras (planned on top of the Vulkan backend) |
 | 8 | Multi-disc `.m3u` live disc swap (shared work in `forge-disc` and `forge-app`) |
 | 9 | Automated speed-standard benchmark wiring |
 | 10 | Complete crate attribution audit before first tagged release |
@@ -47,5 +46,5 @@ and what is missing here. Take a row out when a test shows that it is kept.
   interpolation table, the reverb's resampling filter and the XA resampler (`crates/ps1-tables`). psx-spx
   says the XA ones are only nearly exact. See [the sound unit](hw/spu.md) and [the CD-ROM drive](hw/cdrom.md).
 - **CPU timing ([CPU](hw/cpu.md)):** Simplified cache-miss/uncached wait-states (no full DRAM wait-state or write-queue stall model yet); COP0 debug breakpoint trapping (`DCIC`) not yet wired; COP2 store delay is immediate.
-- **480i deinterlacing:** Currently displays raw interlaced fields; configurable bob/weave deinterlacing is planned.
+- **480i deinterlacing:** Implemented via the default-built `extras/ps1-deinterlace` extra (Off, Bob, Weave, Motion-Adaptive, and Force Progressive).
 - **Peripherals:** Digital Pad and DualShock Analog Controller (including rumble hookup) are implemented; PlayStation Mouse, light gun, and Multitap are planned.
