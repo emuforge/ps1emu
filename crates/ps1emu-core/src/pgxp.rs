@@ -31,6 +31,19 @@ pub trait PgxpBusHook: GtePrecisionHook + Send {
         (core::ptr::null(), 0)
     }
 
+    /// Packed Main RAM shadow-validity bitmap slice (`1 bit` per 32-bit Main RAM word,
+    /// `slice[idx >> 6] & (1u64 << (idx & 63))`) for safe fast-path checks in DMA2 and core code.
+    /// Returns an empty slice if unavailable.
+    fn ram_valid_bitmap_slice(&self) -> &[u64] {
+        &[]
+    }
+
+    /// Returns `true` when `lookup_dma_vertex` may still return a vertex from a screen-coordinate
+    /// vertex cache even when the Main RAM shadow bitmap bit for that word is clear.
+    fn uses_vertex_cache(&self) -> bool {
+        false
+    }
+
     /// Clear all transient shadow memory, register shadows, and caches (on reset or load state).
     fn reset(&mut self);
 

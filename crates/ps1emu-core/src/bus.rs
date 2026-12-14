@@ -703,6 +703,11 @@ impl BusState {
                     2 => {
                         // Linked-list mode (ordering table -> GP0)
                         let mut addr = ch.madr & 0x00FF_FFFC;
+                        let pgxp = self.pgxp.as_deref();
+                        let bmp: &[u64] = pgxp.map_or(&[], |p| {
+                            if p.uses_vertex_cache() { &[] } else { p.ram_valid_bitmap_slice() }
+                        });
+                        let use_bitmap = bmp.len() >= (ram_len >> 8);
                         // Guard against cyclic lists in buggy tests (`dma/chain-looping`).
                         for _ in 0..65_536 {
                             if addr >= 0x0080_0000 {
@@ -710,34 +715,114 @@ impl BusState {
                                 self.dma.signal_bus_error(ch_idx);
                                 break;
                             }
-                            let header = self.ram_read32(addr);
+                            let hdr_off = (addr & word_mask) as usize;
+                            let header = u32::from_le_bytes([
+                                self.ram[hdr_off],
+                                self.ram[hdr_off + 1],
+                                self.ram[hdr_off + 2],
+                                self.ram[hdr_off + 3],
+                            ]);
                             let count = (header >> 24) as usize;
                             if count > 0 {
-                                if self.pgxp.is_some() {
-                                    let mut cur = addr;
-                                    for _ in 0..count {
-                                        cur = cur.wrapping_add(4) & word_mask;
-                                        let word_off = cur as usize;
-                                        let word = self.ram_read32(cur);
-                                        let vert = self
-                                            .pgxp
-                                            .as_deref()
-                                            .and_then(|p| p.lookup_dma_vertex(word_off, word));
-                                        self.gpu.write_gp0_pgxp(word, vert);
-                                    }
-                                } else {
-                                    let start = (addr.wrapping_add(4) & word_mask) as usize;
-                                    let byte_len = count * 4;
-                                    if start + byte_len <= ram_len {
-                                        self.gpu
-                                            .write_gp0_bytes(&self.ram[start..start + byte_len]);
+                                let start = (addr.wrapping_add(4) & word_mask) as usize;
+                                let byte_len = count * 4;
+                                if let Some(p) = pgxp {
+                                    if use_bitmap && start + byte_len <= ram_len {
+                                        let first_w = start >> 2;
+                                        let bit_off = first_w & 63;
+                                        if bit_off + count <= 64 {
+                                            let mask = if count == 64 {
+                                                u64::MAX
+                                            } else {
+                                                ((1u64 << count) - 1) << bit_off
+                                            };
+                                            let bits = bmp[first_w >> 6] & mask;
+                                            if bits == 0 {
+                                                self.gpu.write_gp0_bytes(
+                                                    &self.ram[start..start + byte_len],
+                                                );
+                                            } else {
+                                                let pkt_bits = bits >> bit_off;
+                                                let pkt = &self.ram[start..start + byte_len];
+                                                for (k, wb) in
+                                                    pkt.as_chunks::<4>().0.iter().enumerate()
+                                                {
+                                                    let word = u32::from_le_bytes(*wb);
+                                                    let vert = if ((pkt_bits >> k) & 1) != 0 {
+                                                        p.lookup_dma_vertex(start + k * 4, word)
+                                                    } else {
+                                                        None
+                                                    };
+                                                    self.gpu.write_gp0_pgxp(word, vert);
+                                                }
+                                            }
+                                        } else {
+                                            let pkt = &self.ram[start..start + byte_len];
+                                            let mut any_shadow = false;
+                                            for k in 0..count {
+                                                let w = first_w + k;
+                                                if (bmp[w >> 6] & (1u64 << (w & 63))) != 0 {
+                                                    any_shadow = true;
+                                                    break;
+                                                }
+                                            }
+                                            if !any_shadow {
+                                                self.gpu.write_gp0_bytes(pkt);
+                                            } else {
+                                                for (k, wb) in
+                                                    pkt.as_chunks::<4>().0.iter().enumerate()
+                                                {
+                                                    let word = u32::from_le_bytes(*wb);
+                                                    let w = first_w + k;
+                                                    let has_bit =
+                                                        (bmp[w >> 6] & (1u64 << (w & 63))) != 0;
+                                                    let vert = if has_bit {
+                                                        p.lookup_dma_vertex(start + k * 4, word)
+                                                    } else {
+                                                        None
+                                                    };
+                                                    self.gpu.write_gp0_pgxp(word, vert);
+                                                }
+                                            }
+                                        }
                                     } else {
                                         let mut cur = addr;
                                         for _ in 0..count {
                                             cur = cur.wrapping_add(4) & word_mask;
-                                            let word = self.ram_read32(cur);
-                                            self.gpu.write_gp0(word);
+                                            let word_off = cur as usize;
+                                            let word = u32::from_le_bytes([
+                                                self.ram[word_off],
+                                                self.ram[word_off + 1],
+                                                self.ram[word_off + 2],
+                                                self.ram[word_off + 3],
+                                            ]);
+                                            let vert = if use_bitmap {
+                                                let w = word_off >> 2;
+                                                if (bmp[w >> 6] & (1u64 << (w & 63))) != 0 {
+                                                    p.lookup_dma_vertex(word_off, word)
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                p.lookup_dma_vertex(word_off, word)
+                                            };
+                                            self.gpu.write_gp0_pgxp(word, vert);
                                         }
+                                    }
+                                } else if start + byte_len <= ram_len {
+                                    self.gpu.write_gp0_bytes(&self.ram[start..start + byte_len]);
+                                } else {
+                                    let mut cur = addr;
+                                    for _ in 0..count {
+                                        cur = cur.wrapping_add(4) & word_mask;
+                                        let word_off = cur as usize;
+                                        let word = u32::from_le_bytes([
+                                            self.ram[word_off],
+                                            self.ram[word_off + 1],
+                                            self.ram[word_off + 2],
+                                            self.ram[word_off + 3],
+                                        ]);
+                                        self.gpu.write_gp0(word);
                                     }
                                 }
                             }
@@ -760,20 +845,44 @@ impl BusState {
                         let byte_len = (total as usize) * 4;
                         let start = (addr & word_mask) as usize;
                         if ch.from_ram() {
-                            if self.pgxp.is_some() {
+                            // Bulk VRAM uploads (`GP0(A0h)`) carry raw pixels/CLUTs, never PGXP
+                            // vertices, so always take the bulk `write_gp0_bytes` fast path when
+                            // the entire transfer stays inside `CpuToVram`.
+                            let bulk_ok = step == 4
+                                && start + byte_len <= ram_len
+                                && (self.pgxp.is_none()
+                                    || self.gpu.remaining_vram_upload_words() >= total as usize);
+                            if bulk_ok {
+                                self.gpu.write_gp0_bytes(&self.ram[start..start + byte_len]);
+                                addr = addr.wrapping_add(total * 4) & 0x00FF_FFFC;
+                            } else if let Some(p) = self.pgxp.as_deref() {
+                                let bmp: &[u64] = if p.uses_vertex_cache() {
+                                    &[]
+                                } else {
+                                    p.ram_valid_bitmap_slice()
+                                };
+                                let use_bitmap = bmp.len() >= (ram_len >> 8);
                                 for _ in 0..total {
                                     let word_off = (addr & word_mask) as usize;
-                                    let word = self.ram_read32(addr);
-                                    let vert = self
-                                        .pgxp
-                                        .as_deref()
-                                        .and_then(|p| p.lookup_dma_vertex(word_off, word));
+                                    let word = u32::from_le_bytes([
+                                        self.ram[word_off],
+                                        self.ram[word_off + 1],
+                                        self.ram[word_off + 2],
+                                        self.ram[word_off + 3],
+                                    ]);
+                                    let vert = if use_bitmap {
+                                        let w = word_off >> 2;
+                                        if (bmp[w >> 6] & (1u64 << (w & 63))) != 0 {
+                                            p.lookup_dma_vertex(word_off, word)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        p.lookup_dma_vertex(word_off, word)
+                                    };
                                     self.gpu.write_gp0_pgxp(word, vert);
                                     addr = addr.wrapping_add_signed(step) & 0x00FF_FFFC;
                                 }
-                            } else if step == 4 && start + byte_len <= ram_len {
-                                self.gpu.write_gp0_bytes(&self.ram[start..start + byte_len]);
-                                addr = addr.wrapping_add(total * 4) & 0x00FF_FFFC;
                             } else {
                                 for _ in 0..total {
                                     let word = self.ram_read32(addr);

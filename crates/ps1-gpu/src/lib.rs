@@ -1006,6 +1006,24 @@ impl Gpu {
         }
     }
 
+    /// Number of 32-bit GP0 words remaining in an active `GP0(A0h)` CPU-to-VRAM upload,
+    /// or `0` if the GPU is not currently in `CpuToVram` mode.
+    #[inline]
+    pub fn remaining_vram_upload_words(&self) -> usize {
+        match self.mode {
+            Gp0Mode::CpuToVram { width, height, cur_x, cur_y, .. } => {
+                let total_halfs = width * height;
+                let done_halfs = if self.backend.is_some() {
+                    self.upload_start_half + self.upload_buf.len() / 2
+                } else {
+                    cur_y * width + cur_x
+                };
+                total_halfs.saturating_sub(done_halfs).div_ceil(2)
+            }
+            _ => 0,
+        }
+    }
+
     /// Write a 32-bit command or data word to `GP0` (`0x1F80_1810`) accompanied by an
     /// optional PGXP high-precision vertex (before GPU drawing offset is applied).
     ///

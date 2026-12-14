@@ -798,6 +798,16 @@ impl PgxpBusHook for PgxpState {
         }
     }
 
+    #[inline]
+    fn ram_valid_bitmap_slice(&self) -> &[u64] {
+        &self.ram_valid_bitmap
+    }
+
+    #[inline]
+    fn uses_vertex_cache(&self) -> bool {
+        self.config.vertex_cache && !self.vertex_cache.is_empty()
+    }
+
     fn reset(&mut self) {
         self.ram_shadow.fill(PgxpValue::INVALID);
         self.ram_valid_bitmap.fill(0);
