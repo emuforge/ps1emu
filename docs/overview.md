@@ -37,9 +37,9 @@ If somebody is missing or something is wrong, please say so: that comes first.
 - **Pure-Rust modular hardware core:** separate `#![forbid(unsafe_code)]` crates for the R3000A CPU, GTE, exact 1x
   software GPU, 24-voice SPU with reverb, MDEC, and CXD1815Q CD-ROM controller, unified by a single-horizon event
   scheduler and versioned `forge-state` savestates ([architecture](architecture.md)). Bit-exact portable optimizations
-  across every subsystem run headless PlayStation games at 545 to 2,382 fps single-threaded on desktop x86_64 (3.47x
-  original throughput, cutting emulation CPU time by 71.1% across 145 discs with zero behavioral drift;
-  [performance](performance.md)).
+  across every subsystem run active 3D PlayStation gameplay at 545 to 777 fps headless single-threaded on desktop
+  x86_64 (over 2.5x original throughput on heavy 3D titles, cutting total emulation CPU time by 71.1% across a
+  145-disc boot sweep with zero behavioral drift; [performance](performance.md)).
 - **Standalone, libretro/C API, and WebAssembly:** desktop app with DualShock/Digital controls, two 128 KiB per-game
   memory cards, ten savestate slots, and default-built optional extras (overscan, NTSC blend, autofire), alongside a
   libretro/C API shared library and a zero-import WebAssembly core ([features](features.md), [status](status.md)).

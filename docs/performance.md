@@ -22,7 +22,7 @@ All derived caches (pre-decoded instruction lines, reverb work-area offset table
 |---|---|
 | **`i32` triangle edge math, single-reciprocal setup, and table-driven span clipping** | Vertex span culling (`|dx| >= 1024 || |dy| >= 512`) bounds all edge values within `|e| <= 1_045_506` (`i32`). One-time triangle setup computes a single 63-bit reciprocal `inv_area = (1u64 << 63).div_ceil(area)` (`div_by_area_exact`) replacing up to 15 `i64` divisions per triangle, and `TriEdges::span()` uses a static 512-entry `INV_EDGE_512` reciprocal table for zero divisions per scanline while matching exact integer ceil/floor bounds. |
 | **Const-generic inner loops, demotions, SIMD Gouraud chunking, and 4bpp/8bpp fast paths** | Demotes constant-color Gouraud triangles to flat (`const_rgb`) and 4bpp semi-transparent triangles with no CLUT bit-15 entries to opaque. Unrolls 4-pixel chunks on disjoint half-VRAM slices (`tex_half`/`dst_half`) for all-opaque 4bpp Gouraud triangles, chunks opaque Gouraud triangles into 4-lane `[i32; 4]` SIMD-friendly loops, caches 8bpp 256-entry CLUTs on the stack for large triangles, and unpacks 4 pixels per halfword in `draw_rect_4bpp_semi_span`. |
-| **Zero-copy `Game::present` and arithmetic `rgb555_to_rgba` readout** | Replaces the 128 KiB static `RGB555_TO_RGBA` lookup table with auto-vectorizable shift/or bit expansion (`(c << 3) | (c >> 2)`, exhaustively verified across all 65,536 `u16` inputs), shrinking `.rodata` and Wasm binary size while avoiding gather misses. `Gpu::read_display_rgba_into` writes directly into `screen.pixels(w, h)` when post-processing is off, eliminating a per-frame RGBA copy. |
+| **Zero-copy `Game::present` and packed `u32` `rgb555_to_rgba` readout** | Replaces the 128 KiB static `RGB555_TO_RGBA` lookup table with packed `u32` shift/or bit expansion (`(c << 3) | (c >> 2)`, exhaustively verified across all 65,536 `u16` inputs), shrinking `.rodata` and Wasm binary size while avoiding gather misses. `Gpu::read_display_rgba_into` writes directly into `screen.pixels(w, h)` when post-processing is off, eliminating a per-frame RGBA copy. |
 
 ### SPU Audio Mixer (`ps1-spu`)
 
@@ -35,16 +35,29 @@ All derived caches (pre-decoded instruction lines, reverb work-area offset table
 
 | Change | Why output is bit-exact |
 |---|---|
-| **Monomorphized GTE hot paths, direct FIFO writes, and cold rare variants** | Specializes `RTPT`, `RTPS`, `MVMVA`, `NCDT`, `NCCT`, `NCDS`, and `NCCS` on `(SF, LM)` with rare combinations moved to `#[cold] #[inline(never)]` helpers so hot `(12, false)` paths inline directly into `Gte::execute`. Writes `sz`/`sxy`/`rgb` directly without 3x FIFO shifts, eliminates dead vertex 0/1 writes, combines `tx` safety checks into `tx3_all_safe`, accumulates `flag` in a local `u32`, and borrows matrices in `MVMVA`. |
+| **Monomorphized GTE hot paths, branchless clamps, and direct FIFO writes** | Specializes `RTPT`, `RTPS`, `MVMVA`, `NCDT`, `NCCT`, `NCDS`, and `NCCS` on `(SF, LM)` with rare combinations moved to `#[cold] #[inline(never)]` helpers so hot paths stay compact. Uses branchless clamps (`clamp`) to avoid mispredictions on negative 3D lighting dot products, writes `sz`/`sxy`/`rgb` directly without 3x FIFO shifts, eliminates dead vertex 0/1 writes, combines `tx` safety checks into `tx3_all_safe`, accumulates `flag` in a local `u32`, and borrows matrices in `MVMVA`. |
 | **Symmetric butterfly MDEC IDCT and uniform DC fast path** | Caches `scale_symmetric` and `scale_row0_uniform` when the 64-word `scale_table` is uploaded, enabling a 2-multiply uniform DC-only IDCT and a 4-lane even/odd symmetric butterfly IDCT (50% fewer MACs) that produces bit-identical sums. |
 | **Unity-ATV, mono, and 32-lane XA-ADPCM resampling + bulk CD DMA** | Fast-paths unity ATV `[0x80, 0, 0x80, 0]` mixing, skips duplicate right-channel filtering on mono XA sectors, uses a 32-lane zero-padded zigzag FIR kernel, and adds bulk `read_dma_slice`. |
 | **Release profile `lto = "thin"` + `codegen-units = 1`** | Enables full intra-crate IPO across the hot CPU/GPU/SPU modules while keeping fast build times. |
 
 ## Measured results
 
-Measured on **2026-12-13** on an **AMD Ryzen 9 5950X** (16 cores / 32 threads, Linux x86_64) using release builds of `ps1emu-dev` (`cargo build --release -p ps1emu-dev`). Round 1 compared `16ea653` to `f2d1344`; Round 2 compared `41500d2` (post-Round-1 `main`) to `4867e7e`.
+Measured on **2026-12-13** on an **AMD Ryzen 9 5950X** (16 cores / 32 threads, Linux x86_64) using release builds of `ps1emu-dev` (`cargo build --release -p ps1emu-dev`). Round 1 compared `16ea653` to `f2d1344`; Round 2 compared `41500d2` (post-Round-1 `main`) to `4867e7e` / `1c5d661`.
 
-### Single-threaded headless (`ps1emu-dev boot-disc` + `perf stat`)
+### Active 3D in-game gameplay (savestate, headless single-threaded)
+
+Sustained 3D gameplay spends far less time in VSync wait loops than boot-from-reset runs, so this is the most representative measure of real in-game CPU load (measured from an in-game N. Sanity Beach 512x240 savestate in *Crash Bandicoot (USA)*, 1,200 frames):
+
+| Workload (`Crash Bandicoot`, 512x240, 1,200f) | Round-1 (`41500d2`) | Round-2 (`1c5d661`) | Speedup vs Round-1 | `cycles:u` delta | `instructions:u` delta |
+|---|---:|---:|---:|---:|---:|
+| Stationary (N. Sanity Beach) | 597.3 fps | **717.6 fps** | **1.20x** | -16.5% | -28.6% |
+| Active movement (Up + Jump/Spin) | 613.8 fps | **777.4 fps** | **1.27x** | -20.7% | -30.8% |
+
+On sustained 3D gameplay, ~49% of core time is `Cpu::run_until` (interpreter dispatch) and ~31% is software textured triangle rasterization (`draw_triangle_tex_unmasked` + `draw_triangle`). Real-time desktop play at 60 fps also includes OpenGL presentation, audio output, and frame pacing on top of core emulation.
+
+### Single-threaded boot-from-reset (`ps1emu-dev boot-disc` + `perf stat`)
+
+Note: `boot-disc` runs 40 to 60 seconds starting from console reset, which includes boot logos, loading screens, menus, and VSync-idle frames. Idle-loop fast-forwarding produces large speedups on wait-heavy boot/menu stretches (over 1,000 fps headless), which do not reflect sustained full-load 3D gameplay; heavy streaming/3D runs like *Tekken 3*, *Metal Gear Solid*, *Tobal 2*, and *Chrono Cross* (545 to 772 fps) and the in-game savestate table above are closer to sustained gameplay load.
 
 Reproduce command (replace `<disc>` and `--frames`):
 
@@ -57,17 +70,17 @@ perf stat -e cycles:u,instructions:u ./target/release/ps1emu-dev boot-disc <disc
 
 | Workload | Frames | Original (`16ea653`) | Round-1 (`41500d2`) | Round-2 (`4867e7e`) | Round-2 vs Round-1 | `cycles:u` vs Round-1 | `instructions:u` vs Round-1 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| *Gran Turismo 2* (`.chd`) | 2400 | - | 843.3 fps | **2,382.1 fps** | **2.82x** | -64.8% | -71.8% |
-| *Castlevania: Symphony of the Night* (`.chd`) | 2400 | 337.0 fps | 763.1 fps | **1,669.5 fps** | **2.19x** | -54.3% | -58.2% |
-| *Bloody Roar II* (3D fighter, `.zip`) | 2400 | 255.9 fps | 776.9 fps | **1,573.9 fps** | **2.03x** | -38.2% | -51.7% |
-| *Crash Bandicoot: Warped* (3D, `.chd`) | 2400 | 323.2 fps | 696.3 fps | **1,124.4 fps** | **1.61x** | -38.2% | -45.2% |
-| *Spyro the Dragon* (3D platformer, `.chd`) | 3600 | 287.4 fps | 638.0 fps | **866.7 fps** | **1.36x** | -26.3% | -35.1% |
-| *Tobal 2* (512x484i 3D fighter, `.zip`) | 3600 | 245.2 fps | 593.4 fps | **723.3 fps** | **1.22x** | -14.7% | -20.7% |
-| *Chrono Cross* (640x432, `.chd`) | 2400 | 304.6 fps | 648.3 fps | **772.2 fps** | **1.19x** | -16.8% | -24.6% |
 | *Tekken 3* (368x480i 3D fighter, `.zip`) | 3600 | 237.8 fps | 521.7 fps | **545.4 fps** | **1.05x** | -4.4% | -5.7% |
 | *Metal Gear Solid* (`.chd`) | 2400 | - | 574.1 fps | **587.0 fps** | **1.02x** | -2.4% | -6.7% |
+| *Tobal 2* (512x484i 3D fighter, `.zip`) | 3600 | 245.2 fps | 593.4 fps | **723.3 fps** | **1.22x** | -14.7% | -20.7% |
+| *Chrono Cross* (640x432, `.chd`) | 2400 | 304.6 fps | 648.3 fps | **772.2 fps** | **1.19x** | -16.8% | -24.6% |
+| *Spyro the Dragon* (3D platformer, `.chd`) | 3600 | 287.4 fps | 638.0 fps | **866.7 fps** | **1.36x** | -26.3% | -35.1% |
+| *Crash Bandicoot: Warped* (3D, `.chd`) | 2400 | 323.2 fps | 696.3 fps | **1,124.4 fps** | **1.61x** | -38.2% | -45.2% |
+| *Bloody Roar II* (boot/attract, `.zip`) | 2400 | 255.9 fps | 776.9 fps | **1,573.9 fps** | **2.03x** | -38.2% | -51.7% |
+| *Castlevania: Symphony of the Night* (boot/intro, `.chd`) | 2400 | 337.0 fps | 763.1 fps | **1,669.5 fps** | **2.19x** | -54.3% | -58.2% |
+| *Gran Turismo 2* (boot/intro, `.chd`) | 2400 | - | 843.3 fps | **2,382.1 fps** | **2.82x** | -64.8% | -71.8% |
 
-Note: `.zip` and `.chd` streaming titles include disc decompression (`miniz_oxide` accounts for 16% to 19% of total CPU time on *Tekken 3* and *Metal Gear Solid*); pure emulation gains are higher than process-wide totals.
+Note: `.zip` and `.chd` streaming titles include disc decompression (`miniz_oxide` accounts for 16% to 19% of total CPU time on *Tekken 3* and *Metal Gear Solid*).
 
 ### Multi-threaded 145-disc library sweep (16 threads, 2400 frames per disc)
 
@@ -87,7 +100,7 @@ Reproduce command:
 | Min / Max FPS | 192 / 413 fps | 311 / 870 fps | **467 / 3,563 fps** | **1.50x / 4.10x** |
 | Telemetry parity across all 145 discs | 145 / 145 | 145 / 145 | **145 / 145 exact** | **0 mismatches (0 regressions, min +14%)** |
 
-Notable 16-thread library peaks at `4867e7e`: *Final Fantasy Tactics* (`3,563 fps`, 5.46x vs Round-1), *Final Fantasy IX* (`3,421 fps`, 3.93x), *Resident Evil 3* (`3,290 fps`, 4.88x), *Resident Evil 2* (`3,178 fps`, 4.65x), *Castlevania Chronicles* (`2,942 fps`, 4.06x), *Xenogears* (`2,920 fps`, 3.79x), *Breath of Fire IV* (`2,664 fps`, 3.83x), and *Final Fantasy VII* (`2,623 fps`, 3.83x).
+As with single-threaded `boot-disc`, the high P90/max sweep numbers reflect boot/loading/menu VSync wait skipping; the P10/min figures (467 to 529 fps at 16 threads) reflect heavy streaming and active 3D workloads.
 
 ### WebAssembly (`apps/ps1emu-wasm`)
 
