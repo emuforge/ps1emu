@@ -726,6 +726,30 @@ impl Cdrom {
         self.audio_out.clear();
     }
 
+    /// Bring the drive to rest the way a console's kernel leaves it after reading a file
+    /// itself: nothing queued, no second response still to come, no interrupt waiting, and
+    /// every interrupt cause enabled. The disc, the head position and the mode stay.
+    pub fn settle(&mut self) {
+        self.param_fifo.clear();
+        self.result_len = 0;
+        self.result_pos = 0;
+        self.seeking = false;
+        self.drive_mode = DriveMode::Idle;
+        self.xa_playing = false;
+        self.pending_cmd = None;
+        self.cmd_due_cycle = u64::MAX;
+        self.second_stage = None;
+        self.second_due_cycle = u64::MAX;
+        self.sector_due_cycle = u64::MAX;
+        self.promote_due_cycle = u64::MAX;
+        self.response_queue.clear();
+        self.sector_pool_used = 0;
+        self.hintmsk = 0x1F;
+        self.hintsts = 0;
+        self.irq_line = false;
+        self.irq_requested = false;
+    }
+
     /// Configure the console region reported by `GetID` (`SCEx`) and `Test(22h)`.
     pub fn set_region(&mut self, region: CdRegion) {
         self.region = region;
