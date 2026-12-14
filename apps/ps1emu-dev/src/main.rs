@@ -1215,10 +1215,7 @@ fn run_game_telemetry(
                 }
                 last_lba = cur_lba;
             }
-            if gframe >= tail_start
-                && (sys.bus.i_stat & sys.bus.i_mask) != 0
-                && (sys.cpu.cop0.sr & 1) == 0
-            {
+            if gframe >= tail_start && interrupt_is_stuck(&mut sys) {
                 stuck_irq_samples += 1;
             }
             let _ = sys.read_display_rgb24(&mut rgb);
@@ -1285,6 +1282,31 @@ fn run_game_telemetry(
         unimpl_bios: sys.bus.bios.unimpl_calls().to_vec(),
         fps: f64::from(total_frames) / elapsed,
     })
+}
+
+/// Whether an interrupt is waiting while the program keeps interrupts off, and still keeps
+/// them off a frame's worth of cycles later.
+///
+/// One look at the end of a frame is not enough. A handler that does its work on every
+/// interrupt and returns can be caught there each time, when its work comes round in step
+/// with the frame: a game that reads the disc one sector at a time from its data-ready
+/// callback is in that callback at the same point of every frame. So the program is run on,
+/// one instruction at a time, until it turns interrupts back on or the frame's worth is used
+/// up. The cycles run here are part of the run; the next frame just starts from them.
+fn interrupt_is_stuck(sys: &mut System) -> bool {
+    if (sys.bus.i_stat & sys.bus.i_mask) == 0 {
+        return false;
+    }
+    let budget = u64::from(sys.bus.lines_per_frame())
+        * ps1emu_core::bus::BusState::cycles_per_line_for(sys.bus.region);
+    let deadline = sys.cpu.cycles.saturating_add(budget);
+    while (sys.cpu.cop0.sr & 1) == 0 {
+        if sys.cpu.cycles >= deadline {
+            return true;
+        }
+        sys.step_instruction();
+    }
+    false
 }
 
 fn hang_reason(t: &Telemetry, frames: u32) -> Option<&'static str> {
@@ -1678,6 +1700,7 @@ fn compare_bios(args: &[String]) -> ExitCode {
     let mut frames: usize = 300;
     let mut detail: usize = 5;
     let mut only: Option<u32> = None;
+    let mut presses: Vec<(u32, u32, u16)> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -1685,6 +1708,20 @@ fn compare_bios(args: &[String]) -> ExitCode {
             "--firmware" => {
                 i += 1;
                 fw_path = args.get(i).map(String::as_str);
+            }
+            "--press" => {
+                i += 1;
+                match args.get(i).map(|s| parse_press_spec(s)) {
+                    Some(Ok(spec)) => presses.push(spec),
+                    Some(Err(e)) => {
+                        eprintln!("{e}");
+                        return ExitCode::FAILURE;
+                    }
+                    None => {
+                        eprintln!("--press requires start:dur:buttons");
+                        return ExitCode::FAILURE;
+                    }
+                }
             }
             "--boot-frames" => {
                 i += 1;
@@ -1715,7 +1752,7 @@ fn compare_bios(args: &[String]) -> ExitCode {
 
     let (Some(disc_str), Some(fw_str)) = (disc_path, fw_path) else {
         eprintln!(
-            "usage: ps1emu-dev compare-bios <disc> --firmware <bios.bin> [--boot-frames 600] [--frames 300] [--only 0xA043]"
+            "usage: ps1emu-dev compare-bios <disc> --firmware <bios.bin> [--boot-frames 600] [--frames 300] [--only 0xA043] [--press start:dur:buttons]"
         );
         return ExitCode::FAILURE;
     };
@@ -1738,7 +1775,7 @@ fn compare_bios(args: &[String]) -> ExitCode {
         }
     };
     let _ = forge_firmware::identify(&fw, &[]);
-    if let Err(e) = compare::run(disc, &fw, boot_frames, frames, detail, only) {
+    if let Err(e) = compare::run(disc, &fw, boot_frames, frames, detail, only, &presses) {
         eprintln!("compare-bios failed: {e}");
         return ExitCode::FAILURE;
     }
