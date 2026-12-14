@@ -590,6 +590,12 @@ impl KernelState {
             return;
         };
 
+        // A console starts a boot file whose header begins `SCE EXE` as it does one that
+        // begins `PS-X EXE`; the fields after the name are laid out the same.
+        let mut exe = exe;
+        if exe.len() >= 8 && &exe[..8] == b"SCE EXE\0" {
+            exe[..8].copy_from_slice(b"PS-X EXE");
+        }
         if let Some((pc, gp, sp)) = load_psx_exe_into_ram(host.ram_mut(), &exe, Some(stack_top)) {
             let regs = host.regs_mut();
             regs.fill(0);

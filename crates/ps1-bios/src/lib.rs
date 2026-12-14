@@ -386,7 +386,7 @@ mod tests {
         }
         fn io_write16(&mut self, _phys_addr: u32, _val: u16) {}
         fn cdrom_has_disc(&self) -> bool {
-            false
+            !self.disc.is_empty()
         }
         fn cdrom_read_raw_sector(&mut self, lba: u32, buf: &mut [u8; 2352]) -> bool {
             let Some((_, data)) = self.disc.iter().find(|(at, _)| *at == lba) else {
@@ -819,6 +819,43 @@ mod tests {
         host.regs[5] = 0x8009_9A38;
         assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x15));
         assert_eq!(host.sr(), 0x4000_0401);
+    }
+
+    /// A disc without `SYSTEM.CNF` whose `PSX.EXE` header begins `SCE EXE` is started, as a
+    /// console starts it, and a file with neither name in its header is not.
+    #[test]
+    fn boot_starts_an_executable_whose_header_begins_sce_exe() {
+        let boot = |id: &[u8; 8]| {
+            let mut bios = Bios::new();
+            let mut host = MockHost::new();
+            let mut pvd = [0u8; 2048];
+            pvd[0] = 1;
+            pvd[1..6].copy_from_slice(b"CD001");
+            pvd[156 + 2..156 + 6].copy_from_slice(&18u32.to_le_bytes());
+            pvd[156 + 10..156 + 14].copy_from_slice(&2048u32.to_le_bytes());
+            let name = b"PSX.EXE;1";
+            let mut dir = [0u8; 2048];
+            dir[0] = 33 + name.len() as u8;
+            dir[2..6].copy_from_slice(&30u32.to_le_bytes());
+            dir[10..14].copy_from_slice(&4096u32.to_le_bytes());
+            dir[32] = name.len() as u8;
+            dir[33..33 + name.len()].copy_from_slice(name);
+            let mut header = [0u8; 2048];
+            header[..8].copy_from_slice(id);
+            header[0x10..0x14].copy_from_slice(&0x8001_0000u32.to_le_bytes());
+            header[0x18..0x1C].copy_from_slice(&0x8001_0000u32.to_le_bytes());
+            header[0x1C..0x20].copy_from_slice(&2048u32.to_le_bytes());
+            let mut body = [0u8; 2048];
+            body[..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+            host.disc = vec![(16, pvd), (18, dir), (30, header), (31, body)];
+            assert!(bios.handle_trap(&mut host, rom::TRAP_BOOT));
+            let word = u32::from_le_bytes(host.ram[0x1_0000..0x1_0004].try_into().unwrap());
+            (host.pc, word)
+        };
+
+        assert_eq!(boot(b"PS-X EXE"), (0x8001_0000, 0x1234_5678));
+        assert_eq!(boot(b"SCE EXE\0"), (0x8001_0000, 0x1234_5678));
+        assert_eq!(boot(b"NOT EXE\0"), (rom::IDLE_LOOP_PC, 0));
     }
 
     #[test]
