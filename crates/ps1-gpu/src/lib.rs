@@ -156,6 +156,10 @@ pub struct Gpu {
     // Scanline/field status for GPUSTAT bit 31 and bit 13.
     odd_line: bool,
     interlace_field: bool,
+    // Non-serialized progressive scanline parity (`!in_vblank && (scanline & 1) != 0`)
+    // and host force-progressive override (extra plug point; default false).
+    progressive_odd_line: bool,
+    force_progressive: bool,
 
     // Optional hardware rasterization backend (not serialized; zero cost when None).
     backend: Option<Box<dyn GpuBackend>>,
@@ -216,6 +220,8 @@ impl Clone for Gpu {
             reverse_flag: self.reverse_flag,
             odd_line: self.odd_line,
             interlace_field: self.interlace_field,
+            progressive_odd_line: self.progressive_odd_line,
+            force_progressive: self.force_progressive,
             backend: None,
             upload_buf: Vec::new(),
             vram_dirty: false,
@@ -406,6 +412,8 @@ impl Gpu {
             reverse_flag: false,
             odd_line: false,
             interlace_field: true,
+            progressive_odd_line: false,
+            force_progressive: false,
             backend: None,
             upload_buf: Vec::new(),
             vram_dirty: false,
@@ -456,6 +464,35 @@ impl Gpu {
         self.backend.as_ref().map_or_else(RenderConfig::default, |b| b.config())
     }
 
+    /// Enable or disable forced progressive presentation (extra plug point; default `false`).
+    ///
+    /// When `true`, interlaced field alternation is suppressed at the GPU status and display
+    /// readout boundary while preserving full 480-line display height, so 480i games render and
+    /// present progressive frames cleanly without field bounce. Setting back to `false` restores
+    /// stock hardware state immediately.
+    #[inline]
+    pub fn set_force_progressive(&mut self, force: bool) {
+        self.force_progressive = force;
+    }
+
+    /// Returns `true` when forced progressive presentation is enabled.
+    #[inline]
+    #[must_use]
+    pub const fn force_progressive(&self) -> bool {
+        self.force_progressive
+    }
+
+    /// Effective display top-left Y origin in 1x VRAM scanlines, even-aligning 480i field
+    /// offsets when forced progressive presentation is active.
+    #[inline]
+    const fn effective_display_vram_y(&self) -> u16 {
+        if self.force_progressive && self.interlace && self.vres_480 {
+            self.display_vram_y & !1
+        } else {
+            self.display_vram_y
+        }
+    }
+
     /// Snapshot of GP1 display state for presentation.
     #[inline]
     pub const fn display_info(&self) -> DisplayInfo {
@@ -464,12 +501,12 @@ impl Gpu {
             disabled: self.display_disabled,
             rgb24: self.rgb24_display,
             vram_x: self.display_vram_x,
-            vram_y: self.display_vram_y,
+            vram_y: self.effective_display_vram_y(),
             width,
             height,
-            interlace: self.interlace,
+            interlace: self.interlace && !self.force_progressive,
             vres_480: self.vres_480,
-            interlace_field: self.interlace_field,
+            interlace_field: if self.force_progressive { true } else { self.interlace_field },
         }
     }
 
@@ -548,6 +585,7 @@ impl Gpu {
         self.gpuread = 0;
         self.odd_line = false;
         self.interlace_field = true;
+        self.progressive_odd_line = false;
         self.allow_tex_disable = false;
         self.upload_buf.clear();
         self.vram_dirty = false;
@@ -604,6 +642,7 @@ impl Gpu {
         self.reverse_flag = false;
         self.odd_line = false;
         self.interlace_field = true;
+        self.progressive_odd_line = false;
     }
 
     /// Update GPU odd/even scanline status for `GPUSTAT` bit 31 and interlace field bit 13.
@@ -616,14 +655,13 @@ impl Gpu {
                 self.interlace_field = true;
             }
         }
+        self.progressive_odd_line = !in_vblank && (scanline & 1) != 0;
         if self.vres_480 && self.interlace {
             // In 480i interlaced mode, GPUSTAT.31 tracks the active field parity
             // (0 = even, 1 = odd), toggling cleanly at VBlank start.
             self.odd_line = self.interlace_field;
-        } else if in_vblank {
-            self.odd_line = false;
         } else {
-            self.odd_line = (scanline & 1) != 0;
+            self.odd_line = self.progressive_odd_line;
         }
     }
 
@@ -1554,6 +1592,12 @@ impl Gpu {
             _ => ready_vram_to_cpu,
         };
 
+        let (interlace, interlace_field, odd_line) = if self.force_progressive {
+            (false, true, self.progressive_odd_line)
+        } else {
+            (self.interlace, self.interlace_field, self.odd_line)
+        };
+
         let mut s = 0u32;
         s |= u32::from(self.tpage_x & 0xF);
         s |= u32::from(self.tpage_y & 1) << 4;
@@ -1563,7 +1607,7 @@ impl Gpu {
         s |= u32::from(self.draw_to_display) << 10;
         s |= u32::from(self.set_mask_bit) << 11;
         s |= u32::from(self.check_mask_bit) << 12;
-        s |= u32::from(self.interlace_field) << 13;
+        s |= u32::from(interlace_field) << 13;
         s |= u32::from(self.reverse_flag) << 14;
         s |= u32::from(self.tpage_y2) << 15;
         s |= u32::from(self.hres2) << 16;
@@ -1571,7 +1615,7 @@ impl Gpu {
         s |= u32::from(self.vres_480) << 19;
         s |= u32::from(self.pal_mode) << 20;
         s |= u32::from(self.rgb24_display) << 21;
-        s |= u32::from(self.interlace) << 22;
+        s |= u32::from(interlace) << 22;
         s |= u32::from(self.display_disabled) << 23;
         s |= u32::from(self.irq_flag) << 24;
         s |= u32::from(dreq) << 25;
@@ -1579,7 +1623,7 @@ impl Gpu {
         s |= u32::from(ready_vram_to_cpu) << 27;
         s |= u32::from(ready_dma_block) << 28;
         s |= u32::from(self.dma_direction & 3) << 29;
-        s |= u32::from(self.odd_line) << 31;
+        s |= u32::from(odd_line) << 31;
         s
     }
 
@@ -1594,7 +1638,7 @@ impl Gpu {
         }
 
         let base_x = usize::from(self.display_vram_x);
-        let base_y = usize::from(self.display_vram_y);
+        let base_y = usize::from(self.effective_display_vram_y());
 
         if self.rgb24_display {
             if (width & 1) == 0 && base_x * 2 + width * 3 <= VRAM_WIDTH * 2 {
@@ -1734,7 +1778,7 @@ impl Gpu {
         }
 
         let base_x = usize::from(self.display_vram_x);
-        let base_y = usize::from(self.display_vram_y);
+        let base_y = usize::from(self.effective_display_vram_y());
 
         if self.rgb24_display {
             if (width & 1) == 0 && base_x * 2 + width * 3 <= VRAM_WIDTH * 2 {
@@ -1910,6 +1954,81 @@ mod tests {
 
         gpu.set_scanline_status(240, true, true);
         assert_eq!(gpu.read_gpustat() >> 31, 0, "following vblank start flips back to even");
+    }
+
+    #[test]
+    fn force_progressive_overrides_interlace_field_and_restores_stock_behavior() {
+        let mut gpu = Gpu::new();
+        assert!(!gpu.force_progressive());
+
+        // Enable 640x480i display starting at odd VRAM Y=1 with distinct scanlines 0 and 1.
+        gpu.write_gp1(0x0300_0000); // display enabled
+        gpu.write_gp1(0x0800_0027); // 640x480i
+        gpu.write_gp1(0x0500_0000 | (1 << 10)); // display_vram_x = 0, display_vram_y = 1
+        gpu.vram[0] = 0x001F; // row 0: pure red
+        gpu.vram[VRAM_WIDTH] = 0x03E0; // row 1: pure green
+
+        // Stock 480i state after VBlank flips to odd field.
+        gpu.set_scanline_status(240, true, true);
+        let stock_info = gpu.display_info();
+        assert!(stock_info.is_interlaced_480i());
+        assert!(stock_info.interlace_field);
+        assert_eq!(stock_info.height, 480);
+        assert_eq!(stock_info.vram_y, 1);
+        let stock_stat = gpu.read_gpustat();
+        assert_ne!(stock_stat & (1 << 22), 0);
+        assert_ne!(stock_stat & (1 << 13), 0);
+        assert_eq!(stock_stat >> 31, 1);
+
+        let mut rgba = Vec::new();
+        gpu.read_display_rgba(&mut rgba);
+        assert_eq!(&rgba[0..4], &[0, 255, 0, 255], "stock reads odd row 1 (green)");
+
+        // Enable Force Progressive: suppresses interlace flags, aligns odd vram_y to 0, keeps 480p.
+        gpu.set_force_progressive(true);
+        assert!(gpu.force_progressive());
+        let prog_info = gpu.display_info();
+        assert!(!prog_info.interlace);
+        assert!(!prog_info.is_interlaced_480i());
+        assert!(prog_info.vres_480);
+        assert!(prog_info.interlace_field);
+        assert_eq!(prog_info.height, 480);
+        assert_eq!(prog_info.vram_y, 0);
+
+        let prog_stat = gpu.read_gpustat();
+        assert_eq!(prog_stat & (1 << 22), 0, "GPUSTAT.22 reports non-interlaced");
+        assert_ne!(prog_stat & (1 << 13), 0, "GPUSTAT.13 stays steady 1");
+        assert_eq!(prog_stat >> 31, 0, "GPUSTAT.31 is 0 during vblank in progressive mode");
+
+        // Active scanlines track scanline parity instead of locking to field parity.
+        gpu.set_scanline_status(11, false, false);
+        assert_eq!(gpu.read_gpustat() >> 31, 1);
+        gpu.set_scanline_status(12, false, false);
+        assert_eq!(gpu.read_gpustat() >> 31, 0);
+
+        // VBlank flips internal hardware field back to even, while progressive stays steady.
+        gpu.set_scanline_status(240, true, true);
+        assert_ne!(gpu.read_gpustat() & (1 << 13), 0);
+        assert_eq!(gpu.read_gpustat() >> 31, 0);
+
+        gpu.read_display_rgba(&mut rgba);
+        assert_eq!(&rgba[0..4], &[255, 0, 0, 255], "force progressive aligns to even row 0 (red)");
+
+        // Turning Force Progressive off immediately restores stock interlaced state (now even).
+        gpu.set_force_progressive(false);
+        let restored = gpu.display_info();
+        assert!(restored.is_interlaced_480i());
+        assert!(!restored.interlace_field, "internal hardware field toggled cleanly to even");
+        assert_eq!(restored.vram_y, 1);
+        let restored_stat = gpu.read_gpustat();
+        assert_ne!(restored_stat & (1 << 22), 0);
+        assert_eq!(restored_stat & (1 << 13), 0);
+        assert_eq!(restored_stat >> 31, 0);
+
+        // Next VBlank flips stock field back to odd.
+        gpu.set_scanline_status(240, true, true);
+        assert_eq!(gpu.read_gpustat() >> 31, 1);
+        assert!(gpu.display_info().interlace_field);
     }
 
     fn ref_read_display_rgb24(gpu: &Gpu, out: &mut Vec<u8>) -> (usize, usize) {

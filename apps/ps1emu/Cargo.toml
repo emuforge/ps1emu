@@ -13,7 +13,7 @@ publish.workspace = true
 workspace = true
 
 [features]
-default = ["activity", "autofire", "overscan", "ntsc", "downsample", "mdec_chroma"]
+default = ["activity", "autofire", "overscan", "ntsc", "downsample", "mdec_chroma", "deinterlace"]
 # Android's entry point (`android_main`), for this app's own APK. A front end that links several
 # cores into one library has its own, and turns this off (`default-features = false`).
 activity = []
@@ -23,6 +23,7 @@ overscan = ["dep:forge-extra-overscan"]
 ntsc = ["dep:forge-extra-ntsc"]
 downsample = ["dep:ps1-downsample"]
 mdec_chroma = ["dep:ps1-mdec-chroma"]
+deinterlace = ["dep:ps1-deinterlace"]
 
 [dependencies]
 forge-app.workspace = true
@@ -31,6 +32,7 @@ forge-extra-autofire = { workspace = true, optional = true }
 forge-extra-ntsc = { workspace = true, optional = true }
 forge-extra-overscan = { workspace = true, optional = true }
 ps1-cdrom = { path = "../../crates/ps1-cdrom" }
+ps1-deinterlace = { path = "../../extras/ps1-deinterlace", optional = true }
 ps1-downsample = { path = "../../extras/ps1-downsample", optional = true }
 ps1-mdec-chroma = { path = "../../extras/ps1-mdec-chroma", optional = true }
 ps1emu-core = { path = "../../crates/ps1emu-core" }

@@ -15,6 +15,8 @@ use forge_extra_ntsc::{NtscFilter, NtscMode};
 #[cfg(feature = "overscan")]
 use forge_extra_overscan::OverscanPreset;
 use ps1_cdrom::CdRegion;
+#[cfg(feature = "deinterlace")]
+use ps1_deinterlace::{DeinterlaceMode, Deinterlacer};
 #[cfg(all(feature = "downsample", not(target_arch = "wasm32")))]
 use ps1_downsample::DownsampleMode;
 #[cfg(all(feature = "downsample", not(target_arch = "wasm32")))]
@@ -194,6 +196,15 @@ static SETTINGS: &[Setting] = &[
         false,
         false,
     ),
+    #[cfg(feature = "deinterlace")]
+    setting(
+        ps1_deinterlace::SETTING_NAME,
+        ps1_deinterlace::SETTING_LABEL,
+        Values::Choice(ps1_deinterlace::CHOICES),
+        0,
+        false,
+        false,
+    ),
 ];
 
 fn setting_index(name: &str) -> Option<usize> {
@@ -302,6 +313,8 @@ struct Game {
     ntsc_filter: NtscFilter,
     #[cfg(feature = "mdec_chroma")]
     mdec_chroma: ChromaSmoothing,
+    #[cfg(feature = "deinterlace")]
+    deinterlacer: Deinterlacer,
     #[cfg(feature = "autofire")]
     turbo_cross: TurboRate,
     #[cfg(feature = "autofire")]
@@ -360,6 +373,8 @@ impl Game {
             ntsc_filter: NtscFilter::new(),
             #[cfg(feature = "mdec_chroma")]
             mdec_chroma: ChromaSmoothing::Off,
+            #[cfg(feature = "deinterlace")]
+            deinterlacer: Deinterlacer::new(),
             #[cfg(feature = "autofire")]
             turbo_cross: TurboRate::Off,
             #[cfg(feature = "autofire")]
@@ -416,6 +431,12 @@ impl Game {
     }
 
     fn video_postprocess_active(&self) -> bool {
+        #[cfg(feature = "deinterlace")]
+        if self.deinterlacer.mode().needs_postprocess()
+            && self.system.display_info().is_interlaced_480i()
+        {
+            return true;
+        }
         #[cfg(feature = "ntsc")]
         if !self.ntsc_mode.is_off() {
             return true;
@@ -575,16 +596,23 @@ impl Console for Game {
         for af in &mut self.autofire {
             af.reset();
         }
+        #[cfg(feature = "deinterlace")]
+        self.deinterlacer.reset();
         true
     }
 
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
         if !self.video_postprocess_active() {
+            #[cfg(feature = "deinterlace")]
+            if self.deinterlacer.mode().needs_postprocess() {
+                // Left 480i mode: clear temporal field history so returning later starts fresh.
+                self.deinterlacer.reset();
+            }
             #[cfg(all(unix, not(target_arch = "wasm32")))]
             if self.sharing_state != 2
                 && let Some(sharing) = screen.sharing()
             {
-                let info = self.system.bus.gpu.display_info();
+                let info = self.system.display_info();
                 if let Some(backend) = self.system.bus.gpu.backend_mut()
                     && let Some(vk) = backend.as_any_mut().downcast_mut::<VulkanGpu>()
                 {
@@ -665,6 +693,22 @@ impl Console for Game {
         }
 
         let (w, h) = self.system.present_rgba(&mut self.frame_buf);
+
+        #[cfg(feature = "deinterlace")]
+        {
+            let disp = self.system.display_info();
+            if self.deinterlacer.mode().needs_postprocess() {
+                let scale = h.checked_div(disp.height).unwrap_or(1).max(1);
+                self.deinterlacer.process_rgba8(
+                    &mut self.frame_buf,
+                    w,
+                    h,
+                    scale,
+                    disp.is_interlaced_480i(),
+                    disp.interlace_field,
+                );
+            }
+        }
 
         #[cfg(feature = "ntsc")]
         if !self.ntsc_mode.is_off() {
@@ -827,6 +871,12 @@ impl Console for Game {
                 };
                 self.system.set_mdec_yuv_hook(hook);
             }
+            #[cfg(feature = "deinterlace")]
+            ps1_deinterlace::SETTING_NAME => {
+                let mode = DeinterlaceMode::from_index(usize::try_from(value).unwrap_or(0));
+                self.deinterlacer.set_mode(mode);
+                self.system.set_force_progressive(mode.forces_progressive());
+            }
             _ => {}
         }
     }
@@ -842,6 +892,10 @@ impl Console for Game {
             for af in &mut self.autofire {
                 af.reset();
             }
+        }
+        #[cfg(feature = "deinterlace")]
+        if res.is_ok() {
+            self.deinterlacer.reset();
         }
         res
     }
@@ -1135,5 +1189,56 @@ mod tests {
         game.set(idx, 0);
         assert!(!game.system.has_mdec_yuv_hook());
         assert_eq!(decode_step_macroblock(&mut game.system), stock_rgb);
+    }
+
+    #[cfg(feature = "deinterlace")]
+    #[test]
+    fn deinterlace_setting_preserves_fast_path_for_240p_and_force_progressive() {
+        let mut game = Game::load_exe(&minimal_psx_exe(), &Start::for_tests(&default_values()))
+            .expect("loads");
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(gpu_idx) = setting_index("gpu") {
+            game.set(gpu_idx, 2); // deterministic 1x CPU software readout
+        }
+        let deint_idx = setting_index(ps1_deinterlace::SETTING_NAME).expect("deinterlace setting");
+
+        // Configure 240p initially: Bob/Weave/Adaptive must stay off the CPU postprocess path.
+        assert!(!game.system.display_info().is_interlaced_480i());
+        game.set(deint_idx, DeinterlaceMode::Bob.to_index() as i32);
+        assert!(!game.video_postprocess_active(), "240p frames stay on fast path");
+
+        // Switch GPU into 640x480i with alternating red/black scanlines.
+        game.system.bus.gpu.write_gp1(0x0300_0000); // enable display
+        game.system.bus.gpu.write_gp1(0x0800_0027); // 640x480i
+        // Draw even row 0 = pure red, odd row 1 = black, even row 2 = pure red.
+        game.system.bus.gpu.write_gp0(0x0200_00FF);
+        game.system.bus.gpu.write_gp0(0);
+        game.system.bus.gpu.write_gp0((1 << 16) | 16);
+        game.system.bus.gpu.write_gp0(0x0200_00FF);
+        game.system.bus.gpu.write_gp0(2 << 16);
+        game.system.bus.gpu.write_gp0((1 << 16) | 16);
+
+        assert!(game.system.display_info().is_interlaced_480i());
+        assert!(game.video_postprocess_active(), "Bob activates postprocess on 480i frames");
+
+        let (mut mem, mut scratch) = (Vec::new(), Vec::new());
+        let mut screen = Screen::in_memory(&mut mem, &mut scratch);
+        game.present(&mut screen).expect("present bob 480i");
+        assert_eq!(screen.pixels_put(), Some((640, 480)));
+        // Even field active: odd row 1 is bob-interpolated from red row 0 and red row 2.
+        let row1_off = 640 * 4;
+        assert_eq!(&mem[row1_off..row1_off + 4], &[255, 0, 0, 255]);
+
+        // Force Progressive disables GPU interlace and stays on the zero-copy fast path.
+        game.set(deint_idx, DeinterlaceMode::ForceProgressive.to_index() as i32);
+        assert!(game.system.force_progressive());
+        assert!(!game.system.display_info().is_interlaced_480i());
+        assert!(!game.video_postprocess_active(), "Force Progressive stays on fast path");
+
+        // Off restores stock 480i behavior.
+        game.set(deint_idx, DeinterlaceMode::Off.to_index() as i32);
+        assert!(!game.system.force_progressive());
+        assert!(game.system.display_info().is_interlaced_480i());
+        assert!(!game.video_postprocess_active());
     }
 }

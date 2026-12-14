@@ -101,6 +101,15 @@ pub struct DisplayInfo {
     pub interlace_field: bool,
 }
 
+impl DisplayInfo {
+    /// Returns `true` when 480i interlaced display mode is active (`interlace && vres_480`).
+    #[inline]
+    #[must_use]
+    pub const fn is_interlaced_480i(self) -> bool {
+        self.interlace && self.vres_480
+    }
+}
+
 /// Hardware-accurate GP0 draw or VRAM-copy command forwarded to a [`GpuBackend`].
 #[derive(Clone, Copy, Debug)]
 pub enum GpuDrawCmd {

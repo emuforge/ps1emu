@@ -1970,6 +1970,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ps1-deinterlace"
+version = "0.1.0"
+
+[[package]]
 name = "ps1-downsample"
 version = "0.1.0"
 
@@ -2044,6 +2048,7 @@ dependencies = [
  "forge-extra-ntsc",
  "forge-extra-overscan",
  "ps1-cdrom",
+ "ps1-deinterlace",
  "ps1-downsample",
  "ps1-gpu",
  "ps1-gpu-vk",

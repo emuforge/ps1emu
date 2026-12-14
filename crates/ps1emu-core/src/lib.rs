@@ -279,6 +279,26 @@ impl System {
         self.bus.gpu.output_resolution()
     }
 
+    /// Snapshot of GP1 display state (resolution, interlace, field parity) for presentation.
+    #[must_use]
+    #[inline]
+    pub const fn display_info(&self) -> ps1_gpu::DisplayInfo {
+        self.bus.gpu.display_info()
+    }
+
+    /// Enable or disable forced progressive presentation on the GPU (default `false`).
+    #[inline]
+    pub fn set_force_progressive(&mut self, force: bool) {
+        self.bus.gpu.set_force_progressive(force);
+    }
+
+    /// Returns `true` when forced progressive presentation is enabled on the GPU.
+    #[must_use]
+    #[inline]
+    pub const fn force_progressive(&self) -> bool {
+        self.bus.gpu.force_progressive()
+    }
+
     /// Attach or detach a hardware [`ps1_gpu::GpuBackend`] (e.g. Vulkan).
     pub fn set_gpu_backend(&mut self, backend: Option<Box<dyn ps1_gpu::GpuBackend>>) {
         self.bus.gpu.set_backend(backend);
