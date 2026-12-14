@@ -1067,4 +1067,63 @@ fn vulkan_4x_uv_sampling_prevents_right_edge_seams_and_bilinear_black_fringes() 
         check_quad(&mut vk, filter, false);
         check_quad(&mut vk, filter, true);
     }
+
+    // Also verify opaque adjacent-tile bleed prevention at an exclusive u_max/v_max split
+    // (mirrors 320px logos split into two 160px quads where u_max holds an opaque white border).
+    let white: u16 = 0x7FFF;
+    let mut split_tex = [white; 32 * 32];
+    for v in 0..16 {
+        for u in 0..16 {
+            split_tex[v * 32 + u] = orange;
+        }
+    }
+    vk.write_gp0(0xA000_0000);
+    vk.write_gp0(512);
+    vk.write_gp0((32 << 16) | 32);
+    for pair in split_tex.as_chunks::<2>().0 {
+        vk.write_gp0(u32::from(pair[0]) | (u32::from(pair[1]) << 16));
+    }
+
+    for filter in
+        [TexFilter::BilinearNoEdgeBleed, TexFilter::ThreePoint, TexFilter::Xbr, TexFilter::Jinc2]
+    {
+        for use_pgxp in [false, true] {
+            vk.set_render_config(RenderConfig {
+                scale: 4,
+                filter,
+                pgxp_perspective: use_pgxp,
+                ..RenderConfig::default()
+            });
+            vk.write_gp0(0x0200_0000);
+            vk.write_gp0(0);
+            vk.write_gp0((240 << 16) | 320);
+
+            let p0 = use_pgxp.then_some(PgxpVert { x: 16.0, y: 16.0, z: 288.0, valid: true });
+            let p1 = use_pgxp.then_some(PgxpVert { x: 32.0, y: 16.0, z: 288.0, valid: true });
+            let p2 = use_pgxp.then_some(PgxpVert { x: 16.0, y: 32.0, z: 288.0, valid: true });
+            let p3 = use_pgxp.then_some(PgxpVert { x: 32.0, y: 32.0, z: 288.0, valid: true });
+            vk.write_gp0_pgxp(0x2D00_0000, None);
+            vk.write_gp0_pgxp((16 << 16) | 16, p0);
+            vk.write_gp0_pgxp(0, None);
+            vk.write_gp0_pgxp((16 << 16) | 32, p1);
+            vk.write_gp0_pgxp((tpage_15bpp << 16) | 16, None);
+            vk.write_gp0_pgxp((32 << 16) | 16, p2);
+            vk.write_gp0_pgxp(16 << 8, None);
+            vk.write_gp0_pgxp((32 << 16) | 32, p3);
+            vk.write_gp0_pgxp((16 << 8) | 16, None);
+
+            let mut rgba = Vec::new();
+            let (w, _) = vk.present_rgba(&mut rgba);
+            for y in 64..128 {
+                for x in 64..128 {
+                    let i = (y * w + x) * 4;
+                    let (r, g, b) = (rgba[i], rgba[i + 1], rgba[i + 2]);
+                    assert!(
+                        r > 200 && g > 90 && b < 8,
+                        "opaque u_max/v_max border bled white into 4x quad (filter={filter:?}, pgxp={use_pgxp}) at ({x}, {y}): ({r}, {g}, {b})"
+                    );
+                }
+            }
+        }
+    }
 }

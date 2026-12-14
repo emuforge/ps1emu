@@ -608,11 +608,29 @@ pub(crate) fn pack_draw_cmd_into(
 
             let const_rgb_pack = (v0.r & 0xFF) | ((v0.g & 0xFF) << 8) | ((v0.b & 0xFF) << 16);
             let uv_bounds = if textured {
-                let u_min = v0.u.min(v1.u).min(v2.u).clamp(0, 255) as u32;
-                let v_min = v0.v.min(v1.v).min(v2.v).clamp(0, 255) as u32;
-                let u_max = v0.u.max(v1.u).max(v2.u).clamp(0, 255) as u32;
-                let v_max = v0.v.max(v1.v).max(v2.v).clamp(0, 255) as u32;
-                u_min | (v_min << 8) | (u_max << 16) | (v_max << 24)
+                let u_min = v0.u.min(v1.u).min(v2.u).clamp(0, 255);
+                let v_min = v0.v.min(v1.v).min(v2.v).clamp(0, 255);
+                let raw_u_max = v0.u.max(v1.u).max(v2.u).clamp(0, 255);
+                let raw_v_max = v0.v.max(v1.v).max(v2.v).clamp(0, 255);
+                // When texture step exceeds 0.5 texel/pixel (1:1 and minified quads/triangles),
+                // PS1's top-left fill rule never samples `u_max`/`v_max` (exclusive upper bound),
+                // so clamping filtered lookups to `max - 1` prevents atlas/page-split edge bleed
+                // (e.g. MGS Konami logo 160px page split and 2D tiled backgrounds) while preserving
+                // full inclusive bounds on magnified (>2x) textures and small gradients.
+                let u_max = if raw_u_max > u_min && u_dx.abs().max(u_dy.abs()) > 2048 {
+                    raw_u_max - 1
+                } else {
+                    raw_u_max
+                };
+                let v_max = if raw_v_max > v_min && v_dx.abs().max(v_dy.abs()) > 2048 {
+                    raw_v_max - 1
+                } else {
+                    raw_v_max
+                };
+                (u_min as u32)
+                    | ((v_min as u32) << 8)
+                    | ((u_max as u32) << 16)
+                    | ((v_max as u32) << 24)
             } else {
                 0
             };
@@ -996,7 +1014,8 @@ mod tests {
         let mut prim_buf = [0u8; GPU_PRIM_BYTES];
         let mut bbox_buf = [0u8; GPU_BBOX_BYTES];
 
-        // Textured triangle with U in [16..=47], V in [32..=63].
+        // 1:1 textured triangle with U in [16..47] over 32px, V in [32..63] over 32px:
+        // top-left fill never reaches u_max/v_max on PS1, so inclusive filter bounds clamp to 46/62.
         let tri = GpuDrawCmd::Triangle {
             v: [
                 Vertex { x: 10, y: 10, r: 128, g: 128, b: 128, u: 16, v: 32 },
@@ -1019,7 +1038,33 @@ mod tests {
             pack_draw_cmd_into(&tri, &mut prim_buf, &mut bbox_buf, None, false, false).is_some()
         );
         let aux2 = u32::from_ne_bytes(prim_buf[38 * 4..39 * 4].try_into().unwrap());
-        assert_eq!(aux2, 16 | (32 << 8) | (47 << 16) | (63 << 24));
+        assert_eq!(aux2, 16 | (32 << 8) | (46 << 16) | (62 << 24));
+
+        // Magnified (>2x) textured triangle with U in [16..=23] over 64px keeps inclusive u_max/v_max.
+        let mag_tri = GpuDrawCmd::Triangle {
+            v: [
+                Vertex { x: 10, y: 10, r: 128, g: 128, b: 128, u: 16, v: 32 },
+                Vertex { x: 74, y: 10, r: 128, g: 128, b: 128, u: 23, v: 32 },
+                Vertex { x: 10, y: 74, r: 128, g: 128, b: 128, u: 16, v: 39 },
+            ],
+            gouraud: false,
+            textured: true,
+            raw_tex: true,
+            semi_trans: false,
+            dither: false,
+            semi_trans_mode: 0,
+            set_mask_bit: false,
+            check_mask_bit: false,
+            draw_area: [0, 0, 319, 239],
+            tex,
+            pgxp: None,
+        };
+        assert!(
+            pack_draw_cmd_into(&mag_tri, &mut prim_buf, &mut bbox_buf, None, false, false)
+                .is_some()
+        );
+        let aux2_mag = u32::from_ne_bytes(prim_buf[38 * 4..39 * 4].try_into().unwrap());
+        assert_eq!(aux2_mag, 16 | (32 << 8) | (23 << 16) | (39 << 24));
 
         // Textured rect (unflipped) at u0=20, v0=40, w=16, h=8 -> [20..=35, 40..=47].
         let rect = GpuDrawCmd::Rect {
