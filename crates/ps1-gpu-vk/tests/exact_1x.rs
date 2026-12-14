@@ -2,7 +2,7 @@
 //! rasterizer, plus 2x/4x upscaling, texture filtering, anisotropic filtering, FXAA,
 //! and `GP0(C0h)` readback downsampling tests.
 
-use ps1_gpu::{Gpu, RenderConfig, TexFilter, VRAM_WIDTH};
+use ps1_gpu::{DisplayDownsample, Gpu, RenderConfig, TexFilter, VRAM_WIDTH};
 use ps1_gpu_vk::VulkanGpu;
 
 struct Rng(u64);
@@ -314,7 +314,13 @@ fn vulkan_2x_and_4x_upscaling_filtering_fxaa_and_readback_work() {
         (4, TexFilter::Bilinear, 16, true),
         (1, TexFilter::Nearest, 1, false),
     ] {
-        vk.set_render_config(RenderConfig { scale, filter, anisotropy: aniso, fxaa });
+        vk.set_render_config(RenderConfig {
+            scale,
+            filter,
+            anisotropy: aniso,
+            fxaa,
+            downsample: DisplayDownsample::Off,
+        });
         assert_eq!(vk.output_resolution(), (320 * scale as usize, 240 * scale as usize));
 
         // Clear background to dark blue and draw a bright Gouraud triangle.
@@ -408,4 +414,155 @@ fn vulkan_1x_handles_render_to_texture_and_clut_hazards_bit_exact() {
     );
 
     assert_vram_exact(&sw, &mut vk, "render-to-texture RAW/WAR hazards");
+}
+
+#[test]
+fn vulkan_ssaa_box_and_adaptive_downsampling_match_exact_rgb8_box_average() {
+    let Some((_sw, mut vk)) = open_pair() else { return };
+
+    // 320x240 progressive 15-bit display at (0, 0).
+    vk.write_gp1(0x0300_0000);
+    vk.write_gp1(0x0800_0001);
+    vk.write_gp1(0x0500_0000);
+    vk.write_gp0(0xE300_0000);
+    vk.write_gp0(0xE400_0000 | (239 << 10) | 319);
+    vk.write_gp0(0xE500_0000);
+
+    for scale in [2u32, 4u32] {
+        // Render diagonal triangle edges at Sx with Off first to obtain the ground-truth Sx frame.
+        vk.set_render_config(RenderConfig {
+            scale,
+            filter: TexFilter::Nearest,
+            anisotropy: 1,
+            fxaa: false,
+            downsample: DisplayDownsample::Off,
+        });
+        vk.write_gp0(0x0200_0000); // black background
+        vk.write_gp0(0);
+        vk.write_gp0((240 << 16) | 320);
+        vk.write_gp0(0x20FF_FFFF); // bright white flat triangle with slanted edges
+        vk.write_gp0((15 << 16) | 160);
+        vk.write_gp0((225 << 16) | 30);
+        vk.write_gp0((225 << 16) | 290);
+
+        let mut hi_rgba = Vec::new();
+        let (hw, hh) = vk.present_rgba(&mut hi_rgba);
+        assert_eq!((hw, hh), (320 * scale as usize, 240 * scale as usize));
+
+        // Switch to Box downsampling without redrawing: display.comp must produce exact 1x SSAA.
+        vk.set_render_config(RenderConfig {
+            scale,
+            filter: TexFilter::Nearest,
+            anisotropy: 1,
+            fxaa: false,
+            downsample: DisplayDownsample::Box,
+        });
+        assert_eq!(vk.output_resolution(), (320, 240));
+        let mut ssaa_rgba = Vec::new();
+        let (sw_w, sw_h) = vk.present_rgba(&mut ssaa_rgba);
+        assert_eq!((sw_w, sw_h), (320, 240));
+
+        // Independently box-average the Sx RGBA8 frame on CPU and verify bit-exact equality.
+        let s = scale as usize;
+        let area = (s * s) as u32;
+        let half = area >> 1;
+        let mut edge_blended_pixels = 0usize;
+        for y in 0..240 {
+            for x in 0..320 {
+                let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+                for dy in 0..s {
+                    for dx in 0..s {
+                        let p = ((y * s + dy) * hw + (x * s + dx)) * 4;
+                        sr += u32::from(hi_rgba[p]);
+                        sg += u32::from(hi_rgba[p + 1]);
+                        sb += u32::from(hi_rgba[p + 2]);
+                    }
+                }
+                let exp = [
+                    ((sr + half) / area) as u8,
+                    ((sg + half) / area) as u8,
+                    ((sb + half) / area) as u8,
+                    255u8,
+                ];
+                let dp = (y * 320 + x) * 4;
+                assert_eq!(
+                    &ssaa_rgba[dp..dp + 4],
+                    &exp,
+                    "SSAA pixel mismatch at ({x}, {y}) scale={scale}"
+                );
+                if exp[0] > 0 && exp[0] < 255 {
+                    edge_blended_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            edge_blended_pixels > 50,
+            "expected antialiased intermediate edge shades at scale={scale}, got {edge_blended_pixels}"
+        );
+
+        // Adaptive downsamples 320x240 progressive to 1x, and matches Box bit-for-bit.
+        vk.set_render_config(RenderConfig {
+            scale,
+            filter: TexFilter::Nearest,
+            anisotropy: 1,
+            fxaa: false,
+            downsample: DisplayDownsample::Adaptive,
+        });
+        assert_eq!(vk.output_resolution(), (320, 240));
+        let mut adaptive_240p = Vec::new();
+        assert_eq!(vk.present_rgba(&mut adaptive_240p), (320, 240));
+        assert_eq!(adaptive_240p, ssaa_rgba);
+
+        // Adaptive + FXAA runs cleanly at 1x dimensions.
+        vk.set_render_config(RenderConfig {
+            scale,
+            filter: TexFilter::Nearest,
+            anisotropy: 1,
+            fxaa: true,
+            downsample: DisplayDownsample::Adaptive,
+        });
+        let mut adaptive_fxaa = Vec::new();
+        assert_eq!(vk.present_rgba(&mut adaptive_fxaa), (320, 240));
+    }
+
+    // Switch to 640x480 interlaced (GP1 08h: hres=640 (3), vres=480 (bit 2), interlace (bit 5)).
+    vk.write_gp1(0x0800_0027);
+    vk.set_render_config(RenderConfig {
+        scale: 2,
+        filter: TexFilter::Nearest,
+        anisotropy: 1,
+        fxaa: false,
+        downsample: DisplayDownsample::Adaptive,
+    });
+    assert_eq!(vk.output_resolution(), (1280, 960));
+    let mut hi_480i = Vec::new();
+    assert_eq!(vk.present_rgba(&mut hi_480i), (1280, 960));
+
+    // Box mode still downsamples 640x480i to 1x (640x480).
+    vk.set_render_config(RenderConfig {
+        scale: 2,
+        filter: TexFilter::Nearest,
+        anisotropy: 1,
+        fxaa: false,
+        downsample: DisplayDownsample::Box,
+    });
+    assert_eq!(vk.output_resolution(), (640, 480));
+    let mut box_480i = Vec::new();
+    assert_eq!(vk.present_rgba(&mut box_480i), (640, 480));
+
+    // 24-bit RGB display (MDEC FMVs) with 2x scale + Box downsampling must match 1x RGB24 bit-exact.
+    vk.write_gp1(0x0800_0011); // 320x240 24-bit RGB
+    vk.set_render_config(RenderConfig::default());
+    let mut rgb24_1x = Vec::new();
+    assert_eq!(vk.present_rgba(&mut rgb24_1x), (320, 240));
+    vk.set_render_config(RenderConfig {
+        scale: 2,
+        filter: TexFilter::Nearest,
+        anisotropy: 1,
+        fxaa: false,
+        downsample: DisplayDownsample::Box,
+    });
+    let mut rgb24_box = Vec::new();
+    assert_eq!(vk.present_rgba(&mut rgb24_box), (320, 240));
+    assert_eq!(rgb24_box, rgb24_1x, "24-bit RGB display with Box downsampling must match 1x");
 }

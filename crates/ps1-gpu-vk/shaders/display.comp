@@ -2,7 +2,8 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
-// Reads active display region (15-bit or 24-bit, 1x or Sx) into RGBA8 output buffer.
+// Reads active display region (15-bit or 24-bit, 1x, Sx, or Sx->1x box SSAA)
+// into RGBA8 output buffer.
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -24,8 +25,8 @@ layout(push_constant) uniform Push {
     uint width_1x;   // 1x display width
     uint height_1x;  // 1x display height
     uint scale;      // 1, 2, or 4
-    uint flags;      // bit 0: disabled, bit 1: rgb24
-    uint stride_px;  // output stride in pixels (>= width_1x * scale)
+    uint flags;      // bit 0: disabled, bit 1: rgb24, bit 2: downsample SxS -> 1x (SSAA)
+    uint stride_px;  // output stride in pixels (>= out_w)
 } pc;
 
 uint vram1x_byte(uint row_start, uint byte_x) {
@@ -34,8 +35,9 @@ uint vram1x_byte(uint row_start, uint byte_x) {
 }
 
 void main() {
-    uint out_w = pc.width_1x * pc.scale;
-    uint out_h = pc.height_1x * pc.scale;
+    bool do_downsample = (pc.flags & 4u) != 0u && pc.scale > 1u;
+    uint out_w = do_downsample ? pc.width_1x : (pc.width_1x * pc.scale);
+    uint out_h = do_downsample ? pc.height_1x : (pc.height_1x * pc.scale);
     uint ox = gl_GlobalInvocationID.x;
     uint oy = gl_GlobalInvocationID.y;
     if (ox >= out_w || oy >= out_h) {
@@ -50,8 +52,8 @@ void main() {
 
     if ((pc.flags & 2u) != 0u) {
         // 24-bit RGB display (always read from 1x VRAM byte stream, e.g. MDEC FMVs).
-        uint x1 = ox / pc.scale;
-        uint y1 = oy / pc.scale;
+        uint x1 = do_downsample ? ox : (ox / pc.scale);
+        uint y1 = do_downsample ? oy : (oy / pc.scale);
         uint row = ((pc.base_y + y1) & VRAM_MASK_Y) << 10u;
         uint byte_off = pc.base_x * 2u + x1 * 3u;
         uint r = vram1x_byte(row, byte_off);
@@ -65,6 +67,35 @@ void main() {
         uint vx = (pc.base_x + ox) & VRAM_MASK_X;
         uint vy = (pc.base_y + oy) & VRAM_MASK_Y;
         out_rgba[dst_idx] = rgb555_to_rgba8(vram_1x[(vy << 10u) | vx]);
+    } else if (do_downsample) {
+        // Box-filter S x S sub-pixels in RGB8 space with round-to-nearest for 1x SSAA.
+        uint s = pc.scale;
+        uint hi_w = VRAM_WIDTH * s;
+        uint vx1 = (pc.base_x + ox) & VRAM_MASK_X;
+        uint vy1 = (pc.base_y + oy) & VRAM_MASK_Y;
+        uint hi_x = vx1 * s;
+        uint hi_y = vy1 * s;
+        uint sum_r = 0u;
+        uint sum_g = 0u;
+        uint sum_b = 0u;
+        for (uint sy = 0u; sy < s; sy++) {
+            uint row = (hi_y + sy) * hi_w + hi_x;
+            for (uint sx = 0u; sx < s; sx++) {
+                uint px = vram_hi[row + sx];
+                uint r5 = px & 31u;
+                uint g5 = (px >> 5u) & 31u;
+                uint b5 = (px >> 10u) & 31u;
+                sum_r += (r5 << 3u) | (r5 >> 2u);
+                sum_g += (g5 << 3u) | (g5 >> 2u);
+                sum_b += (b5 << 3u) | (b5 >> 2u);
+            }
+        }
+        uint area = s * s;
+        uint half_area = area >> 1u;
+        uint r = (sum_r + half_area) / area;
+        uint g = (sum_g + half_area) / area;
+        uint b = (sum_b + half_area) / area;
+        out_rgba[dst_idx] = r | (g << 8u) | (b << 16u) | 0xFF000000u;
     } else {
         uint s = pc.scale;
         uint hi_w = VRAM_WIDTH * s;

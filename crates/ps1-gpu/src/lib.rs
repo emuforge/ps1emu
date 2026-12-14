@@ -8,7 +8,9 @@
 pub mod backend;
 mod raster;
 
-pub use backend::{DisplayInfo, GpuBackend, GpuDrawCmd, RenderConfig, TexFilter};
+pub use backend::{
+    DisplayDownsample, DisplayInfo, GpuBackend, GpuDrawCmd, RenderConfig, TexFilter,
+};
 pub use raster::{TexParams, Vertex, div_by_area_exact, edge_bias_i32, edge_i32};
 use raster::{sign_extend_11, unpack_rgb};
 
@@ -2291,5 +2293,45 @@ mod tests {
         // Detaching backend preserves synced VRAM.
         gpu.set_backend(None);
         assert_eq!(gpu.vram.as_slice(), sw.vram.as_slice());
+    }
+
+    #[test]
+    fn gpu_output_resolution_respects_display_downsample_modes() {
+        let mut gpu = Gpu::new();
+        gpu.set_backend(Some(Box::new(ShadowBackend::new())));
+
+        // 320x240 progressive.
+        gpu.write_gp1(0x0800_0001);
+        gpu.set_render_config(RenderConfig {
+            scale: 4,
+            downsample: DisplayDownsample::Off,
+            ..RenderConfig::default()
+        });
+        assert_eq!(gpu.output_resolution(), (1280, 960));
+
+        gpu.set_render_config(RenderConfig {
+            scale: 4,
+            downsample: DisplayDownsample::Box,
+            ..RenderConfig::default()
+        });
+        assert_eq!(gpu.output_resolution(), (320, 240));
+
+        gpu.set_render_config(RenderConfig {
+            scale: 4,
+            downsample: DisplayDownsample::Adaptive,
+            ..RenderConfig::default()
+        });
+        assert_eq!(gpu.output_resolution(), (320, 240));
+
+        // Switch to 640x480 interlaced: Adaptive preserves full 2x/4x scale while Box keeps 1x.
+        gpu.write_gp1(0x0800_0027);
+        assert_eq!(gpu.output_resolution(), (2560, 1920));
+
+        gpu.set_render_config(RenderConfig {
+            scale: 4,
+            downsample: DisplayDownsample::Box,
+            ..RenderConfig::default()
+        });
+        assert_eq!(gpu.output_resolution(), (640, 480));
     }
 }

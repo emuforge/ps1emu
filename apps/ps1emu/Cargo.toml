@@ -13,7 +13,7 @@ publish.workspace = true
 workspace = true
 
 [features]
-default = ["activity", "autofire", "overscan", "ntsc"]
+default = ["activity", "autofire", "overscan", "ntsc", "downsample"]
 # Android's entry point (`android_main`), for this app's own APK. A front end that links several
 # cores into one library has its own, and turns this off (`default-features = false`).
 activity = []
@@ -21,6 +21,7 @@ activity = []
 autofire = ["dep:forge-extra-autofire"]
 overscan = ["dep:forge-extra-overscan"]
 ntsc = ["dep:forge-extra-ntsc"]
+downsample = ["dep:ps1-downsample"]
 
 [dependencies]
 forge-app.workspace = true
@@ -29,6 +30,7 @@ forge-extra-autofire = { workspace = true, optional = true }
 forge-extra-ntsc = { workspace = true, optional = true }
 forge-extra-overscan = { workspace = true, optional = true }
 ps1-cdrom = { path = "../../crates/ps1-cdrom" }
+ps1-downsample = { path = "../../extras/ps1-downsample", optional = true }
 ps1emu-core = { path = "../../crates/ps1emu-core" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

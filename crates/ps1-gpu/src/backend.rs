@@ -20,6 +20,37 @@ pub enum TexFilter {
     Bilinear,
 }
 
+/// Presentation downsampling (SSAA) mode for upscaled hardware rendering (`scale > 1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DisplayDownsample {
+    /// Present at the full internal render scale (`width * scale`, `height * scale`).
+    #[default]
+    Off,
+    /// Always box-average `scale x scale` sub-pixels down to 1x native display resolution.
+    Box,
+    /// Downsample progressive low-res (`<= 320x288`) frames to 1x SSAA while preserving full
+    /// internal scale for interlaced 480i or high-res (`> 320` wide or `> 288` tall) modes.
+    Adaptive,
+}
+
+impl DisplayDownsample {
+    /// Returns `true` when this mode downsamples the active display region to 1x.
+    #[inline]
+    pub const fn active_for(self, info: DisplayInfo, scale: u32) -> bool {
+        if scale <= 1 {
+            return false;
+        }
+        match self {
+            Self::Off => false,
+            Self::Box => true,
+            Self::Adaptive => {
+                let interlace_480i = info.interlace && info.vres_480;
+                !interlace_480i && info.width <= 320 && info.height <= 288
+            }
+        }
+    }
+}
+
 /// Runtime rendering configuration for an attached [`GpuBackend`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RenderConfig {
@@ -31,11 +62,19 @@ pub struct RenderConfig {
     pub anisotropy: u32,
     /// Fast Approximate Anti-Aliasing post-process on the presented display output.
     pub fxaa: bool,
+    /// Presentation downsampling (SSAA) mode applied when `scale > 1`.
+    pub downsample: DisplayDownsample,
 }
 
 impl Default for RenderConfig {
     fn default() -> Self {
-        Self { scale: 1, filter: TexFilter::Nearest, anisotropy: 1, fxaa: false }
+        Self {
+            scale: 1,
+            filter: TexFilter::Nearest,
+            anisotropy: 1,
+            fxaa: false,
+            downsample: DisplayDownsample::Off,
+        }
     }
 }
 
@@ -216,16 +255,23 @@ pub trait GpuBackend: Send {
     /// Flush all pending GPU work and synchronize canonical 1x VRAM back into `vram`.
     fn sync_vram_to_cpu(&mut self, vram: &mut [u16; VRAM_HALFWORD_COUNT]);
 
-    /// Update runtime rendering configuration (scale, filter, anisotropy, FXAA).
+    /// Update runtime rendering configuration (scale, filter, anisotropy, FXAA, downsampling).
     fn set_config(&mut self, config: RenderConfig);
 
     /// Current runtime rendering configuration.
     fn config(&self) -> RenderConfig;
 
-    /// Output display dimensions `(width, height)` in pixels, accounting for internal scale.
+    /// Output display dimensions `(width, height)` in pixels, accounting for internal scale
+    /// and active display downsampling.
     fn output_resolution(&self, info: DisplayInfo) -> (usize, usize) {
-        let s = self.config().scale.max(1) as usize;
-        (info.width * s, info.height * s)
+        let cfg = self.config();
+        let scale = cfg.scale.max(1);
+        if cfg.downsample.active_for(info, scale) {
+            (info.width, info.height)
+        } else {
+            let s = scale as usize;
+            (info.width * s, info.height * s)
+        }
     }
 
     /// Render the active display region into a caller-provided `RGBA8888` slice of length

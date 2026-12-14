@@ -152,7 +152,13 @@ fn main() {
         "vk1x" => run("Vulkan 1x exact (host copy)", Some(RenderConfig::default())),
         "vk2x" => run(
             "Vulkan 2x Bilinear+8xAF+FXAA",
-            Some(RenderConfig { scale: 2, filter: TexFilter::Bilinear, anisotropy: 8, fxaa: true }),
+            Some(RenderConfig {
+                scale: 2,
+                filter: TexFilter::Bilinear,
+                anisotropy: 8,
+                fxaa: true,
+                ..RenderConfig::default()
+            }),
         ),
         "vk4x" => run(
             "Vulkan 4x Bilinear+16xAF+FXAA",
@@ -161,6 +167,7 @@ fn main() {
                 filter: TexFilter::Bilinear,
                 anisotropy: 16,
                 fxaa: true,
+                ..RenderConfig::default()
             }),
         ),
         _ => {
@@ -173,6 +180,7 @@ fn main() {
                     filter: TexFilter::Bilinear,
                     anisotropy: 8,
                     fxaa: true,
+                    ..RenderConfig::default()
                 }),
             );
             run(
@@ -182,6 +190,7 @@ fn main() {
                     filter: TexFilter::Bilinear,
                     anisotropy: 16,
                     fxaa: true,
+                    ..RenderConfig::default()
                 }),
             );
         }

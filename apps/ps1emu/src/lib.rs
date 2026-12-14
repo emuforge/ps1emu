@@ -15,6 +15,10 @@ use forge_extra_ntsc::{NtscFilter, NtscMode};
 #[cfg(feature = "overscan")]
 use forge_extra_overscan::OverscanPreset;
 use ps1_cdrom::CdRegion;
+#[cfg(all(feature = "downsample", not(target_arch = "wasm32")))]
+use ps1_downsample::DownsampleMode;
+#[cfg(all(feature = "downsample", not(target_arch = "wasm32")))]
+use ps1_gpu::DisplayDownsample;
 #[cfg(not(target_arch = "wasm32"))]
 use ps1_gpu::{GpuBackend, RenderConfig, TexFilter};
 #[cfg(not(target_arch = "wasm32"))]
@@ -130,6 +134,15 @@ static SETTINGS: &[Setting] = &[
     ),
     #[cfg(not(target_arch = "wasm32"))]
     setting("fxaa", "Anti-aliasing (FXAA)", Values::Toggle, 0, false, false),
+    #[cfg(all(feature = "downsample", not(target_arch = "wasm32")))]
+    setting(
+        ps1_downsample::SETTING_NAME,
+        ps1_downsample::SETTING_LABEL,
+        Values::Choice(ps1_downsample::CHOICES),
+        0,
+        false,
+        false,
+    ),
     setting(
         "region",
         "Region",
@@ -727,6 +740,16 @@ impl Console for Game {
                 self.render_config.fxaa = value != 0;
                 self.system.set_render_config(self.render_config);
             }
+            #[cfg(all(feature = "downsample", not(target_arch = "wasm32")))]
+            ps1_downsample::SETTING_NAME => {
+                let mode = DownsampleMode::from_index(usize::try_from(value).unwrap_or(0));
+                self.render_config.downsample = match mode {
+                    DownsampleMode::Off => DisplayDownsample::Off,
+                    DownsampleMode::Box => DisplayDownsample::Box,
+                    DownsampleMode::Adaptive => DisplayDownsample::Adaptive,
+                };
+                self.system.set_render_config(self.render_config);
+            }
             "port_1" => {
                 self.port_kinds[0] = port1_kind(value);
                 self.system.set_controller_kind(0, self.port_kinds[0]);
@@ -960,6 +983,26 @@ mod tests {
         let mut screen2 = Screen::in_memory(&mut mem, &mut scratch);
         game.present(&mut screen2).expect("present 2x");
         assert_eq!(screen2.pixels_put(), Some((256 * expected_scale, 240 * expected_scale)));
+
+        #[cfg(feature = "downsample")]
+        {
+            let ds_idx =
+                setting_index(ps1_downsample::SETTING_NAME).expect("downsample setting on native");
+            game.set(ds_idx, DownsampleMode::Box.to_index() as i32);
+            let mut screen_ssaa = Screen::in_memory(&mut mem, &mut scratch);
+            game.present(&mut screen_ssaa).expect("present 2x box ssaa");
+            assert_eq!(screen_ssaa.pixels_put(), Some((256, 240)));
+
+            game.set(ds_idx, DownsampleMode::Adaptive.to_index() as i32);
+            let mut screen_adaptive = Screen::in_memory(&mut mem, &mut scratch);
+            game.present(&mut screen_adaptive).expect("present 2x adaptive ssaa");
+            assert_eq!(screen_adaptive.pixels_put(), Some((256, 240)));
+
+            game.set(ds_idx, DownsampleMode::Off.to_index() as i32);
+            let mut screen_off = Screen::in_memory(&mut mem, &mut scratch);
+            game.present(&mut screen_off).expect("present 2x downsample off");
+            assert_eq!(screen_off.pixels_put(), Some((256 * expected_scale, 240 * expected_scale)));
+        }
 
         // Live switch back to 1x and CPU.
         game.set(scale_idx, 0);

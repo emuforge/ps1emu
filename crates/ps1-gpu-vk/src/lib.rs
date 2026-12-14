@@ -572,6 +572,17 @@ impl VulkanGpu {
         self.clear_queued_ops();
     }
 
+    #[inline]
+    fn display_dimensions(&self, info: DisplayInfo) -> (u32, u32, bool) {
+        let scale = self.vram_hi_scale;
+        let downsample = self.config.downsample.active_for(info, scale);
+        if downsample {
+            (info.width as u32, info.height as u32, true)
+        } else {
+            ((info.width as u32) * scale, (info.height as u32) * scale, false)
+        }
+    }
+
     fn record_display_pass(
         &self,
         rec: &CmdRecorder<'_>,
@@ -581,9 +592,9 @@ impl VulkanGpu {
         use_fxaa: bool,
     ) {
         let scale = self.vram_hi_scale;
-        let out_w = (info.width as u32) * scale;
-        let out_h = (info.height as u32) * scale;
-        let flags = u32::from(info.disabled) | (u32::from(info.rgb24) << 1);
+        let (out_w, out_h, downsample) = self.display_dimensions(info);
+        let flags =
+            u32::from(info.disabled) | (u32::from(info.rgb24) << 1) | (u32::from(downsample) << 2);
         let disp_push = [
             u32::from(info.vram_x),
             u32::from(info.vram_y),
@@ -614,8 +625,7 @@ impl VulkanGpu {
     #[cfg(unix)]
     pub fn present_shared(&mut self, info: DisplayInfo) -> Result<SharedPresent, String> {
         let scale = self.vram_hi_scale;
-        let out_w = (info.width as u32) * scale;
-        let out_h = (info.height as u32) * scale;
+        let (out_w, out_h, _downsample) = self.display_dimensions(info);
         let needed_bytes = u64::from(out_w) * u64::from(out_h) * 4;
         self.ensure_display_capacity(needed_bytes);
         if self.shared.needs_realloc(needed_bytes) {
@@ -859,6 +869,7 @@ impl GpuBackend for VulkanGpu {
             filter: config.filter,
             anisotropy: clamped_aniso,
             fxaa: config.fxaa,
+            downsample: config.downsample,
         };
         self.ensure_vram_hi_scale(clamped_scale);
     }
@@ -867,10 +878,16 @@ impl GpuBackend for VulkanGpu {
         self.config
     }
 
+    fn output_resolution(&self, info: DisplayInfo) -> (usize, usize) {
+        let (w, h, _) = self.display_dimensions(info);
+        (w as usize, h as usize)
+    }
+
     fn read_display_rgba_into(&mut self, info: DisplayInfo, out: &mut [u8]) -> (usize, usize) {
         let scale = self.vram_hi_scale;
-        let out_w = info.width * (scale as usize);
-        let out_h = info.height * (scale as usize);
+        let (out_w, out_h, _downsample) = self.display_dimensions(info);
+        let out_w = out_w as usize;
+        let out_h = out_h as usize;
         let needed = out_w * out_h * 4;
         self.ensure_display_capacity(needed as u64);
 
