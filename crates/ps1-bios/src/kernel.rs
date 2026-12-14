@@ -1022,9 +1022,29 @@ impl KernelState {
         }
         let regs = *host.regs();
         let (hi, lo) = host.hi_lo();
-        let epc = host.epc();
+        let mut epc = host.epc();
         let sr = host.sr();
         let cause = host.cause();
+        let exc_code = (cause >> 2) & 0x1F;
+        let in_delay_slot = (cause & 0x8000_0000) != 0;
+        // PS1 hardware GTE-at-IRQ quirk: when a hardware interrupt arrives on a COP2
+        // command outside a branch delay slot, the CPU executes the GTE command before
+        // vectoring while leaving EPC pointing to it. Match the real BIOS exception
+        // handler by advancing the saved EPC past the already-executed GTE command.
+        if exc_code == 0
+            && !in_delay_slot
+            && (sr & (1 << 30)) != 0
+            && (epc & 3) == 0
+            && epc < 0xC000_0000
+        {
+            let phys = epc & 0x1FFF_FFFF;
+            if (phys as usize) < host.ram().len() {
+                let opcode = read_ram32(host.ram(), epc);
+                if (opcode & 0xFE00_0000) == 0x4A00_0000 {
+                    epc = epc.wrapping_add(4);
+                }
+            }
+        }
         let ram = host.ram_mut();
         for (i, &val) in regs.iter().enumerate() {
             write_ram32(ram, tcb + 0x08 + (i as u32) * 4, val);

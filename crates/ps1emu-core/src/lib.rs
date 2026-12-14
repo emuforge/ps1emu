@@ -1148,4 +1148,49 @@ mod tests {
         assert_eq!(restored.ram_mask(), STOCK_RAM_MASK);
         assert_eq!(restored.bus.read32(0x0020_4000), 0x9999_8888);
     }
+
+    #[test]
+    fn hle_bios_skips_already_executed_gte_command_on_irq() {
+        let mut sys = System::default();
+        // Run cold boot to initialize kernel TCB/PCB tables and install the 0x8000_0080 vector.
+        sys.run_cycles(256);
+
+        // Configure identity GTE projection so RTPS produces a distinct non-zero SXY2.
+        sys.bus.gte.write_ctrl(0, 0x0000_1000); // RT11 = 1.0
+        sys.bus.gte.write_ctrl(2, 0x0000_1000); // RT22 = 1.0
+        sys.bus.gte.write_ctrl(4, 0x1000); // RT33 = 1.0
+        sys.bus.gte.write_ctrl(7, 0x0100); // TRZ = 256
+        sys.bus.gte.write_ctrl(24, 160 << 16); // OFX = 160
+        sys.bus.gte.write_ctrl(25, 120 << 16); // OFY = 120
+        sys.bus.gte.write_ctrl(26, 0x0100); // H = 256
+        sys.bus.gte.write_data(0, 0x000A_0014); // V0 = (20, 10)
+        sys.bus.gte.write_data(1, 0);
+        // Seed SXY0/SXY1/SXY2 to sentinel values so double execution is immediately visible.
+        sys.bus.gte.write_data(12, 0x0001_0001);
+        sys.bus.gte.write_data(13, 0x0002_0002);
+        sys.bus.gte.write_data(14, 0x0003_0003);
+
+        // Place RTPS (0x4A18_0001) at 0x8001_0000 followed by a self-loop at 0x8001_0004.
+        sys.bus.write32(0x0001_0000, 0x4A18_0001); // RTPS (sf=1)
+        sys.bus.write32(0x0001_0004, 0x1000_FFFF); // beq $zero, $zero, -1 (halt loop)
+        sys.bus.write32(0x0001_0008, 0x0000_0000); // nop
+        sys.cpu.set_pc(0x8001_0000);
+        sys.cpu.cop0.write(12, 0x4000_0401); // CU2 + IM2 + IEc enabled
+
+        // Assert VBlank IRQ right on the RTPS instruction.
+        sys.bus.i_mask = 1;
+        sys.bus.i_stat = 1;
+
+        sys.run_cycles(200);
+
+        assert_eq!(sys.cpu.pc, 0x8001_0004, "IRQ return should advance past already-executed RTPS");
+        let sxy1 = sys.bus.gte.read_data(13);
+        let sxy2 = sys.bus.gte.read_data(14);
+        assert_eq!(
+            sxy1, 0x0003_0003,
+            "RTPS must execute exactly once (SXY1 should hold previous SXY2, not a second projection)"
+        );
+        assert_ne!(sxy2, 0x0003_0003, "RTPS should have pushed one projected vertex to SXY2");
+        assert_ne!(sxy2, sxy1);
+    }
 }

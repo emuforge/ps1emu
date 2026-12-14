@@ -76,7 +76,7 @@ enum Gp0Mode {
     Polyline {
         gouraud: bool,
         semi_trans: bool,
-        has_prev: bool,
+        verts_seen: u8,
         expecting_color: bool,
         pending_color: (i32, i32, i32),
         prev: Vertex,
@@ -168,6 +168,8 @@ pub struct Gpu {
     backend: Option<Box<dyn GpuBackend>>,
     /// Staging buffer for split `GP0(A0h)` CPU-to-VRAM uploads when a backend is attached.
     upload_buf: Vec<u8>,
+    /// Starting halfword offset within the active `CpuToVram` rect corresponding to `upload_buf[0]`.
+    upload_start_half: usize,
     /// `true` when the backend has queued commands not yet synced into `self.vram`.
     vram_dirty: bool,
     /// Runtime rendering configuration (shared by software and hardware paths).
@@ -239,6 +241,7 @@ impl Clone for Gpu {
             force_progressive: self.force_progressive,
             backend: None,
             upload_buf: Vec::new(),
+            upload_start_half: 0,
             vram_dirty: false,
             render_config: self.render_config,
             tc_vram: self.tc_vram.clone(),
@@ -253,7 +256,7 @@ impl forge_state::Stateful for Gp0Mode {
         let mut tag = match self {
             Self::Command => 0u8,
             Self::CpuToVram { .. } => 1,
-            Self::Polyline { .. } => 2,
+            Self::Polyline { .. } => 3,
         };
         io.io(&mut tag);
         if io.loading() {
@@ -262,10 +265,10 @@ impl forge_state::Stateful for Gp0Mode {
                 1 => {
                     Self::CpuToVram { dst_x: 0, dst_y: 0, width: 0, height: 0, cur_x: 0, cur_y: 0 }
                 }
-                2 => Self::Polyline {
+                2 | 3 => Self::Polyline {
                     gouraud: false,
                     semi_trans: false,
-                    has_prev: false,
+                    verts_seen: 0,
                     expecting_color: false,
                     pending_color: (0, 0, 0),
                     prev: Vertex::default(),
@@ -289,14 +292,22 @@ impl forge_state::Stateful for Gp0Mode {
             Self::Polyline {
                 gouraud,
                 semi_trans,
-                has_prev,
+                verts_seen,
                 expecting_color,
                 pending_color,
                 prev,
             } => {
                 io.io(gouraud);
                 io.io(semi_trans);
-                io.io(has_prev);
+                if tag == 2 {
+                    let mut has_prev = *verts_seen > 0;
+                    io.io(&mut has_prev);
+                    if io.loading() {
+                        *verts_seen = if has_prev { 2 } else { 0 };
+                    }
+                } else {
+                    io.io(verts_seen);
+                }
                 io.io(expecting_color);
                 io.io(pending_color);
                 io.io(prev);
@@ -362,6 +373,7 @@ impl forge_state::Stateful for Gpu {
         io.io(&mut self.interlace_field);
         if io.loading() {
             self.upload_buf.clear();
+            self.upload_start_half = self.current_upload_cursor_half();
             self.vram_dirty = false;
             self.cmd_has_pgxp = false;
             if let Some(backend) = self.backend.as_mut() {
@@ -438,6 +450,7 @@ impl Gpu {
             force_progressive: false,
             backend: None,
             upload_buf: Vec::new(),
+            upload_start_half: 0,
             vram_dirty: false,
             render_config: RenderConfig::default(),
             tc_vram: None,
@@ -486,6 +499,7 @@ impl Gpu {
         self.sync_vram();
         self.backend = backend;
         self.upload_buf.clear();
+        self.upload_start_half = self.current_upload_cursor_half();
         self.vram_dirty = false;
         if let Some(b) = self.backend.as_mut() {
             self.render_config = b.config();
@@ -579,6 +593,86 @@ impl Gpu {
         }
     }
 
+    /// Halfword cursor within the active `CpuToVram` transfer (`0` when not uploading).
+    #[inline]
+    fn current_upload_cursor_half(&self) -> usize {
+        match self.mode {
+            Gp0Mode::CpuToVram { width, cur_x, cur_y, .. } => cur_y * width + cur_x,
+            _ => 0,
+        }
+    }
+
+    /// Upload a contiguous slice of halfwords starting at `start_half` within a `width`-wide
+    /// `GP0(A0h)` rectangle to the attached backend, splitting partial leading/trailing rows.
+    #[allow(clippy::too_many_arguments)]
+    fn upload_span_to_backend(
+        backend: &mut dyn GpuBackend,
+        dst_x: usize,
+        dst_y: usize,
+        width: usize,
+        start_half: usize,
+        set_mask_bit: bool,
+        check_mask_bit: bool,
+        bytes: &[u8],
+    ) {
+        if width == 0 || bytes.len() < 2 {
+            return;
+        }
+        let mut offset_halfs = start_half;
+        let mut byte_pos = 0usize;
+        let mut rem_halfs = bytes.len() / 2;
+        while rem_halfs > 0 {
+            let rx = offset_halfs % width;
+            let ry = offset_halfs / width;
+            let vy = (dst_y + ry) & (VRAM_HEIGHT - 1);
+            if rx != 0 {
+                let n = (width - rx).min(rem_halfs);
+                let vx = (dst_x + rx) & (VRAM_WIDTH - 1);
+                backend.upload_rect_bytes(
+                    vx as u16,
+                    vy as u16,
+                    n as u16,
+                    1,
+                    set_mask_bit,
+                    check_mask_bit,
+                    &bytes[byte_pos..byte_pos + n * 2],
+                );
+                byte_pos += n * 2;
+                offset_halfs += n;
+                rem_halfs -= n;
+            } else if rem_halfs >= width {
+                let full_rows = rem_halfs / width;
+                let n = full_rows * width;
+                backend.upload_rect_bytes(
+                    dst_x as u16,
+                    vy as u16,
+                    width as u16,
+                    full_rows as u16,
+                    set_mask_bit,
+                    check_mask_bit,
+                    &bytes[byte_pos..byte_pos + n * 2],
+                );
+                byte_pos += n * 2;
+                offset_halfs += n;
+                rem_halfs -= n;
+            } else {
+                let n = rem_halfs;
+                backend.upload_rect_bytes(
+                    dst_x as u16,
+                    vy as u16,
+                    n as u16,
+                    1,
+                    set_mask_bit,
+                    check_mask_bit,
+                    &bytes[byte_pos..byte_pos + n * 2],
+                );
+                byte_pos += n * 2;
+                offset_halfs += n;
+                rem_halfs -= n;
+            }
+        }
+    }
+
     /// Flush any partially buffered `GP0(A0h)` upload rows to the attached backend.
     fn flush_partial_upload(&mut self) {
         if self.upload_buf.is_empty() {
@@ -590,34 +684,18 @@ impl Gpu {
         };
         if let Gp0Mode::CpuToVram { dst_x, dst_y, width, .. } = self.mode {
             let count_halfs = self.upload_buf.len() / 2;
-            let full_rows = count_halfs.checked_div(width).unwrap_or(0);
-            let rem = count_halfs.checked_rem(width).unwrap_or(0);
-            let full_bytes = full_rows * width * 2;
-            if full_rows > 0 {
-                backend.upload_rect_bytes(
-                    dst_x as u16,
-                    dst_y as u16,
-                    width as u16,
-                    full_rows as u16,
-                    self.set_mask_bit,
-                    self.check_mask_bit,
-                    &self.upload_buf[..full_bytes],
-                );
-                self.vram_dirty = true;
-            }
-            if rem > 0 {
-                let row_y = (dst_y + full_rows) & (VRAM_HEIGHT - 1);
-                backend.upload_rect_bytes(
-                    dst_x as u16,
-                    row_y as u16,
-                    rem as u16,
-                    1,
-                    self.set_mask_bit,
-                    self.check_mask_bit,
-                    &self.upload_buf[full_bytes..full_bytes + rem * 2],
-                );
-                self.vram_dirty = true;
-            }
+            Self::upload_span_to_backend(
+                &mut **backend,
+                dst_x,
+                dst_y,
+                width,
+                self.upload_start_half,
+                self.set_mask_bit,
+                self.check_mask_bit,
+                &self.upload_buf[..count_halfs * 2],
+            );
+            self.upload_start_half += count_halfs;
+            self.vram_dirty = true;
         }
         self.upload_buf.clear();
     }
@@ -647,6 +725,7 @@ impl Gpu {
         self.progressive_odd_line = false;
         self.allow_tex_disable = false;
         self.upload_buf.clear();
+        self.upload_start_half = 0;
         self.vram_dirty = false;
         self.soft_reset();
         if let Some(backend) = self.backend.as_mut() {
@@ -659,6 +738,7 @@ impl Gpu {
     /// Soft reset (`GP1(00h)`): resets registers and FIFO while preserving VRAM contents.
     pub fn soft_reset(&mut self) {
         self.flush_partial_upload();
+        self.upload_start_half = 0;
         self.irq_flag = false;
         self.irq_edge = false;
         self.cmd_len = 0;
@@ -791,10 +871,14 @@ impl Gpu {
                     let mut cx = *cur_x;
                     let mut cy = *cur_y;
                     if self.backend.is_some() {
-                        let total_bytes = w * h * 2;
-                        let total_words = (w * h).div_ceil(2);
+                        let total_halfs = w * h;
+                        let total_bytes = total_halfs * 2;
+                        let total_words = total_halfs.div_ceil(2);
                         // Zero-copy fast path: entire GP0(A0h) rectangle arrived in this DMA2 slice.
-                        if self.upload_buf.is_empty() && words.len() - i >= total_words {
+                        if self.upload_start_half == 0
+                            && self.upload_buf.is_empty()
+                            && words.len() - i >= total_words
+                        {
                             let start = i * 4;
                             if let Some(backend) = self.backend.as_mut() {
                                 backend.upload_rect_bytes(
@@ -812,32 +896,36 @@ impl Gpu {
                             self.mode = Gp0Mode::Command;
                             continue;
                         }
-                        let rem_bytes = total_bytes.saturating_sub(self.upload_buf.len());
+                        let done_halfs = self.upload_start_half + self.upload_buf.len() / 2;
+                        let rem_bytes = total_halfs.saturating_sub(done_halfs) * 2;
                         let rem_words = rem_bytes.div_ceil(4);
                         let take_words = rem_words.min(words.len() - i);
                         let copy_bytes = (take_words * 4).min(rem_bytes);
                         let start = i * 4;
                         self.upload_buf.extend_from_slice(&bytes[start..start + copy_bytes]);
                         i += take_words;
-                        if self.upload_buf.len() >= total_bytes {
+                        let new_done_halfs = self.upload_start_half + self.upload_buf.len() / 2;
+                        if new_done_halfs >= total_halfs {
+                            let buf_bytes = total_halfs.saturating_sub(self.upload_start_half) * 2;
                             if let Some(backend) = self.backend.as_mut() {
-                                backend.upload_rect_bytes(
-                                    d_x as u16,
-                                    d_y as u16,
-                                    w as u16,
-                                    h as u16,
+                                Self::upload_span_to_backend(
+                                    &mut **backend,
+                                    d_x,
+                                    d_y,
+                                    w,
+                                    self.upload_start_half,
                                     self.set_mask_bit,
                                     self.check_mask_bit,
-                                    &self.upload_buf[..total_bytes],
+                                    &self.upload_buf[..buf_bytes.min(self.upload_buf.len())],
                                 );
                                 self.vram_dirty = true;
                             }
                             self.upload_buf.clear();
+                            self.upload_start_half = 0;
                             self.mode = Gp0Mode::Command;
                         } else {
-                            let done_halfs = self.upload_buf.len() / 2;
-                            *cur_x = done_halfs % w;
-                            *cur_y = done_halfs / w;
+                            *cur_x = new_done_halfs % w;
+                            *cur_y = new_done_halfs / w;
                         }
                         continue;
                     }
@@ -969,29 +1057,33 @@ impl Gpu {
                 let mut cx = *cur_x;
                 let mut cy = *cur_y;
                 if self.backend.is_some() {
-                    let total_bytes = w * h * 2;
+                    let total_halfs = w * h;
+                    let done_halfs = self.upload_start_half + self.upload_buf.len() / 2;
                     let wb = word.to_le_bytes();
-                    let rem = total_bytes.saturating_sub(self.upload_buf.len());
+                    let rem = total_halfs.saturating_sub(done_halfs) * 2;
                     self.upload_buf.extend_from_slice(&wb[..rem.min(4)]);
-                    if self.upload_buf.len() >= total_bytes {
+                    let new_done_halfs = self.upload_start_half + self.upload_buf.len() / 2;
+                    if new_done_halfs >= total_halfs {
+                        let buf_bytes = total_halfs.saturating_sub(self.upload_start_half) * 2;
                         if let Some(backend) = self.backend.as_mut() {
-                            backend.upload_rect_bytes(
-                                d_x as u16,
-                                d_y as u16,
-                                w as u16,
-                                h as u16,
+                            Self::upload_span_to_backend(
+                                &mut **backend,
+                                d_x,
+                                d_y,
+                                w,
+                                self.upload_start_half,
                                 self.set_mask_bit,
                                 self.check_mask_bit,
-                                &self.upload_buf[..total_bytes],
+                                &self.upload_buf[..buf_bytes.min(self.upload_buf.len())],
                             );
                             self.vram_dirty = true;
                         }
                         self.upload_buf.clear();
+                        self.upload_start_half = 0;
                         self.mode = Gp0Mode::Command;
                     } else {
-                        let done_halfs = self.upload_buf.len() / 2;
-                        *cur_x = done_halfs % w;
-                        *cur_y = done_halfs / w;
+                        *cur_x = new_done_halfs % w;
+                        *cur_y = new_done_halfs / w;
                     }
                     return;
                 }
@@ -1046,16 +1138,17 @@ impl Gpu {
             Gp0Mode::Polyline {
                 gouraud,
                 semi_trans,
-                has_prev,
+                verts_seen,
                 expecting_color,
                 pending_color,
                 prev,
             } => {
                 let g = *gouraud;
                 let st = *semi_trans;
-                // Polyline terminates on (word & 0xF000_F000) == 0x5000_5000 at start of vertex.
+                // PS1 polylines must consume at least 2 vertices (1 segment) before honoring
+                // the (word & 0xF000_F000) == 0x5000_5000 terminator at the start of a vertex.
                 let at_vertex_start = !g || *expecting_color;
-                if at_vertex_start && (word & 0xF000_F000) == 0x5000_5000 {
+                if *verts_seen >= 2 && at_vertex_start && (word & 0xF000_F000) == 0x5000_5000 {
                     self.mode = Gp0Mode::Command;
                     return;
                 }
@@ -1073,9 +1166,9 @@ impl Gpu {
                         u: 0,
                         v: 0,
                     };
-                    let prev_vert = if *has_prev { Some(*prev) } else { None };
+                    let prev_vert = if *verts_seen > 0 { Some(*prev) } else { None };
                     *prev = v;
-                    *has_prev = true;
+                    *verts_seen = (*verts_seen).saturating_add(1).min(2);
                     *expecting_color = g;
                     if let Some(p) = prev_vert {
                         if let Some(backend) = self.backend.as_mut() {
@@ -1165,7 +1258,7 @@ impl Gpu {
                     self.mode = Gp0Mode::Polyline {
                         gouraud,
                         semi_trans,
-                        has_prev: false,
+                        verts_seen: 0,
                         expecting_color: false,
                         pending_color: unpack_rgb(word),
                         prev: Vertex::default(),
@@ -1647,6 +1740,7 @@ impl Gpu {
                 let height = ((((wh >> 16) & 0x1FF).wrapping_sub(1)) & 0x1FF) as usize + 1;
                 if self.backend.is_some() {
                     self.upload_buf.clear();
+                    self.upload_start_half = 0;
                 }
                 self.mode = Gp0Mode::CpuToVram { dst_x, dst_y, width, height, cur_x: 0, cur_y: 0 };
             }
@@ -1674,6 +1768,7 @@ impl Gpu {
             0x00 => self.soft_reset(),
             0x01 => {
                 self.flush_partial_upload();
+                self.upload_start_half = 0;
                 self.cmd_len = 0;
                 self.cmd_expected = 0;
                 self.cmd_has_pgxp = false;
@@ -2785,5 +2880,186 @@ mod tests {
         // 4. Switching back to Native15Bit releases the shadow buffer.
         gpu.set_render_config(RenderConfig::default());
         assert!(gpu.tc_vram.is_none());
+    }
+
+    struct MockVramBackend {
+        vram: Box<[u16; VRAM_HALFWORD_COUNT]>,
+        quick_fills: usize,
+    }
+
+    impl MockVramBackend {
+        fn new() -> Self {
+            Self {
+                vram: vec![0u16; VRAM_HALFWORD_COUNT]
+                    .into_boxed_slice()
+                    .try_into()
+                    .expect("exact VRAM size"),
+                quick_fills: 0,
+            }
+        }
+    }
+
+    impl GpuBackend for MockVramBackend {
+        fn push_cmd(&mut self, cmd: GpuDrawCmd) {
+            if let GpuDrawCmd::QuickFill { x, y, w, h, color15 } = cmd {
+                self.quick_fills += 1;
+                for dy in 0..usize::from(h) {
+                    let vy = (usize::from(y) + dy) & (VRAM_HEIGHT - 1);
+                    for dx in 0..usize::from(w) {
+                        let vx = (usize::from(x) + dx) & (VRAM_WIDTH - 1);
+                        self.vram[vy * VRAM_WIDTH + vx] = color15;
+                    }
+                }
+            }
+        }
+
+        fn upload_rect_bytes(
+            &mut self,
+            dst_x: u16,
+            dst_y: u16,
+            w: u16,
+            h: u16,
+            set_mask_bit: bool,
+            check_mask_bit: bool,
+            bytes: &[u8],
+        ) {
+            let mask = if set_mask_bit { 0x8000 } else { 0 };
+            for dy in 0..usize::from(h) {
+                let vy = (usize::from(dst_y) + dy) & (VRAM_HEIGHT - 1);
+                for dx in 0..usize::from(w) {
+                    let vx = (usize::from(dst_x) + dx) & (VRAM_WIDTH - 1);
+                    let off = (dy * usize::from(w) + dx) * 2;
+                    let half = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
+                    let idx = vy * VRAM_WIDTH + vx;
+                    if !check_mask_bit || (self.vram[idx] & 0x8000) == 0 {
+                        self.vram[idx] = half | mask;
+                    }
+                }
+            }
+        }
+
+        fn upload_full_vram(&mut self, vram: &[u16; VRAM_HALFWORD_COUNT]) {
+            self.vram.copy_from_slice(vram);
+        }
+
+        fn sync_vram_to_cpu(&mut self, vram: &mut [u16; VRAM_HALFWORD_COUNT]) {
+            vram.copy_from_slice(&self.vram[..]);
+        }
+
+        fn read_display_rgba_into(
+            &mut self,
+            _info: DisplayInfo,
+            _out: &mut [u8],
+        ) -> (usize, usize) {
+            (0, 0)
+        }
+
+        fn set_config(&mut self, _config: RenderConfig) {}
+
+        fn config(&self) -> RenderConfig {
+            RenderConfig::default()
+        }
+
+        fn as_any_mut(&mut self) -> &mut (dyn core::any::Any + 'static) {
+            self
+        }
+    }
+
+    #[test]
+    fn backend_mid_upload_savestate_and_sync_keep_gp0_in_sync() {
+        // Upload a 10x4 rectangle (40 halfwords = 20 32-bit words) starting at (32, 16),
+        // split across a savestate save/load AND a mid-upload sync_vram(), followed immediately
+        // by a GP0(02h) QuickFill that must NOT be swallowed as pixel data.
+        let mut pixels = [0u16; 40];
+        for (i, slot) in pixels.iter_mut().enumerate() {
+            *slot = 0x0400 | (i as u16 + 1);
+        }
+        let mut words = [0u32; 20];
+        for i in 0..20 {
+            words[i] = u32::from(pixels[i * 2]) | (u32::from(pixels[i * 2 + 1]) << 16);
+        }
+
+        let mut gpu = Gpu::new();
+        gpu.set_backend(Some(Box::new(MockVramBackend::new())));
+        gpu.write_gp0(0xA000_0000);
+        gpu.write_gp0((16 << 16) | 32);
+        gpu.write_gp0((4 << 16) | 10);
+
+        // Send 7 words (14 halfwords = 1 full row + 4 halfwords into row 1), then save state.
+        for &w in &words[..7] {
+            gpu.write_gp0(w);
+        }
+        let mut save_io = forge_state::StateIo::save();
+        forge_state::Stateful::state(&mut gpu, &mut save_io);
+        let saved = save_io.into_bytes();
+
+        // Load state onto a fresh GPU with a backend attached and send 5 more words, sync_vram,
+        // then stream the final 8 words + QuickFill via write_gp0_bytes.
+        let mut restored = Gpu::new();
+        restored.set_backend(Some(Box::new(MockVramBackend::new())));
+        let mut load_io = forge_state::StateIo::load(saved);
+        forge_state::Stateful::state(&mut restored, &mut load_io);
+        assert!(load_io.failed().is_none());
+
+        for &w in &words[7..12] {
+            restored.write_gp0(w);
+        }
+        restored.sync_vram();
+
+        let mut tail_bytes = Vec::new();
+        for &w in &words[12..] {
+            tail_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        // Immediately follow with GP0(02h) QuickFill at (64, 64) 16x4 with pure red (0x001F).
+        for &w in &[0x0200_00FFu32, (64 << 16) | 64, (4 << 16) | 16] {
+            tail_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        restored.write_gp0_bytes(&tail_bytes);
+        restored.sync_vram();
+
+        assert!(matches!(restored.mode, Gp0Mode::Command));
+        for dy in 0..4usize {
+            for dx in 0..10usize {
+                let got = restored.vram[(16 + dy) * VRAM_WIDTH + (32 + dx)];
+                let exp = pixels[dy * 10 + dx];
+                assert_eq!(got, exp, "upload mismatch at ({dx},{dy})");
+            }
+        }
+        assert_eq!(
+            restored.vram[64 * VRAM_WIDTH + 64],
+            0x001F,
+            "QuickFill after split CpuToVram upload must execute cleanly"
+        );
+        let mock =
+            restored.backend_mut().unwrap().as_any_mut().downcast_mut::<MockVramBackend>().unwrap();
+        assert_eq!(mock.quick_fills, 1);
+    }
+
+    #[test]
+    fn polyline_requires_two_vertices_before_honoring_terminator() {
+        let mut gpu = Gpu::new();
+        setup_display_and_area(&mut gpu);
+
+        // Flat polyline (0x48) whose first two vertices have bits 12..15 / 28..31 == 0x5
+        // (so `(word & 0xF000_F000) == 0x5000_5000`, which must NOT terminate before 2 vertices).
+        // Low 11 bits sign-extended: 0x500A -> +10, 0x5014 -> +20.
+        gpu.write_gp0(0x4800_00FF); // Red flat polyline
+        gpu.write_gp0(0x500A_500A); // v0 = (10, 10)
+        gpu.write_gp0(0x5014_5014); // v1 = (20, 20)
+        gpu.write_gp0(0x5555_5555); // Terminator after 2 vertices
+        // Immediately follow with QuickFill at (80, 80) 16x2 green (0x03E0).
+        gpu.write_gp0(0x0200_FF00);
+        gpu.write_gp0((80 << 16) | 80);
+        gpu.write_gp0((2 << 16) | 16);
+
+        assert!(matches!(gpu.mode, Gp0Mode::Command));
+        assert_eq!(gpu.vram[10 * VRAM_WIDTH + 10], 0x001F, "polyline start pixel");
+        assert_eq!(gpu.vram[15 * VRAM_WIDTH + 15], 0x001F, "polyline mid pixel");
+        assert_eq!(gpu.vram[20 * VRAM_WIDTH + 20], 0x001F, "polyline end pixel");
+        assert_eq!(
+            gpu.vram[80 * VRAM_WIDTH + 80],
+            0x03E0,
+            "GP0 command after polyline terminator must stay in sync"
+        );
     }
 }

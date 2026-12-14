@@ -806,6 +806,14 @@ impl PgxpBusHook for PgxpState {
         self.clear_registers();
     }
 
+    fn clear_gpr_shadows(&mut self) {
+        if self.gpr_valid_mask != 0 {
+            self.gpr_shadow.fill(PgxpValue::INVALID);
+            self.pending_gpr_load = (0, PgxpValue::INVALID);
+            self.gpr_valid_mask = 0;
+        }
+    }
+
     fn on_frame_end(&mut self) {
         if !self.vertex_cache.is_empty() {
             self.vertex_cache.fill(PgxpValue::INVALID);
@@ -2236,5 +2244,40 @@ mod tests {
                 "JIT must match interpreter bit-for-bit on halfword/repack/offset PGXP ops"
             );
         }
+    }
+
+    #[test]
+    fn clear_gpr_shadows_clears_gprs_while_preserving_ram_and_gte_shadows() {
+        let mut pgxp = PgxpState::new(PgxpConfig {
+            mode: PgxpMode::MemoryCpu,
+            perspective_correct: true,
+            culling_correction: false,
+            depth_buffer: false,
+            preserve_projection: false,
+            vertex_cache: false,
+        });
+        let raw_xy = pack_sxy_pair([120, 80]);
+        pgxp.on_rtps_vertex(GtePreciseVertex {
+            x: 120.25,
+            y: 80.75,
+            z: 64.0,
+            raw_sxy: raw_xy,
+            raw_sz: 64,
+            gte_flag: 0,
+        });
+        pgxp.on_swc2(14, 0x0001_0000, raw_xy);
+        pgxp.on_cpu_mfc2(8, 14, raw_xy, 0);
+        pgxp.on_cpu_commit_load_delay(8);
+        assert_ne!(pgxp.gpr_shadow_mask(), 0);
+
+        pgxp.clear_gpr_shadows();
+        assert_eq!(pgxp.gpr_shadow_mask(), 0, "GPR shadow mask must be cleared");
+        assert!(!pgxp.gpr_shadow[8].is_valid(), "GPR shadow must be invalidated");
+        assert!(pgxp.sxy_shadow[2].is_valid(), "GTE SXY shadow must remain intact across IRQ");
+        let dma = pgxp
+            .lookup_dma_vertex(0x0001_0000, raw_xy)
+            .expect("Main RAM vertex shadow must remain intact across IRQ");
+        assert!((dma.x - 120.25).abs() < 1e-4);
+        assert!((dma.y - 80.75).abs() < 1e-4);
     }
 }

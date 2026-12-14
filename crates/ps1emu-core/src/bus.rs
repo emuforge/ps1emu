@@ -1727,8 +1727,20 @@ impl Bus for BusState {
                 jit_flush_all: &mut self.jit_flush_all,
                 pgxp: &mut self.pgxp,
             };
+            let pre_a0 = view.cpu.regs[4];
             let handled = bios.handle_trap(&mut view, code);
             let dirty = view.events_dirty;
+            if let Some(pgxp) = self.pgxp.as_mut() {
+                if code == ps1_bios::rom::TRAP_EXC_RFE
+                    || (code == ps1_bios::rom::TRAP_EXC_ENTER
+                        && (cpu.regs[29] == ps1_bios::rom::KERNEL_EXC_STACK || pre_a0 == 3))
+                {
+                    pgxp.clear_gpr_shadows();
+                } else if code == ps1_bios::rom::TRAP_EXC_ENTER {
+                    pgxp.on_cpu_gpr_invalidate(2, 0);
+                    pgxp.on_cpu_gpr_invalidate(26, 0);
+                }
+            }
             if dirty {
                 self.recompute_next_event();
             }

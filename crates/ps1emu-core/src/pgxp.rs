@@ -34,6 +34,10 @@ pub trait PgxpBusHook: GtePrecisionHook + Send {
     /// Clear all transient shadow memory, register shadows, and caches (on reset or load state).
     fn reset(&mut self);
 
+    /// Clear CPU GPR and pending load-delay shadows while preserving RAM, Scratchpad, and GTE
+    /// shadows (called across BIOS exception TCB save/restore boundaries).
+    fn clear_gpr_shadows(&mut self) {}
+
     /// Called once per completed video frame (for example, to clear per-frame vertex caches).
     fn on_frame_end(&mut self) {}
 
