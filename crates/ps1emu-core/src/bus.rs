@@ -1142,6 +1142,14 @@ impl BusState {
         self.read_io32(phys_addr)
     }
 
+    /// The bits of the register at `aligned` that a byte or halfword write to another
+    /// part of it carries over. `DICR`'s flags are cleared by writing 1, so a narrow write
+    /// that does not cover them must not write them back.
+    #[inline]
+    const fn narrow_write_keep_mask(aligned: u32) -> u32 {
+        if aligned == 0x1F80_10F4 { 0x00FF_FFFF } else { 0xFFFF_FFFF }
+    }
+
     #[cold]
     #[inline(never)]
     fn write8_slow(&mut self, phys_addr: u32, value: u8) {
@@ -1170,7 +1178,7 @@ impl BusState {
         // Hardware places full 32-bit value or shifts byte into aligned IO port.
         let shift = (phys_addr & 3) * 8;
         let aligned = phys_addr & !3;
-        let cur = self.read_io32(aligned);
+        let cur = self.read_io32(aligned) & Self::narrow_write_keep_mask(aligned);
         let merged = (cur & !(0xFF << shift)) | (u32::from(value) << shift);
         self.write_io32(aligned, merged);
     }
@@ -1204,7 +1212,7 @@ impl BusState {
             return;
         }
         let shift = (phys_addr & 2) * 8;
-        let cur = self.read_io32(aligned);
+        let cur = self.read_io32(aligned) & Self::narrow_write_keep_mask(aligned);
         let merged = (cur & !(0xFFFF << shift)) | (u32::from(value) << shift);
         self.write_io32(aligned, merged);
     }
