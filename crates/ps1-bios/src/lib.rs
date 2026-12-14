@@ -623,6 +623,20 @@ mod tests {
     }
 
     #[test]
+    fn outdated_pad_init_returns_with_interrupts_enabled() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // Entered inside a critical section: IEc and Im2 are clear.
+        host.set_sr(0x4000_0000);
+        host.regs[4] = 0x2000_0001;
+        host.regs[5] = 0x8009_9A38;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x15));
+        assert_eq!(host.sr(), 0x4000_0401);
+    }
+
+    #[test]
     fn krom2_raw_add_returns_even_charset_addresses_and_neg_one_out_of_range() {
         let mut bios = Bios::new();
         let mut host = MockHost::new();
