@@ -1,3 +1,1478 @@
 # The releases that the lab runs (forge-sweep's games.rs has the format).
 # PlayStation disc IDs are the lowercase SHA-1 of the disc TOC + first 20 data track sectors.
-# Retail licensed PlayStation releases only (guides/rules.md).
+# Retail licensed PlayStation releases only (guides/rules.md): prototypes, betas, demos, samplers,
+# magazine and promotional discs, unlicensed cheat and boot discs, and re-releases are excluded.
+# --- NTSC-U (1473 releases of 1302 titles) ---
+3d315aa9a3c4208af247be0c9b584a2f720e11bd	007-racing	usa-3d315aa9	007 Racing			
+2d3e0c4a48ae11c0c60ba5b6788458118f5c1be1	007-the-world-is-not-enough	usa-2d3e0c4a	007 - The World Is Not Enough			
+531c5d7c9c553de3862ed6d85cf5dc0a8b9df143	007-tomorrow-never-dies	usa-531c5d7c	007 - Tomorrow Never Dies			
+9f1695851733e0a26224241790f4b044d9d6d896	16-tales-1	usa-9f169585	16 Tales 1			
+34f31b1adf9447ecd4b55d83015eec33d5c6fafc	16-tales-2	usa-34f31b1a	16 Tales 2			
+60a5a79c965ea81c55ffcf552c07019d9bf32a75	16-tales-3	usa-60a5a79c	16 Tales 3			
+5120a38ccb46c0a8ca44d56f5c04e872da91b3a4	16-tales-4	usa-5120a38c	16 Tales 4			
+51d2ecd55c16eb5818b04e2525be546cf8bae789	1xtreme	usa-51d2ecd5	1Xtreme			
+320be469b57484e66d1122d7888cbb13d71e6b77	2xtreme	usa-320be469	2Xtreme			
+6380faf86c394803ba8ce813329e048dcba53eec	3d-baseball	usa-6380faf8	3D Baseball			
+40aeb3ab62039766708b87dd6bd83e92af851f6a	3d-lemmings	usa-40aeb3ab	3D Lemmings			
+116ee54fe70eef66cac49417de922d7415df9035	3xtreme	usa-116ee54f	3Xtreme			
+cb91e5ed71045f303367c8303bafa6f0b9b18254	40-winks	usa-cb91e5ed	40 Winks			
+bcdff032b140ae9494e2a56c0a7ae97dea4be8cf	a-train-trains-power-money	usa-bcdff032	A-Train - Trains, Power, Money			
+213f885f9983925eee581a645fe1e829669ab2db	ace-combat-2	usa-213f885f	Ace Combat 2			
+5faca644e5a4d465e4f6fde86f7e12b4873fe60b	ace-combat-3-electrosphere	usa-5faca644	Ace Combat 3 - Electrosphere			
+40ef2cd55bdf0bc84ed143c20fccb166d9391dcd	aces-of-the-air	usa-40ef2cd5	Aces of the Air			
+042d8d03b93d00fe9a30eec57a8768d2c74c68f2	action-bass	usa-042d8d03	Action Bass			
+6197ba04f6376be30d4d944dbb38ec3dcc0157fe	action-man-operation-extreme	usa-6197ba04	Action Man - Operation Extreme			
+6c928864a8057a26c4f4422fc1182efd38383a21	activision-classics	usa-6c928864	Activision Classics			
+2d64292162712978d9d905b248aaf83311b59dc7	adidas-power-soccer	usa-2d642921	Adidas Power Soccer			
+4b37185d65df343bfad534537c7c9c9591db6143	adidas-power-soccer-98	usa-4b37185d	Adidas Power Soccer 98			
+198efb3ddb3d999e056093b775023c20621da820	advanced-dungeons-and-dragons-iron-and-blood-warriors-of-ravenlo	usa-198efb3d	Advanced Dungeons & Dragons - Iron & Blood - Warriors of Ravenloft			
+dc9235949cde220318bf314c61856eaf969292a7	agile-warrior-f-111x	usa-dc923594	Agile Warrior - F-111X			
+26b2b604cbb6736bbee1288523219e8325703f71	air-combat	usa-26b2b604	Air Combat			
+907708fa956544a1bbe804cf4b3593cf1cd043cb	air-hockey	usa-907708fa	Air Hockey			
+0d860b6d61626a3687fa76e070baed8621cab5c0	akuji-the-heartless	usa-0d860b6d	Akuji the Heartless			
+25c091633b5e1c8981360410e2214aaab07ec13a	alexi-lalas-international-soccer	usa-25c09163	Alexi Lalas International Soccer			
+2bb01ca7f3996e239f031736d5ee61935c5f152d	alien-resurrection	usa-2bb01ca7	Alien Resurrection			
+60775a2f240d3622dc34b7ed1099f025602c5257	alien-trilogy	usa-60775a2f	Alien Trilogy			
+4547e4ff822b168f62804db55a45bfadcc9848d1	all-star-baseball-97-featuring-frank-thomas	usa-4547e4ff	All-Star Baseball 97 featuring Frank Thomas			
+a3d1eab0476ae23811c4d896ab7821caa166e704	all-star-racing	usa-a3d1eab0	All Star Racing			
+dd230d3e13c7ae412438783167651972fb1a2e1a	all-star-racing-2	usa-dd230d3e	All Star Racing 2			
+275aabfa9341d82666a8e7422eeb16977134e0e8	all-star-slammin-d-ball	usa-275aabfa	All-Star Slammin' D-Ball			
+14a6de02d5fd90e568eebca5f15cc61cd1d6bd3f	allied-general	usa-14a6de02	Allied General			
+a6327c3542d3d1e85f3327cd9b7fa4d4c38884c0	alone-in-the-dark-one-eyed-jacks-revenge	usa-a6327c35	Alone in the Dark - One-Eyed Jack's Revenge			
+19fe09249b8e2ae5e309bdf1f4c72d8aaacc4013	alone-in-the-dark-the-new-nightmare	usa-disc-1-19fe0924	Alone in the Dark - The New Nightmare			
+82c6c47f3f28e163926094cb48e2744ae0c6d45c	alone-in-the-dark-the-new-nightmare	usa-disc-2-82c6c47f	Alone in the Dark - The New Nightmare			
+74de40a25e60ac8f3a9d33f29deb32136e3a5121	alundra	usa-74de40a2	Alundra			
+a716da444afdbf897ad6e56e08f11f7a44f26e5a	alundra	usa-rev-1-a716da44	Alundra			
+345a572d6841afcfc92e0c5dc89cb2689c0e406d	alundra-2-a-new-legend-begins	usa-345a572d	Alundra 2 - A New Legend Begins			
+d4ab2322c2d08c784b817f3e0e83a65fa96b7ae1	american-pool	usa-d4ab2322	American Pool			
+9e6e12ca9eb6b264917b780fdd9105387d1c2cdb	andretti-racing	usa-9e6e12ca	Andretti Racing			
+709b0cd98952e72c89c115857b4ab84fe7346ac6	animaniacs-ten-pin-alley	usa-709b0cd9	Animaniacs - Ten Pin Alley			
+3a4a95610928fc8516959ac648ebcd2ab090f242	animorphs-shattered-reality	usa-3a4a9561	Animorphs - Shattered Reality			
+816eb9b7ceb3e21471adf95f4129ef514df26e8f	ape-escape	usa-816eb9b7	Ape Escape			
+6d23efd40d2fb2b8b1dd187ea9ffc7f0f21049c5	apocalypse	usa-6d23efd4	Apocalypse			
+9059a97c4d73b79f4ae79f0b380502d8a34c13f5	aquanauts-holiday	usa-9059a97c	Aquanaut's Holiday			
+344e530500dfc1456215ba3acf0f66b621b5e0b0	arc-the-lad-collection-arc-arena-monster-tournament	usa-344e5305	Arc the Lad Collection - Arc Arena - Monster Tournament			
+27235603443cb321e5cdee58dbea2ac1ff866b1e	arc-the-lad-collection-arc-the-lad	usa-27235603	Arc the Lad Collection - Arc the Lad			
+fdd6e0485b238afb39326f00ac21919690840c15	arc-the-lad-collection-arc-the-lad-ii	usa-fdd6e048	Arc the Lad Collection - Arc the Lad II			
+c89baa36bbbb7e78442bfb451c3f8eb03a102a30	arc-the-lad-collection-arc-the-lad-iii	usa-disc-1-c89baa36	Arc the Lad Collection - Arc the Lad III			
+ed94fa92a0252fbfca0fc0dbe04d5e8a288db0b5	arc-the-lad-collection-arc-the-lad-iii	usa-disc-2-ed94fa92	Arc the Lad Collection - Arc the Lad III			
+e5af3dfd8e49f3bcd3320ad2e548b00df5a2faf1	arcade-party-pak	usa-e5af3dfd	Arcade Party Pak			
+add6e9b7026a80c0ab98b4eee298060f130439fc	arcades-greatest-hits-the-atari-collection-1	usa-add6e9b7	Arcade's Greatest Hits - The Atari Collection 1			
+d9d1419cca75d3b3be06103b538665e3fcd18a73	arcades-greatest-hits-the-atari-collection-2	usa-d9d1419c	Arcade's Greatest Hits - The Atari Collection 2			
+ea45e2e89786380e36845e3c2980a52c55e1e77d	arcades-greatest-hits-the-midway-collection-2	usa-ea45e2e8	Arcade's Greatest Hits - The Midway Collection 2			
+fac9a14007fc56c2fb3e5e007d8469d88342969a	area-51	usa-fac9a140	Area 51			
+21a264b191e9bbdc68b9d1d3be9553664fdbbd1c	area-51	usa-rev-1-21a264b1	Area 51			
+e73fe56f35be6d1f1ad1590ad37691dd2c0d5334	armored-core	usa-e73fe56f	Armored Core			
+3e36489fff0d104bd14d9bd396a42971b98b3cef	armored-core	usa-reprint-3e36489f	Armored Core			
+f7398ca77a1947cf8e4b3e1162ddf7278e1a1ba3	armored-core-master-of-arena	usa-disc-1-f7398ca7	Armored Core - Master of Arena			
+3f92c1b704701f3e84855b7fab1ecf2ba70a0bbd	armored-core-project-phantasma	usa-3f92c1b7	Armored Core - Project Phantasma			
+eccd05d01d2fe6c5363fac54c38ad971f15e5a99	armorines-project-s-w-a-r-m	usa-eccd05d0	Armorines - Project S.W.A.R.M.			
+25c6d539567d12290a7e18d35c86e12ca3cd02b2	army-men-3d	usa-25c6d539	Army Men 3D			
+b7220aefa7a0d08049d1bb3bd176ca63fcad2420	army-men-air-attack	usa-b7220aef	Army Men - Air Attack			
+748ff7dfde7dc3b1c4532a1d69baa28c9a36e84d	army-men-air-attack-2	usa-748ff7df	Army Men - Air Attack 2			
+618e3f10b9ccfec801829ea84be037aef01202bf	army-men-green-rogue	usa-618e3f10	Army Men - Green Rogue			
+0760a4972c869d71a77924059e1ca3e4cb1e71fc	army-men-sarges-heroes	usa-0760a497	Army Men - Sarge's Heroes			
+9a54e477055cc88d7468824fa3a7e78bb31c3a87	army-men-sarges-heroes-2	usa-9a54e477	Army Men - Sarge's Heroes 2			
+d6e85a5699e2337ff2dc23570c6e483aaca9111d	army-men-world-war	usa-d6e85a56	Army Men - World War			
+443a545c2dd93d8ffba5cbaed71e8ffd8ecc44a5	army-men-world-war-final-front	usa-443a545c	Army Men - World War - Final Front			
+3cb7fa975e6fea47d9b00e830991a8c3ed0df442	army-men-world-war-land-sea-air	usa-3cb7fa97	Army Men - World War - Land, Sea, Air			
+c3c936367cf9e7d77623953d6d497a9f358c4272	army-men-world-war-team-assault	usa-c3c93636	Army Men - World War - Team Assault			
+ab9f199c6b163fa37852edff3714c5987616a837	arthur-ready-to-race	usa-ab9f199c	Arthur! Ready to Race			
+5f7d6c1d3bf76fc3f0fe1bfb231c5a6b52134f1b	assault-retribution	usa-5f7d6c1d	Assault - Retribution			
+f181bfccfb79dd5957f40952bfefaaa6baf3c483	assault-rigs	usa-f181bfcc	Assault Rigs			
+42f6f883665ba3765de823b9e338279c3da4e8a2	asteroids	usa-42f6f883	Asteroids			
+58327b4e879bcf2b398ad2006f2a16b381e9b8d3	atari-anniversary-edition-redux	usa-58327b4e	Atari Anniversary Edition Redux			
+44f8273f01dedff2a0f13be777511f8ca05bc25a	atv-mania	usa-44f8273f	ATV Mania			
+76859b51e363da1cd9beb5162b2ec7fa95bc9454	atv-quad-power-racing	usa-76859b51	ATV - Quad Power Racing			
+54c87d2851375390653677212b1f251923952447	atv-racers	usa-54c87d28	ATV Racers			
+17c3d0df4dfaa76dd07b3b84939378ebc2a8d071	austin-powers-pinball	usa-17c3d0df	Austin Powers Pinball			
+8366b09bca01a6149772ffff18feab6beb973fd4	auto-destruct	usa-8366b09b	Auto Destruct			
+2226b46b096010a368dbf724d4c8cc494da1795d	azure-dreams	usa-2226b46b	Azure Dreams			
+6d9f670dc3859338f3d3c89f1933798aa9afde8f	backstreet-billiards	usa-6d9f670d	Backstreet Billiards			
+bad2cdd09e82f8963602fa64fe90d7a61ed2bc6a	baldies	usa-bad2cdd0	Baldies			
+b2efd146760967c190e29f2cb894d8e082ecfc56	ball-breakers	usa-b2efd146	Ball Breakers			
+5d39992502a2b082a9d511c87119cd1efde41413	ballblazer-champions	usa-5d399925	Ballblazer Champions			
+f325ba35336fc7a63c0b3a5ecf386c4c978d0fd1	ballerburg-castle-chaos	usa-f325ba35	Ballerburg - Castle Chaos			
+5c2381105a4be20fae7375873ab6a558a5421769	ballistic	usa-5c238110	Ballistic			
+9f508811a851f90bc4d84fe585f405f0e7708cf9	barbie-explorer	usa-9f508811	Barbie - Explorer			
+ba64ab8969b2bdf84d2636ed6e8b0a1fff9d529a	barbie-gotta-have-games	usa-ba64ab89	Barbie - Gotta Have Games			
+06ec74b7250afbe92db0f34a6d5040e6763aff4b	barbie-race-and-ride	usa-06ec74b7	Barbie - Race & Ride			
+ab6949c49bdf05f6393794142d02cba53e4c50c8	barbie-super-sports	usa-ab6949c4	Barbie - Super Sports			
+50d789dccfd7c99a70b8f238986315610883cf80	bases-loaded-96-double-header	usa-50d789dc	Bases Loaded '96 - Double Header			
+259f758e1e7e4ca4abf2f945b7957126b33a1b49	bass-landing	usa-259f758e	Bass Landing			
+0f146701362282d2782092f3903c2873acb7cb51	bass-rise	usa-0f146701	Bass Rise			
+4969dc591286914c5848b3f6746835a9b67dc9e7	batman-and-robin	usa-4969dc59	Batman & Robin			
+b7b5a76b0a7d9e374ed10344f86fc64b580dfa52	batman-beyond-return-of-the-joker	usa-b7b5a76b	Batman Beyond - Return of the Joker			
+e6a18a6885ee297ef8cf9fd31cf3181e9c471696	batman-forever-the-arcade-game	usa-e6a18a68	Batman Forever - The Arcade Game			
+d4fe9dfd68ad26cb37b2d2605e9035e0f9bc87dd	batman-gotham-city-racer	usa-d4fe9dfd	Batman - Gotham City Racer			
+5dad6d851b984c3fd3248e2a7c595876f912ad8e	battle-arena-toshinden	usa-5dad6d85	Battle Arena Toshinden			
+48779fa4a1076cfc6d2e784ecb6e7d7183998ee8	battle-arena-toshinden-2	usa-48779fa4	Battle Arena Toshinden 2			
+e420aa274f7f74cabe126172420cef82eb049f3c	battle-arena-toshinden-3	usa-e420aa27	Battle Arena Toshinden 3			
+e01349d6c20ca05b41b13094015c4802833634c7	battle-hunter	usa-e01349d6	Battle Hunter			
+04b554fa70400af777f46c436320837a0635ff37	battle-stations	usa-04b554fa	Battle Stations			
+22d9cede8888b003750c4104bfb0ed0caa573bd4	battlesport	usa-22d9cede	BattleSport			
+b45bb3520d320905f28514790409e041d1389597	battletanx-global-assault	usa-b45bb352	BattleTanx - Global Assault			
+cecb357969bbe7bbce7a4ae9324a4b692f2dbc76	beast-wars-transformers	usa-cecb3579	Beast Wars - Transformers			
+5ef9dcb50669269b1086d669c9b365b199dc04fa	beyblade	usa-5ef9dcb5	Beyblade			
+a740e2c41dd348babc3e4a9a147d792aa639d49d	beyond-the-beyond	usa-a740e2c4	Beyond the Beyond			
+3b66370a5e7eaf53b8abfead4e6d06023e1a32a3	big-air	usa-3b66370a	Big Air			
+9adc3a035833c0939b5aadcaa8f9082c719ad317	big-bass-fishing	usa-9adc3a03	Big Bass Fishing			
+42e5f9597a2c2ca6e456beea782773066f2fcf19	big-bass-world-championship	usa-42e5f959	Big Bass World Championship			
+b6b5e555819f19080ab5b0076d8fcdf955ad14f1	big-bass-world-championship	usa-rev-1-b6b5e555	Big Bass World Championship			
+b476a30c51cb826659faa62d27b1728beb52c141	big-league-slugger-baseball	usa-b476a30c	Big League Slugger Baseball			
+22d238c54348a1162902d17fb3d88a5315ada59d	big-ol-bass-2	usa-22d238c5	Big Ol' Bass 2			
+e0668d1e34035b855ad9c169ef4ecfbc514f0057	big-strike-bowling	usa-e0668d1e	Big Strike Bowling			
+f0e7d47ee01532fcc6eb20b9c5cb53ca0dd8124d	billiards	usa-f0e7d47e	Billiards			
+7558ff04241568d9d2f7fcac3dbf1a68b361ee4d	bio-f-r-e-a-k-s	usa-7558ff04	Bio F.R.E.A.K.S.			
+52cb9605135d2a7786ae679bac1161c11492a0ba	black-bass-with-blue-marlin	usa-52cb9605	Black Bass with Blue Marlin			
+58a2fc64c8e088b0eca783a18687b6818b111d0a	black-dawn	usa-58a2fc64	Black Dawn			
+05db1b2a87b004d10d1b2c67b8df4d4e4ef07109	blade	usa-05db1b2a	Blade			
+9fc42f51e1a07ff3a7fd80feb1ec3796bee2f259	blast-chamber	usa-9fc42f51	Blast Chamber			
+88f665a458f1d4480d0465cc2dea6e31118229ac	blast-lacrosse	usa-88f665a4	Blast Lacrosse			
+dfcfdf28d17a0d7041590b1df96577e680ab0b00	blast-lacrosse	usa-alt-dfcfdf28	Blast Lacrosse			
+5da5d3144b7b71daffb26b8b95df1489e9075782	blast-radius	usa-5da5d314	Blast Radius			
+2ee4f7c44ef6aec4daeab8b91476707d13b8e686	blaster-master-blasting-again	usa-2ee4f7c4	Blaster Master - Blasting Again			
+f8e1cdc30ad84607978bcb61f1b185732bd8bc57	blasto	usa-f8e1cdc3	Blasto			
+29a29c852ad2a89db4d702b27173e938cc2e210b	blazing-dragons	usa-29a29c85	Blazing Dragons			
+9328f27f77524ae375862ae7f5a030c884a725f7	blockids	usa-9328f27f	Blockids			
+0cb1054934f42b2826f2bac9b40e46c63a10e9a0	blood-omen-legacy-of-kain	usa-0cb10549	Blood Omen - Legacy of Kain			
+20772cdd0328426161c964462d464e7444ec8239	bloody-roar	usa-20772cdd	Bloody Roar			
+cce7f38cff6c42c85c7da478c6316865adf22432	bloody-roar-ii	usa-cce7f38c	Bloody Roar II			
+1fbb45687826201d98e881ad90b07d748a78035a	blues-clues-blues-big-musical	usa-1fbb4568	Blue's Clues - Blue's Big Musical			
+36cb9715f8c39b2d332d236aca4cd7df781c3ed2	bob-the-builder-can-we-fix-it	usa-36cb9715	Bob the Builder - Can We Fix It			
+940f5208da5fee3c43cf60ba66f1d36f25484d2b	bogey-dead-6	usa-940f5208	Bogey Dead 6			
+497ac045b1656bfe55ad791d304f42c973718231	bomberman-fantasy-race	usa-497ac045	Bomberman Fantasy Race			
+4277d65eeba4bfb4c59bbc522a36c7bf70547ac1	bomberman-party-edition	usa-4277d65e	Bomberman - Party Edition			
+b01c1b6f8332b81ae407d24fcb27f8d455830e7b	bomberman-world	usa-b01c1b6f	Bomberman World			
+f4a3f9ecf5a0afb75fe96961d16c4bf12a23323c	boombots	usa-f4a3f9ec	BoomBots			
+cbedb707666acc274032c4a0341981348efd8d24	bottom-of-the-9th	usa-cbedb707	Bottom of the 9th			
+e116bf38248fab298ed3eee82da271eda9962256	bottom-of-the-9th-97	usa-e116bf38	Bottom of the 9th '97			
+8aca0914f36408a6a9f39bbcab2d01835464adf1	bottom-of-the-9th-99	usa-8aca0914	Bottom of the 9th '99			
+085d7b5e803409de98827865ae25537ac9c04687	bowling	usa-085d7b5e	Bowling			
+e4bd520edf094e623847d7a20329105c95f2dc06	boxing	usa-e4bd520e	Boxing			
+a14c6412385a758d1e8480d7b8d3f8612dbc7ffa	brahma-force-the-assault-on-beltlogger-9	usa-a14c6412	Brahma Force - The Assault on Beltlogger 9			
+b4e0383da5dbf265d7dc88fa0c6c05ee662ca52d	braindead-13	usa-disc-1-b4e0383d	BrainDead 13			
+d38d9c42adbcf18a48247afe092b3350fd6e92b0	braindead-13	usa-disc-2-d38d9c42	BrainDead 13			
+4b69fbf68aa6ec86831764fbf473ad4189aee8bf	bratz-dress-up-get-down-and-be-a-bratz-superstar	usa-4b69fbf6	Bratz - Dress Up, Get Down and Be a Bratz Superstar!			
+29f5289dd0fc0d4382e93330a8fe5383ef7efb66	brave-fencer-musashi	usa-29f5289d	Brave Fencer Musashi			
+728b53b511e057bc5d73f0a6bf027bc3f39955fb	bravo-air-race	usa-728b53b5	Bravo Air Race			
+132800e13d95412f04cbd994469ba005ec2a954b	breakout	usa-132800e1	Breakout			
+e03b623343cbc35eb9f91ab37c9c9e4b9befefc3	breath-of-fire-iii	usa-e03b6233	Breath of Fire III			
+a8a5f504ddf86a1aa8652da654347fa3f331053f	breath-of-fire-iv	usa-a8a5f504	Breath of Fire IV			
+e60265022c05319ccd318d08a8951482fb598ff6	brigandine-the-legend-of-forsena	usa-e6026502	Brigandine - The Legend of Forsena			
+44b8172879ce5a530e2851b02040ff9395fbbe33	broken-helix	usa-44b81728	Broken Helix			
+787b9e2236db2a2cd15c79b2701b261cf7d7f6ba	broken-sword-ii-the-smoking-mirror	usa-787b9e22	Broken Sword II - The Smoking Mirror			
+8a46c2e18c2307fb85cda0ed254d6c80d2c1e88c	broken-sword-the-shadow-of-the-templars	usa-8a46c2e1	Broken Sword - The Shadow of the Templars			
+5ef8e767175998b6783bcc8a4a6742a46c9e6b35	brunswick-circuit-pro-bowling	usa-5ef8e767	Brunswick Circuit Pro Bowling			
+4178286bb1d85fd893eb3f96c52f9b2e4b419179	brunswick-circuit-pro-bowling-2	usa-4178286b	Brunswick Circuit Pro Bowling 2			
+a47d5c88bb286e3822615cb0fc09528868fcf393	bubble-bobble-also-featuring-rainbow-islands	usa-a47d5c88	Bubble Bobble also featuring Rainbow Islands			
+ca9f60388c407b249ee04287cb0427d458e42632	bubsy-3d-furbitten-planet	usa-ca9f6038	Bubsy 3D - Furbitten Planet			
+b70db2403722a7f50fcbec41ce9e972176779c8e	bugriders-the-race-of-kings	usa-b70db240	Bugriders - The Race of Kings			
+ea8fda4aad303bbd050898f32bf021ddc6dba499	bugs-bunny-and-taz-time-busters	usa-ea8fda4a	Bugs Bunny & Taz - Time Busters			
+4924818ed7559998d38a1fc307997d2cccd85904	bugs-bunny-lost-in-time	usa-4924818e	Bugs Bunny - Lost in Time			
+bcbe383f9a3fcda12cb3ee37c21c25c3443bc379	builders-block	usa-bcbe383f	Builder's Block			
+e5d0d392adaa2ba4103574f5e0b9818ae6c50cd0	burning-road	usa-e5d0d392	Burning Road			
+db4c31221b6d6a2ceb2bbc65aa039c87d8af8230	burstrick-wake-boarding	usa-db4c3122	BursTrick - Wake Boarding!!			
+06e67ea39cb34c3ec405b9584c5fbc8799354ed5	bushido-blade	usa-06e67ea3	Bushido Blade			
+5b02d264492cd422aa7c477f21fc0c3665144b9e	bushido-blade-2	usa-5b02d264	Bushido Blade 2			
+1532ca7b2d182792190019a1f338dda16477d7f7	bust-a-groove	usa-1532ca7b	Bust A Groove			
+b0c5ce17bea58cc414e3eeae01215d5ba33a8623	bust-a-groove-2	usa-b0c5ce17	Bust A Groove 2			
+99ec8e5b463f48cc0d6395f41b2ac79d57aa9aee	bust-a-move-2-arcade-edition	usa-99ec8e5b	Bust-A-Move 2 - Arcade Edition			
+42760c01641d7d84058e53daf92823eb5f3479b7	bust-a-move-4	usa-42760c01	Bust-A-Move 4			
+0a1c2829e54358e33d2963927ad22af9d95f9d34	bust-a-move-99	usa-0a1c2829	Bust-A-Move '99			
+cb5ec7e202a6552b277937c957a944ba5085c380	buster-bros-collection	usa-cb5ec7e2	Buster Bros. Collection			
+639e163e460e21a902a579cd5af072ad38f810cd	c-12-final-resistance	usa-639e163e	C-12 - Final Resistance			
+fd5bd5cd77a96959ee68494e2c9ed89f55f9755c	c-the-contra-adventure	usa-fd5bd5cd	C - The Contra Adventure			
+58632e8c5d840c42e26cbfc20b8a71273241dacc	cabelas-big-game-hunter-ultimate-challenge	usa-58632e8c	Cabela's Big Game Hunter - Ultimate Challenge			
+105d9fa41db143f2a9de78e77a24611c5ff35f73	cabelas-ultimate-deer-hunt-open-season	usa-105d9fa4	Cabela's Ultimate Deer Hunt - Open Season			
+c0a76835bd37a5442e89c5fedc2844971822d96a	caesars-palace	usa-c0a76835	Caesars Palace			
+cb0edf67ad9c652882ba26f8d7c03111140c0223	caesars-palace-2000-millennium-gold-edition	usa-cb0edf67	Caesars Palace 2000 - Millennium Gold Edition			
+876a146da6b1c392bb265148e83be8f0be016051	caesars-palace-ii	usa-876a146d	Caesars Palace II			
+8654c300b6ff1a81ade30f27675f6d81779c84af	calamity-1-the-natural-world	usa-8654c300	Calamity 1 - The Natural World			
+6f06cd8fb478085532ed3b37460d724acd1c0ff6	calamity-2-people-and-traditions	usa-6f06cd8f	Calamity 2 - People and Traditions			
+798f44115046835ceded0b164e215bb9342deea2	calamity-3-around-the-world	usa-798f4411	Calamity 3 - Around the World			
+a1aad0a1efd8cf7f6bdceb8d7ff70d87abeb3f43	calis-geo-tools	usa-a1aad0a1	Cali's Geo Tools			
+657350b85c19c52b2bafcb8713eeaf7a861a7c82	capcom-vs-snk-pro	usa-657350b8	Capcom vs. SNK Pro			
+e6f5457bcd5e4fd7b470cbd6e09e5b3ddf7c300f	car-and-driver-presents-grand-tour-racing-98	usa-e6f5457b	Car and Driver Presents - Grand Tour Racing '98			
+1dbcdcec9221973f7f6b0e450200bef61ce80424	card-games	usa-1dbcdcec	Card Games			
+d1d8b41da232f49386a8b29b8afafc49d432cec4	cardinal-syn	usa-d1d8b41d	Cardinal Syn			
+5d501d33511f0d9b213f56c2edd3b40a331e35e4	carnage-heart	usa-5d501d33	Carnage Heart			
+4bda7cf537010b525bf588ace553c1ae89924e1e	carnage-heart	usa-mission-briefing-4bda7cf5	Carnage Heart			
+ebd53a74fd462a32ca8c1efd6240e2512627ddaf	cart-world-series	usa-ebd53a74	CART World Series			
+b0315f0c62b69e4eb038f7e8f254e72ea65d89af	casper	usa-b0315f0c	Casper			
+b7293b992df99558ddd33680f6e5e47d3532167b	casper-friends-around-the-world	usa-b7293b99	Casper - Friends Around the World			
+edcb8d2a62d6653a5bbefc31989bdb8976430051	castlevania-chronicles	usa-edcb8d2a	Castlevania Chronicles			
+04d5d2fe1326764b05785ae73d86c5d3ba1d7dfe	castlevania-symphony-of-the-night	usa-04d5d2fe	Castlevania - Symphony of the Night			
+f49a646f62c5a0372fc7f9b746e186f2e48aa350	castrol-honda-superbike-racing	usa-f49a646f	Castrol Honda Superbike Racing			
+7f3c16e5a3b92f405b3643927d9870fbdfdbc2ff	centipede	usa-7f3c16e5	Centipede			
+e21395cc4777076827823114fac9e91e02fa456f	championship-bass	usa-e21395cc	Championship Bass			
+028f98d8654fa74d3ac093c3ef5fc7aa3026327b	championship-motocross-2001-featuring-ricky-carmichael	usa-028f98d8	Championship Motocross 2001 featuring Ricky Carmichael			
+e8f467a5e35b1cce9e1951c7728cb240d0adf182	championship-motocross-featuring-ricky-carmichael	usa-e8f467a5	Championship Motocross featuring Ricky Carmichael			
+28aed246a4b3bb0a6fb2addb167114e14d452bc5	championship-surfer	usa-28aed246	Championship Surfer			
+1313cb8e1da5177aa0c3686eba4d542402590b5e	chess	usa-1313cb8e	Chess			
+c24aa3b8e5ea2cf271b45f6ae888f463e9317198	chessmaster-ii	usa-c24aa3b8	Chessmaster II			
+a7d119fff134ac902c1d27ce1b3125fe258c929f	chicken-run	usa-a7d119ff	Chicken Run			
+2137523807cf2f0ebc6f2583eee9cc970d7014c2	chocobo-racing	usa-21375238	Chocobo Racing			
+075e6def42a0dfdf79b7cfeade398aa874980294	chocobos-dungeon-2	usa-075e6def	Chocobo's Dungeon 2			
+73cba0bc49953c9de69ad919900ce1c470caa9f6	chronicles-of-the-sword	usa-disc-1-73cba0bc	Chronicles of the Sword			
+95017d9f8de27ee8331de4483d01fc8963171a0e	chronicles-of-the-sword	usa-disc-2-95017d9f	Chronicles of the Sword			
+a9728f31698d25ac0db8416555cfd496b5358699	chrono-cross	usa-disc-1-a9728f31	Chrono Cross			
+40480268f676c40f2a1b78970e075531c726c7cc	chrono-cross	usa-disc-2-40480268	Chrono Cross			
+68913d8683203e477a880f05da86b53b161614d2	circuit-breakers	usa-68913d86	Circuit Breakers			
+ef79d40350046099be5a99a322d154446c92778a	civilization-ii	usa-ef79d403	Civilization II			
+e185a986d9667fe0b1ebfffe5c937e0a1ae45ec5	cleopatras-fortune	usa-e185a986	Cleopatra's Fortune			
+0e8b739fe2c6bd128bacd6479a88a60d5cc9a3ab	clock-tower	usa-0e8b739f	Clock Tower			
+3381fd197b99f26c513210810739d758230edfcb	clock-tower-ii-the-struggle-within	usa-3381fd19	Clock Tower II - The Struggle Within			
+b6d6c2c19154a196710fb5442550b5ed0b8a281e	codename-tenka	usa-b6d6c2c1	Codename - Tenka			
+2c6d1ff724829b0f0fe0351de24f53c028818144	codename-tenka	usa-rev-1-2c6d1ff7	Codename - Tenka			
+d3e6d932386113cda4c3faa7cad1122f5368e7c2	colin-mcrae-rally	usa-d3e6d932	Colin McRae Rally			
+d041639202e35846df25bc99aed69e816f0cce48	colin-mcrae-rally-2-0	usa-d0416392	Colin McRae Rally 2.0			
+d61e76a2f821f36712647757355503bc59e0cae2	college-slam	usa-d61e76a2	College Slam			
+be19a8b62021b7f17ccabffddd22f40badbbaad4	colony-wars	usa-disc-1-be19a8b6	Colony Wars			
+c3582306bdd880904d99af1bc22c56ea3595a68b	colony-wars	usa-disc-2-c3582306	Colony Wars			
+101a4751ac2e85be0cc25963142bd3bac5fe1811	colony-wars-red-sun	usa-101a4751	Colony Wars - Red Sun			
+0e4e3b970128277f94c0af05a43358cc4b9c7a43	colony-wars-vengeance	usa-0e4e3b97	Colony Wars - Vengeance			
+d2e2b820e5711f157e3d91c92a3d79e9a3e2fe37	command-and-conquer	usa-disc-1-gdi-d2e2b820	Command & Conquer			
+309ba978f62fee9ce9f03c63cb0e8033f8189a14	command-and-conquer	usa-disc-2-nod-309ba978	Command & Conquer			
+7ecbc9e2f0afe42aa33c669d2a4791b70c6c9edb	command-and-conquer-red-alert	usa-disc-1-allies-7ecbc9e2	Command & Conquer - Red Alert			
+da19a2e81f7bab66381e3032683bceab619718cd	command-and-conquer-red-alert	usa-disc-2-soviet-da19a2e8	Command & Conquer - Red Alert			
+2ed7e8bd3c090d53b5469fbcfed35a3936ac5174	command-and-conquer-red-alert-retaliation	usa-disc-1-allies-2ed7e8bd	Command & Conquer - Red Alert - Retaliation			
+0184018ac8b7893ef7685eb18bd48d97680b6d4f	command-and-conquer-red-alert-retaliation	usa-disc-2-soviet-0184018a	Command & Conquer - Red Alert - Retaliation			
+dbfd27fca037970fbd62319a33f413bef07e9410	contender	usa-dbfd27fc	Contender			
+9773f77c53457ed13d2e9b4428b8de34da5f0215	contender-2	usa-9773f77c	Contender 2			
+731f09ce871cd7ef0f4280297c45a8b3435b5a56	contra-legacy-of-war	usa-731f09ce	Contra - Legacy of War			
+e1c27d3804a22839687c2926dc6f250c935c9758	cool-boarders	usa-e1c27d38	Cool Boarders			
+3e293fe6249dd1a423960e2aab85c05df6e4262e	cool-boarders-2	usa-3e293fe6	Cool Boarders 2			
+2a4eb32ca832a0f5c5a37fb19954c17a252906ee	cool-boarders-2001	usa-2a4eb32c	Cool Boarders 2001			
+27bbd29774985158d178a2cef145dd9c2bb494bc	cool-boarders-3	usa-27bbd297	Cool Boarders 3			
+f9274195c7ca9a3a3b5e964e38b425de909d13d3	cool-boarders-4	usa-f9274195	Cool Boarders 4			
+f0c60539c8d277c554d8734a2c8826377a3ce48c	cosmic-cookoff-language-arts	usa-f0c60539	Cosmic Cookoff - Language Arts			
+90d5bbd68df190cf307ea91df519a73fff34f571	cosmic-cookoff-mathematics	usa-90d5bbd6	Cosmic Cookoff - Mathematics			
+779adb923fff63c96f4142c1824aac9cb8e4747a	countdown-vampires	usa-disc-1-779adb92	Countdown Vampires			
+dbe91d1bb4829b764e9a8aef8731c75f51ce569f	countdown-vampires	usa-disc-2-dbe91d1b	Countdown Vampires			
+47024b860786c5adfe9abc47a6347a09b2a58cde	courier-crisis-the-saga-of-the-modern-fatalist	usa-47024b86	Courier Crisis - The Saga of the Modern Fatalist			
+e77ea4ab663d90c306a7a5f8f6d28541825009f5	covert-ops-nuclear-dawn	usa-disc-1-e77ea4ab	Covert Ops - Nuclear Dawn			
+31f8ad048b6c1dcef9403209e61aaf4f20360d62	covert-ops-nuclear-dawn	usa-disc-2-31f8ad04	Covert Ops - Nuclear Dawn			
+852043f88dedf5921b99fc15931c37ef07c10a4b	crash-bandicoot	usa-852043f8	Crash Bandicoot			
+2e47c6013594223479eebef943dc7bf5e2649536	crash-bandicoot-2-cortex-strikes-back	usa-2e47c601	Crash Bandicoot 2 - Cortex Strikes Back			
+055c677c049254b0f18b9346ec244ddf69d3b6b7	crash-bandicoot-warped	usa-055c677c	Crash Bandicoot - Warped			
+beba4eef91987010290596ada0d9ce1e54cfcee3	crash-bash	usa-beba4eef	Crash Bash			
+c43ec40a9478a0f63b72157db5404c6b6e26ec40	creative-camp	usa-c43ec40a	Creative Camp			
+682f1a57010667a63410575eb64aef674d722104	creative-isle	usa-682f1a57	Creative Isle			
+21d143445c71ded4560d8df1070dbe7b21fcb029	creative-journey	usa-21d14344	Creative Journey			
+b4bc876ee4153cf90f8f2258a91c77809ae871ef	creative-voyage	usa-b4bc876e	Creative Voyage			
+d3e82b80a887ffb2172bab630b19ea1496dd28d3	creatures	usa-d3e82b80	Creatures			
+cb9081c053ac39dbf85046819c08cc3788ed743d	creatures-raised-in-space	usa-cb9081c0	Creatures - Raised in Space			
+642f853da5289c914866cbeaa241373e455e9038	crime-killer	usa-642f853d	Crime Killer			
+a3967bbe471ae4e06f342eb5d7d002ddd7f27917	critical-depth	usa-a3967bbe	Critical Depth			
+c2e8a0ae1dee757f2e03d9e530425ac1a9289035	criticom	usa-c2e8a0ae	Criticom			
+96ff4c4674c87d693e7fd69393bdd6a11a63eb60	croc-2	usa-96ff4c46	Croc 2			
+b60bd0d49264e443f9e9abf7b4de8b5d8baaf065	croc-legend-of-the-gobbos	usa-b60bd0d4	Croc - Legend of the Gobbos			
+9cd3c1681d36f77822bf9bcb25fab8b62a0ac00b	crossroad-crisis	usa-9cd3c168	Crossroad Crisis			
+2c26ec174d8d5ec63a6edd15616874bac936d9e1	crusader-no-remorse	usa-2c26ec17	Crusader - No Remorse			
+d89132164bc87363d9146d30378f263b1812e0ff	crusaders-of-might-and-magic	usa-d8913216	Crusaders of Might and Magic			
+c5bc461900aec5848ea17393c5928379895afb62	crypt-killer	usa-c5bc4619	Crypt Killer			
+104e88b14f0661b129e7a3244fc79e43d1b9ee1f	ctr-crash-team-racing	usa-104e88b1	CTR - Crash Team Racing			
+fc8162726754e78a069298b336db1f587dd9a7e1	cubix-robots-for-everyone-race-n-robots	usa-fc816272	Cubix Robots for Everyone - Race 'n Robots			
+6edd1943b679074f18527b59378fcbc440cd21c0	cyberia	usa-6edd1943	Cyberia			
+5cc0bd6d8f6c1537feb953eb651613e5cca7f1e8	cybersled	usa-5cc0bd6d	CyberSled			
+2c22268321bc3aae4777334f064b1768e9ec0338	cyberspeed	usa-2c222683	CyberSpeed			
+ce6d5f09bf02497f5d94a95b419108a5b8cefc4b	cyberspeed	usa-rev-1-ce6d5f09	CyberSpeed			
+3ce8169df29e7cf3df8c91972a5998c4654ef1c8	cybertiger	usa-3ce8169d	CyberTiger			
+42b6e9f748ff2f1d520e054ef6b9f158d340ca72	d	usa-disc-1-42b6e9f7	D			
+3582f37bc50a52115c79f0b575877c46cab35414	d	usa-disc-2-3582f37b	D			
+dbf369ccb6f7bcfe47aee39619c75c8275bf5ff8	d	usa-disc-3-dbf369cc	D			
+2a768534ce438f6d8408784ff11e1ee8a1ce6d9b	dance-dance-revolution	usa-2a768534	Dance Dance Revolution			
+9899bcf3800eb4cd2a9357aba723c555d15c5ed4	dance-dance-revolution-disney-mix	usa-9899bcf3	Dance Dance Revolution - Disney Mix			
+feadffce1b50bed26e9a63f7ca5805e9a829b95b	dance-dance-revolution-konamix	usa-feadffce	Dance Dance Revolution Konamix			
+5080cfd7d81237ce3f3b0ea75266ee93f700bd5b	danger-girl	usa-5080cfd7	Danger Girl			
+eeb7693fef7b9d88c246dfce839593c5e98407df	dare-devil-derby-3d	usa-eeb7693f	Dare Devil Derby 3D			
+7640f30632dd85e4dc335c6465a542b6f70e358f	darklight-conflict	usa-7640f306	Darklight Conflict			
+e14e3ac4071872d9a2c55c83d0b3815dc209c6ae	darkstalkers-3	usa-e14e3ac4	Darkstalkers 3			
+d95d5826fca2c15d089015ee03deb1d554d1c311	darkstalkers-the-night-warriors	usa-d95d5826	Darkstalkers - The Night Warriors			
+8a703458cb458319622ac070fc381e6495649c03	darkstone	usa-8a703458	Darkstone			
+7ea43d4ba48ff9b80a61368fcec0b1e50fd4c1e0	dave-mirra-freestyle-bmx	usa-7ea43d4b	Dave Mirra Freestyle BMX			
+ffcd7b080a443b511736b47ffad79e2cee80ac33	dave-mirra-freestyle-bmx	usa-rev-1-ffcd7b08	Dave Mirra Freestyle BMX			
+b7e183fb3fb5a8a6e815f796590d7aeb4aeb4a98	dave-mirra-freestyle-bmx-maximum-remix	usa-b7e183fb	Dave Mirra Freestyle BMX - Maximum Remix			
+9c07decbef705257496c55f8664d6ab49ddaf143	david-beckham-soccer	usa-9c07decb	David Beckham Soccer			
+b302556a3b93d0d95fc87109b52e0af5de726063	dbz-dead-ball-zone	usa-b302556a	DBZ - Dead Ball Zone			
+dc1e950742acc37fea243205666b0439021833e3	dead-in-the-water	usa-dc1e9507	Dead in the Water			
+e907f2884e077e76b4f6539649fb2f1e98c62a37	dead-or-alive	usa-e907f288	Dead or Alive			
+220d35604aa3c3ecdb3ae985e483de5a2220eb87	deception-iii-dark-delusion	usa-220d3560	Deception III - Dark Delusion			
+130ccf65b2169398db85eee3e76553bba99e51ac	defcon-5-peace-has-a-price	usa-130ccf65	Defcon 5 - Peace Has a Price...			
+97d94333103b21f87e777c66d6d0932bf65b8fb5	delta-force-urban-warfare	usa-97d94333	Delta Force Urban Warfare			
+1135e0532ce732ca2925cffb117b7555221fb74d	demolition-racer	usa-1135e053	Demolition Racer			
+6a5a9636ee50b61b0bcdf77bff576521a5d36c68	descent	usa-6a5a9636	Descent			
+7a51b740a3070884e22e34dfec9b6eef57e2a73b	descent-maximum	usa-7a51b740	Descent Maximum			
+70f7bb0d91f494c11b5016e6574f5f5775c2b3f2	destrega	usa-70f7bb0d	Destrega			
+147e6ae36e5d1077d059b0873ec011cbdd0c497c	destruction-derby	usa-147e6ae3	Destruction Derby			
+9c08e60a7354b48623311dc187a0d4b51774e5c1	destruction-derby-2	usa-9c08e60a	Destruction Derby 2			
+d207be0770022d47e02baac9e8a9412867d80372	destruction-derby-raw	usa-d207be07	Destruction Derby Raw			
+dba666834ef89322acd488bd2ef08eb9700cd609	detective-barbie-the-mystery-cruise	usa-dba66683	Detective Barbie - The Mystery Cruise			
+cef3308c4dd7321bd1c5bc2d338f3c5a1b0e0aba	devil-dice	usa-cef3308c	Devil Dice			
+6e613a04332eb07d0ff84029f2dad23c0539df88	dexters-laboratory-mandarks-lab	usa-6e613a04	Dexter's Laboratory - Mandark's Lab			
+7f48177b0bad3d07e4e8a79998bace5dca9ad805	diablo	usa-7f48177b	Diablo			
+b50fbaae08e26ad7e065d1ac6db6d73051b490f1	die-hard-trilogy	usa-b50fbaae	Die Hard Trilogy			
+805564566cf6c668af5ed7d89fe82a0dbd13a034	die-hard-trilogy	usa-rev-1-80556456	Die Hard Trilogy			
+b7aa45025a5c01ef5c7e15a13d79d26de91d0407	die-hard-trilogy-2-viva-las-vegas	usa-b7aa4502	Die Hard Trilogy 2 - Viva Las Vegas			
+f36118067f4bf47612e71d0e8f810d348557dcfc	digimon-digital-card-battle	usa-f3611806	Digimon - Digital Card Battle			
+c06fa468a3d3b95d406fab27edff860e21d59eb9	digimon-rumble-arena	usa-c06fa468	Digimon Rumble Arena			
+d8ea664eb1aff6b1b93742a79ca5cb46609bfc8a	digimon-world	usa-d8ea664e	Digimon World			
+07d2799e78677bfae30fa636fc02c693b8afa89c	digimon-world-2	usa-07d2799e	Digimon World 2			
+e93466f53ea833a24d94e43347e5661487518fbf	digimon-world-3	usa-e93466f5	Digimon World 3			
+0d3d3d8071ff3128708ca994839556a8faef0d72	dino-crisis	usa-0d3d3d80	Dino Crisis			
+d1231dfc0eb50d2b2ab5e816f4ef6b45854d6aa6	dino-crisis	usa-rev-1-d1231dfc	Dino Crisis			
+761a0ac2029698685ca4599d521cb754451211e1	dino-crisis-2	usa-761a0ac2	Dino Crisis 2			
+39439e4a16a94cc06faa79833e0792dde512cbf0	dirt-jockey-heavy-equipment-operator	usa-39439e4a	Dirt Jockey - Heavy Equipment Operator			
+9589df1ea4074a11c2796bc0f2c28dda0c1f7202	discworld-ii-mortality-bytes	usa-9589df1e	Discworld II - Mortality Bytes!			
+2977486c744ecfbd228f6530344b41931cbd6e28	disney-pixar-a-bugs-life	usa-2977486c	Disney-Pixar A Bug's Life			
+93bcc6ad037795899935b2acadcf8c9f5a061410	disney-pixar-buzz-lightyear-of-star-command	usa-93bcc6ad	Disney-Pixar Buzz Lightyear of Star Command			
+bfc3ae11ba827c9455773625b22073b6f7b8ace0	disney-pixar-monsters-inc-scream-team	usa-bfc3ae11	Disney-Pixar Monsters, Inc. - Scream Team			
+c663dc7b26a12b9eca594c0448c8a3e548e72ca2	disney-pixar-toy-story-2-buzz-lightyear-to-the-rescue	usa-c663dc7b	Disney-Pixar Toy Story 2 - Buzz Lightyear to the Rescue!			
+30ece7c7699f434bf84f54350efdb57689e138b5	disney-pixar-toy-story-2-buzz-lightyear-to-the-rescue	usa-rev-1-30ece7c7	Disney-Pixar Toy Story 2 - Buzz Lightyear to the Rescue!			
+94708e8226bf9046835fc20c2d38e51fa2e4d402	disney-pixar-toy-story-racer	usa-94708e82	Disney-Pixar Toy Story Racer			
+e1c711d7f3451ff0fb97414815bbfac9323cf2d0	disney-presents-tiggers-honey-hunt	usa-e1c711d7	Disney Presents Tigger's Honey Hunt			
+abf14d0a689b9600c1d42516feb188cd9bfc4f0c	disneys-101-dalmatians-ii-patchs-london-adventure	usa-abf14d0a	Disney's 101 Dalmatians II - Patch's London Adventure			
+3be8917a9c6b4cd42534aad67c72f8b8489f009e	disneys-102-dalmatians-puppies-to-the-rescue	usa-3be8917a	Disney's 102 Dalmatians - Puppies to the Rescue			
+7136773fed73742b4c5484e3ca839733c7725c6d	disneys-aladdin-in-nasiras-revenge	usa-7136773f	Disney's Aladdin in Nasira's Revenge			
+560d459f804bb811d6089e816e574c50e2f33772	disneys-atlantis-the-lost-empire	usa-560d459f	Disney's Atlantis - The Lost Empire			
+9a8d0b46196cfce1b3cc6fdf388470d25cbe4f4a	disneys-dinosaur	usa-9a8d0b46	Disney's Dinosaur			
+6e9b9f1845ed2fea7e5a7b00014d60b83155fece	disneys-donald-duck-goin-quackers	usa-6e9b9f18	Disney's Donald Duck - Goin' Quackers			
+a1fbe72f6055454763ca15f42e4e4e454c55ceef	disneys-goofys-fun-house	usa-a1fbe72f	Disney's Goofy's Fun House			
+f4f01e6ba2e50c70447f27c100c6d646da6cb962	disneys-hercules-action-game	usa-f4f01e6b	Disney's Hercules Action Game			
+16008b73a1790753c39cf2776ada661291f21a06	disneys-lilo-and-stitch	usa-16008b73	Disney's Lilo & Stitch			
+6b5341557db277943f38fc48dc6f4e5eeb0de7a8	disneys-poohs-party-game-in-search-of-the-treasure	usa-6b534155	Disney's Pooh's Party Game - In Search of the Treasure			
+91ee5afdfa2d6c1d25bb224aa1d12bb3953557b3	disneys-story-studio-mulan	usa-91ee5afd	Disney's Story Studio - Mulan			
+4a347c1f62e31a600913beb64043eddfc4caafd8	disneys-tarzan	usa-4a347c1f	Disney's Tarzan			
+79e98bc4dc0ca73a9e18c71613ce8107b4c1a2ad	disneys-the-emperors-new-groove	usa-79e98bc4	Disney's The Emperor's New Groove			
+9940b3ac09a8915ea82ee4feb3b25ebc3f20c115	disneys-the-lion-king-simbas-mighty-adventure	usa-9940b3ac	Disney's The Lion King - Simba's Mighty Adventure			
+90c57f35482a08262609c3402b8873449d936f4d	disneys-the-little-mermaid-ii	usa-90c57f35	Disney's The Little Mermaid II			
+1d07d3f33d558d4abe835e26101e9e1de596b3e6	disneys-treasure-planet	usa-1d07d3f3	Disney's Treasure Planet			
+ca2a89ea8b8b03ecbeec9b1dad285576fc632822	disneys-winnie-the-pooh-kindergarten	usa-ca2a89ea	Disney's Winnie the Pooh - Kindergarten			
+95e3ada0cfecba64be81b44cf55ac87fa39789eb	disneys-winnie-the-pooh-preschool	usa-95e3ada0	Disney's Winnie the Pooh - Preschool			
+fec179042b47ac7d5e85ee2fae5598266e81a1f9	disruptor	usa-fec17904	Disruptor			
+7624d8e092838d8d9baac7905a8233d3ba661486	doom	usa-7624d8e0	Doom			
+7333fce7c5d78d312717462cb661a0b44d7c63ad	dracula-the-last-sanctuary	usa-disc-1-7333fce7	Dracula - The Last Sanctuary			
+c69d2c23357718fc006e5aebf36c098bb2b4d0c6	dracula-the-last-sanctuary	usa-disc-2-c69d2c23	Dracula - The Last Sanctuary			
+9c36d043f9253a70c8176d6337d0a02f4c8fc8e3	dracula-the-resurrection	usa-disc-1-9c36d043	Dracula - The Resurrection			
+722d3ee315e5396a1faa44974e4091e110eeb09c	dracula-the-resurrection	usa-disc-2-722d3ee3	Dracula - The Resurrection			
+3e04384fdd78f80686635e30cfef4dd317dd88e9	dragon-ball-gt-final-bout	usa-3e04384f	Dragon Ball GT - Final Bout			
+b63a8015d03ac36dc2a212e1dae67ba55e33e0fc	dragon-ball-z-ultimate-battle-22	usa-b63a8015	Dragon Ball Z - Ultimate Battle 22			
+092a8f303e6c3ec9ad87127c6f18d26b9f2b6aca	dragon-seeds	usa-092a8f30	Dragon Seeds			
+322d89a649b361b86ccac7c996f3d4b7d5629ed4	dragon-tales-dragonseek	usa-322d89a6	Dragon Tales - Dragonseek			
+e8d4f6bf4264b9e50f4f10398e7227977f2eb94e	dragon-valor	usa-disc-1-e8d4f6bf	Dragon Valor			
+dfae139f66c22aacd2e95a9528916af4443feb58	dragon-valor	usa-disc-2-dfae139f	Dragon Valor			
+7045e9f772bdea040c15c6ea1350d716febac3a0	dragon-warrior-vii	usa-disc-1-7045e9f7	Dragon Warrior VII			
+efdde8c71dc64ebcd8cb17ba75f0236d582bba51	dragon-warrior-vii	usa-disc-2-efdde8c7	Dragon Warrior VII			
+2b7aa96b4291f52e994482e20143b9ac51a6788d	dragonheart-fire-and-steel	usa-2b7aa96b	DragonHeart - Fire & Steel			
+460c674c48338af356ad76bb5cef8a978e911a33	driver-2	usa-disc-1-460c674c	Driver 2			
+ea8e5976f7b7b308d3c9e177ac58f1cc950a06a1	driver-2	usa-disc-1-rev-1-ea8e5976	Driver 2			
+f1bb277de079c92da7d2c55d428aec07ffe3d902	driver-2	usa-disc-2-f1bb277d	Driver 2			
+ca541cd489eacaea1e461761591d551a97b95ed2	driver-2	usa-disc-2-rev-1-ca541cd4	Driver 2			
+20688defebc91c33f3000f56e497fc6b62fb1f74	driver-you-are-the-wheelman	usa-20688def	Driver - You Are the Wheelman			
+b9d68307d93adb8d5a757cb7265c66974b2ada88	driver-you-are-the-wheelman	usa-rev-1-b9d68307	Driver - You Are the Wheelman			
+be1952b61ddd353186de70c06d4e0db52ef1fab7	ducati-world-racing-challenge	usa-be1952b6	Ducati World - Racing Challenge			
+80f480cf59d86f2845bb05b5663a75540a213899	duke-nukem-land-of-the-babes	usa-80f480cf	Duke Nukem - Land of the Babes			
+5f8d11b12536dc08cf46eb5ded6a51b3efddd4d3	duke-nukem-time-to-kill	usa-5f8d11b1	Duke Nukem - Time to Kill			
+f5353d61f15fa9c22273d9d8f0dde9b1378e25d9	duke-nukem-total-meltdown	usa-f5353d61	Duke Nukem - Total Meltdown			
+e5ae7f99b56c7004fa942e3bffdd3d4f1c9ec9bf	dune-2000	usa-e5ae7f99	Dune 2000			
+59efcd0b998053d8622e9960322208c914cda474	dynasty-warriors	usa-59efcd0b	Dynasty Warriors			
+b26b1b558cdfb029b7941ba9c213111f27f614b3	e-t-the-extra-terrestrial-interplanetary-mission	usa-b26b1b55	E.T. the Extra-Terrestrial - Interplanetary Mission			
+d08c2bdcd36b8d5f94f66f3269754f29a2934b4e	ea-sports-superbike-2000	usa-d08c2bdc	EA Sports Superbike 2000			
+fc38810f0a0558f650684aa068aefc110835f70e	ea-sports-supercross	usa-fc38810f	EA Sports Supercross			
+32f567c9b104fe6ee43808f6fc9c1780ca1b1077	ea-sports-supercross-2000	usa-32f567c9	EA Sports Supercross 2000			
+f75b6b20440a7f80ea051330cc8d9ced40d2b2c1	eagle-one-harrier-attack	usa-f75b6b20	Eagle One - Harrier Attack			
+664c1dede303b7fa8b7c317ea6c1efd577f214f7	easter-bunnys-big-day	usa-664c1ded	Easter Bunny's Big Day			
+25430191c68a5e49c90793b49e524df8c3be4a95	echo-night	usa-25430191	Echo Night			
+b5e6dd4c9540447671f93eb57d1615dabc1cec3e	ecw-anarchy-rulz	usa-b5e6dd4c	ECW Anarchy Rulz			
+9e98d48d56b0042b90c2a8caa172d1ea5e649f8c	ecw-hardcore-revolution	usa-9e98d48d	ECW Hardcore Revolution			
+68358b62792ede60b2d764420b2c6b9421117991	eggs-of-steel-charlies-eggcellent-adventure	usa-68358b62	Eggs of Steel - Charlie's Eggcellent Adventure			
+461a9aa17aa33b188a750742ea6cd607b023a83a	ehrgeiz-god-bless-the-ring	usa-461a9aa1	Ehrgeiz - God Bless the Ring			
+adfc9c4621a3e11807b2af75690e84f1481a5518	einhaender	usa-adfc9c46	Einhaender			
+d4b1535410aa2674786734bec2309437854402e4	elemental-gearbolt	usa-d4b15354	Elemental Gearbolt			
+b9d972fac8a47c891a508b2c610fb11bdb2b57b7	eliminator	usa-b9d972fa	Eliminator			
+37eb06eb9733ee201f8c46b16b2801d2cfbaee83	epidemic	usa-37eb06eb	Epidemic			
+e3f970fb8f4b6945fb5293694e9e3416ae21a5d4	equestrian-showcase	usa-e3f970fb	Equestrian Showcase			
+70321a55c6c6aaef6b2555ed2fa34d56c1d12568	espn-extreme-games	usa-70321a55	ESPN Extreme Games			
+ea66014bf618a6161765207dcc5aba716bcaea05	espn-mls-gamenight	usa-ea66014b	ESPN MLS Gamenight			
+258f809a61953f70b6ccf33c01471321b8d48e5b	eternal-eyes	usa-258f809a	Eternal Eyes			
+b8a01b041fec06985488be2bdc75052215546233	every-child-can-succeed-1	usa-b8a01b04	Every Child Can Succeed 1			
+24dc59ad2ef24af3f66521f29ce2762393bf87cd	every-child-can-succeed-2	usa-24dc59ad	Every Child Can Succeed 2			
+4cbe5c4259683366bf15f0c791c02cc4141afeb7	every-child-can-succeed-3	usa-4cbe5c42	Every Child Can Succeed 3			
+9276e646d42724176a4743b92e2ad768af838c9b	every-child-can-succeed-4	usa-9276e646	Every Child Can Succeed 4			
+ca822c936f24bb355c94d6a5615603ed7c8426be	every-child-can-succeed-5	usa-ca822c93	Every Child Can Succeed 5			
+e8b712207bd9572df448f3a20dc9ec28c9aaa337	every-child-can-succeed-6	usa-e8b71220	Every Child Can Succeed 6			
+ea91d71d6538530de1405ff47528cc093ce4f97d	every-child-can-succeed-7	usa-ea91d71d	Every Child Can Succeed 7			
+b46fc6af695e601f0f9e8cc0364d9b1eae84d446	evil-dead-hail-to-the-king	usa-disc-1-b46fc6af	Evil Dead - Hail to the King			
+30ed1c72ec2f8889b9b595162d545b23ed25ec00	evil-dead-hail-to-the-king	usa-disc-2-30ed1c72	Evil Dead - Hail to the King			
+a843cded0b5e8572ea00a3a092ee46d85b382472	evil-zone	usa-a843cded	Evil Zone			
+2b5b0a6e671d158be5cc952e37a2b70488fd0ced	excalibur-2555-a-d	usa-2b5b0a6e	Excalibur 2555 A.D.			
+d1508327e4dac174cb34da459a0c57f2c06e1a8a	expendable	usa-d1508327	Expendable			
+233a31bafe8fc4ed9b251f32e2fb65313cc94a17	extreme-go-kart-racing	usa-233a31ba	Extreme Go-Kart Racing			
+03f13da38c2baa073fee99b5d0165a72b724613a	extreme-pinball	usa-03f13da3	Extreme Pinball			
+77495557eb196b2949f3a74697485bc3d881b7df	f1-2000	usa-77495557	F1 2000			
+b0c3aceddffad028ff4649a99ccd8b3bfd2f8044	f1-championship-season-2000	usa-b0c3aced	F1 Championship Season 2000			
+849089884967ab6436caefbe215cf81d2b4a66ab	f1-racing-championship	usa-84908988	F1 Racing Championship			
+37b65c2b150036e2d86bda28b41a662a8a9cbaed	f1-world-grand-prix	usa-37b65c2b	F1 World Grand Prix			
+fb92ffe1f914def749e965800e32d394ead9c64f	f1-world-grand-prix-1999-season	usa-fb92ffe1	F1 World Grand Prix - 1999 Season			
+f4db2a5c8afd8f85761756c819d052e1283d259c	fade-to-black	usa-f4db2a5c	Fade to Black			
+63e1610607918c1646936032caa166a12aafeb49	faire-games-language-arts	usa-63e16106	Faire Games - Language Arts			
+2ebf4da34c5d06ca72319285438d6749e63504c1	faire-games-mathematics	usa-2ebf4da3	Faire Games - Mathematics			
+d4b493f2773c893343637c06450822bc9c42e32f	family-card-games-fun-pack	usa-d4b493f2	Family Card Games Fun Pack			
+80073eb03d320029543b901f74b6209cdf4b4205	family-connection-a-guide-to-lightspan	usa-80073eb0	Family Connection - A Guide to Lightspan			
+b413f0b58fcdbc4c3efa55a756323453ef234274	family-feud	usa-b413f0b5	Family Feud			
+4a3083ef963ecc8a68c7ee58fb9bba8a21b56e91	family-game-pack	usa-4a3083ef	Family Game Pack			
+02fc749713fb3d4b02f21e05406786db08aed25f	fantastic-four	usa-02fc7497	Fantastic Four			
+ed532f6a5ced66dc1a0b9feb3c2f9767c2526ede	fatal-fury-wild-ambition	usa-ed532f6a	Fatal Fury - Wild Ambition			
+0ed7a4e5148140d42969610877801b24307a41b4	fear-effect	usa-disc-1-0ed7a4e5	Fear Effect			
+013c6ac11fea76b6197ac72075b4458dcb9588ad	fear-effect	usa-disc-2-013c6ac1	Fear Effect			
+bc1eb2de00ff3c08a0e544053e5de5630f0a5c3d	fear-effect	usa-disc-3-bc1eb2de	Fear Effect			
+a6618bf6510e1fa88625f10c873e7c79eea4e949	fear-effect	usa-disc-4-a6618bf6	Fear Effect			
+fc075f204973d5f910a6a33769e9d2f3b57c68a2	fear-effect-2-retro-helix	usa-disc-1-fc075f20	Fear Effect 2 - Retro Helix			
+706ab0de816be3c6b48b83999cdd199107c609ed	fear-effect-2-retro-helix	usa-disc-1-rev-1-706ab0de	Fear Effect 2 - Retro Helix			
+835e1b895cd4899198f690016b6c030927e9005b	fear-effect-2-retro-helix	usa-disc-2-835e1b89	Fear Effect 2 - Retro Helix			
+d74a5660d0a8f12dcf165925569c84f8feda31e0	fear-effect-2-retro-helix	usa-disc-2-rev-1-d74a5660	Fear Effect 2 - Retro Helix			
+a4b5800165e71c8d147a7835a53dd215a599a8b5	fear-effect-2-retro-helix	usa-disc-3-a4b58001	Fear Effect 2 - Retro Helix			
+b3e8095d0a1a2c0c7f9ca81624af996e81dd434c	fear-effect-2-retro-helix	usa-disc-3-rev-1-b3e8095d	Fear Effect 2 - Retro Helix			
+f45b1a0489fccdda22fde0d85ee740ebaf4b4045	fear-effect-2-retro-helix	usa-disc-4-f45b1a04	Fear Effect 2 - Retro Helix			
+31589ad2db880c2ebdd7b8e83249aae8cb165bca	fear-effect-2-retro-helix	usa-disc-4-rev-1-31589ad2	Fear Effect 2 - Retro Helix			
+24033b0aac85f074583508c14e40080a9936c89f	felony-11-79	usa-24033b0a	Felony 11-79			
+6a2abcec70c099ad9fd464ad8704bc301df7fba2	fighter-maker	usa-6a2abcec	Fighter Maker			
+96eebdb7bcd3c28ee496f395e1a09bce84e87dab	fighting-force	usa-96eebdb7	Fighting Force			
+e0b336e5217d55b8e065ea18206a6fbb59c1e3aa	fighting-force	usa-rev-1-e0b336e5	Fighting Force			
+88bdbdcf24b49bd571e286f7d6a8619335f853fa	fighting-force	usa-rev-2-88bdbdcf	Fighting Force			
+8d52f555c2a62a3a151d5e78a9d221c91377c53d	fighting-force-2	usa-8d52f555	Fighting Force 2			
+1c0049fe411843a96c8b31db67339fcf4b0f3754	final-doom	usa-1c0049fe	Final Doom			
+b49e4b766c56921e31837308035c049917a96790	final-fantasy-anthology-final-fantasy-v	usa-b49e4b76	Final Fantasy Anthology - Final Fantasy V			
+606e4e3972f7fa83ed4e6835eb6149975cb74d1d	final-fantasy-anthology-final-fantasy-v	usa-rev-1-606e4e39	Final Fantasy Anthology - Final Fantasy V			
+46a73013a74be9d5766a555099d895ab98a1bec6	final-fantasy-anthology-final-fantasy-vi	usa-46a73013	Final Fantasy Anthology - Final Fantasy VI			
+07809eb243b97a955a0db21f75aa871f9d67cf9d	final-fantasy-anthology-final-fantasy-vi	usa-rev-1-07809eb2	Final Fantasy Anthology - Final Fantasy VI			
+a5ca80285248142b1f1aca89b4b6b3eca961cf12	final-fantasy-chronicles-chrono-trigger	usa-a5ca8028	Final Fantasy Chronicles - Chrono Trigger			
+f0a908135fff602f18579119cc97ff7ddb067e6d	final-fantasy-chronicles-chrono-trigger	usa-rev-1-f0a90813	Final Fantasy Chronicles - Chrono Trigger			
+4cf2d1a357c66adbb8709c371a4d9edb471f1092	final-fantasy-chronicles-final-fantasy-iv	usa-4cf2d1a3	Final Fantasy Chronicles - Final Fantasy IV			
+43bdea971d1a9abdf9f5f909c3d53fb569ed21c8	final-fantasy-chronicles-final-fantasy-iv	usa-rev-1-43bdea97	Final Fantasy Chronicles - Final Fantasy IV			
+26d5d5e662bae89b6d1d5c1d7e4d1efbf4989cd2	final-fantasy-ix	usa-26d5d5e6	Final Fantasy IX			
+81d97d44898793046abcc717f2d53e71e834ea4e	final-fantasy-ix	usa-81d97d44	Final Fantasy IX			
+d06dd6b79ec3a131d7fe0bc4c713f391214948a4	final-fantasy-ix	usa-d06dd6b7	Final Fantasy IX			
+f827197fd7b7cc003a3fb036da3a96c2f3cbf3ee	final-fantasy-ix	usa-f827197f	Final Fantasy IX			
+33206cb9c6ac782314a0fd58207e4e192ba71b5d	final-fantasy-ix	usa-rev-1-33206cb9	Final Fantasy IX			
+5528e0686a4f6475490d788e8c7cd4ae96c5208e	final-fantasy-ix	usa-rev-1-5528e068	Final Fantasy IX			
+94c8b18370684569cb5d0f2c5314fa50a886b925	final-fantasy-ix	usa-rev-1-94c8b183	Final Fantasy IX			
+98d28c1a98cff2ad8455d9745f59325e2580cbd7	final-fantasy-ix	usa-rev-1-98d28c1a	Final Fantasy IX			
+13c4e883eb37b31f5417a646eaeb3f784eb3bd01	final-fantasy-origins	usa-13c4e883	Final Fantasy Origins			
+a7b2b64901c57688682a601f30514e1c7a94e5f1	final-fantasy-origins	usa-rev-1-a7b2b649	Final Fantasy Origins			
+26b65ce62a2be3819f106ca6f74ce3ab3bd96399	final-fantasy-tactics	usa-26b65ce6	Final Fantasy Tactics			
+c530ccaf89a284cfae52c40ff5fc7a3a9f84d4f2	final-fantasy-vii	usa-disc-1-c530ccaf	Final Fantasy VII			
+52e9ddd5fc328be366a484dcb04c12d1feddd87a	final-fantasy-vii	usa-disc-2-52e9ddd5	Final Fantasy VII			
+12f20095ada09215bcff6116f40df7a7694161b9	final-fantasy-vii	usa-disc-3-12f20095	Final Fantasy VII			
+59c373883e5b9f1166f153a3671c95c1bc82df14	final-fantasy-viii	usa-disc-1-59c37388	Final Fantasy VIII			
+54743a9dde944a633d236f5b59854bfa0aa4dcbb	final-fantasy-viii	usa-disc-2-54743a9d	Final Fantasy VIII			
+1bfd3f835a93a601dfcc5d2ac6c516d6ac8bafc8	final-fantasy-viii	usa-disc-3-1bfd3f83	Final Fantasy VIII			
+2c80e5c9eb9e117392dba5056bb00289cfeb47de	final-fantasy-viii	usa-disc-4-2c80e5c9	Final Fantasy VIII			
+6002e37bdf4b89779a8e4d6da0cce38b0dfc9ba1	fishermans-bait-2-big-ol-bass	usa-6002e37b	Fisherman's Bait 2 - Big Ol' Bass			
+890a3ce26a30750cff56b0c6a01239557f57d8fe	fishermans-bait-a-bass-challenge	usa-890a3ce2	Fisherman's Bait - A Bass Challenge			
+944e7941952706e039de531ffdd6f66582cbd853	floating-runner-quest-for-the-7-crystals	usa-944e7941	Floating Runner - Quest for the 7 Crystals			
+2a4b7e25f7d3f0a841ec4e5ea2f69f4d6be77258	ford-racing	usa-2a4b7e25	Ford Racing			
+d9f69a0d33185d3cc41e9c3daf937697c5de8090	ford-truck-mania	usa-d9f69a0d	Ford Truck Mania			
+12999a5787bffd44311f29a389c063dee0dcc6a4	formula-1	usa-12999a57	Formula 1			
+93f023082a012137d0cbf880660c3fbe5e9a4351	formula-1	usa-rev-1-93f02308	Formula 1			
+c52f82a18adeaceccce4557508666937af33beca	formula-1-98	usa-c52f82a1	Formula 1 98			
+dbe28bb86668b364b1d8ee763e1f8d9041d0e7f6	formula-1-championship-edition	usa-dbe28bb8	Formula 1 Championship Edition			
+3b8c0b71412b0c6138f211992925edd640a621d3	formula-one-2000	usa-3b8c0b71	Formula One 2000			
+ddb4bc1509b302c2a929369a554af9d1c8f22592	formula-one-99	usa-ddb4bc15	Formula One 99			
+25611739c1d1a3d6b4398b381c65d29edb235cca	forsaken	usa-25611739	Forsaken			
+e20ac788b2ac0d7b352921e4371ed06f9e4b6f30	fox-hunt	usa-disc-1-e20ac788	Fox Hunt			
+d0939bc79190ebadccccb5a1f6c96e0b0736f557	fox-hunt	usa-disc-2-d0939bc7	Fox Hunt			
+6e2f221d9bcf7462e6517e692c054b00978c14f6	fox-hunt	usa-disc-3-6e2f221d	Fox Hunt			
+6b079254078e214e9f181cb6cac1b495f4c5006b	fox-sports-golf-99	usa-6b079254	Fox Sports Golf '99			
+ea133a737bb0b695342fdb65b4329628f3b348fa	fox-sports-soccer-99	usa-ea133a73	Fox Sports Soccer '99			
+250e1ea237b8980a3cad842cbfe562c8a9250a82	foxkids-com-micro-maniacs-racing	usa-250e1ea2	FoxKids.com - Micro Maniacs Racing			
+a7b50d7e25f90e7a18387f6cfea8d7d090fd92d3	frank-thomas-big-hurt-baseball	usa-a7b50d7e	Frank Thomas Big Hurt Baseball			
+544772c2178297591b14409ad67b11a18dee2856	freestyle-boardin-99	usa-544772c2	Freestyle Boardin' '99			
+4d40d0da1c7beb9ddb21606983a93f1721512a32	freestyle-motocross-mcgrath-vs-pastrana	usa-4d40d0da	Freestyle Motocross - McGrath vs. Pastrana			
+ca05e2134aa2c4dc443d5fa0dde38c8d148d36ae	frogger	usa-ca05e213	Frogger			
+18ca6469478e3239be1a5705c15c87b107aa658c	frogger-2-swampys-revenge	usa-18ca6469	Frogger 2 - Swampy's Revenge			
+d86088c92683b510aed09fcc424cd5e1db5b4b79	front-mission-3	usa-d86088c9	Front Mission 3			
+6cbf116f639f02f92630d90253fac30bef770aa5	future-cop-l-a-p-d	usa-6cbf116f	Future Cop - L.A.P.D.			
+1c05531cfdf36856f69709c711d566a57ba2a34b	g-darius	usa-1c05531c	G. Darius			
+5062d4510a9b5cce66ef87d27c9c7c5c4e28f6c8	g-darius-devil-dice-brunswick-circuit-pro-bowling	usa-5062d451	G. Darius + Devil Dice + Brunswick Circuit Pro Bowling			
+bed311bff756b8d4bb2e2bf5c4a059629da9456f	g-police	usa-disc-1-bed311bf	G-Police			
+6e9b8d8fea34e6c0794b2833ec226baee0eb366c	g-police	usa-disc-2-6e9b8d8f	G-Police			
+a5ce327eaba8adf7042a01581e84e321270721b8	g-police-weapons-of-justice	usa-a5ce327e	G-Police - Weapons of Justice			
+da461f6cc94b8f15a18efcc3fcc58b4a5d32708f	galaga-destination-earth	usa-da461f6c	Galaga - Destination Earth			
+f5a645b61d511c6e60c8f806a10e982f321d57b6	galerians	usa-disc-1-f5a645b6	Galerians			
+b1fb9de228e41e8057cd9ff10d88d160cb6bdb13	galerians	usa-disc-2-b1fb9de2	Galerians			
+bde38d477eb6c2be4fbfff91860ae6d27d92296f	galerians	usa-disc-3-bde38d47	Galerians			
+62c19a88d62b78212d718866d87f81587247c9c6	gallop-racer	usa-62c19a88	Gallop Racer			
+e65c4b0db1168884793682b19657ef4e653dca76	gauntlet-legends	usa-e65c4b0d	Gauntlet Legends			
+adafa62fcc0cb4fd11826b5a2bc70b5781aba654	gekido-urban-fighters	usa-adafa62f	Gekido - Urban Fighters			
+b4da23ea0a144143fca6a7e8801b5723f965e4c2	gekioh-shooting-king	usa-b4da23ea	Gekioh - Shooting King			
+1d6a782554f506d23155528f41075ac512ac8e1a	geom-cube	usa-1d6a7825	Geom Cube			
+3699091828214a248a79c489411e9ef5a883b9fb	gex	usa-36990918	Gex			
+38ca9ad40c5fe827c8313643cd862c7981936837	gex	usa-rev-1-38ca9ad4	Gex			
+154abddb4c22c3e752f527a6556fd1735430bff2	gex-3-deep-cover-gecko	usa-154abddb	Gex 3 - Deep Cover Gecko			
+cc8417ee46523bc14ff208e0a1b59d241e59f31a	gex-enter-the-gecko	usa-cc8417ee	Gex - Enter the Gecko			
+e4d57f0db9b13d1c07072121c91cabe564d243aa	ghost-in-the-shell	usa-e4d57f0d	Ghost in the Shell			
+5588a9b0b630f6c71fde99807b9d76cada7c013d	glover	usa-5588a9b0	Glover			
+687d203ec9061d9e684071534a898cb835ea2b95	goal-storm	usa-687d203e	Goal Storm			
+4c1a29bbe5db4343f1c278ae3c8f1782511ba561	goal-storm-97	usa-4c1a29bb	Goal Storm '97			
+72fb2874968f7115342539d4b306959e49f11bbb	gold-and-glory-the-road-to-el-dorado	usa-72fb2874	Gold and Glory - The Road to El Dorado			
+9a9532736aa442f2365bad390c20eaa468a1c42f	golden-nugget	usa-disc-1-9a953273	Golden Nugget			
+08ede3a130481d6ca9845d39b426f2e9e90a1256	golden-nugget	usa-disc-2-08ede3a1	Golden Nugget			
+f0c99f0e29a4ff0dbc9f44d7f875937b3f1f07f0	gran-turismo	usa-f0c99f0e	Gran Turismo			
+ca48e9d0211248e36faff4d6f14dc9413cc541a4	gran-turismo	usa-rev-1-ca48e9d0	Gran Turismo			
+d3f152100abc5bfd43d740c1f4010ba67ef34be6	gran-turismo-2	usa-arcade-mode-d3f15210	Gran Turismo 2			
+acbf39f9d29c735f9342bcda1c3e1c0714ae3de0	gran-turismo-2	usa-arcade-mode-rev-1-acbf39f9	Gran Turismo 2			
+5c14b3df30d8cc2ef343a5da04b47313319440c7	gran-turismo-2	usa-simulation-mode-5c14b3df	Gran Turismo 2			
+afb88c63b70dbc9ca4a1566b8abff79a44e7f2fd	gran-turismo-2	usa-simulation-mode-rev-1-afb88c63	Gran Turismo 2			
+efbb4ca8a91237c8daaadae7eb98c45cd0d94d8f	gran-turismo-2	usa-simulation-mode-rev-2-efbb4ca8	Gran Turismo 2			
+17190646caf475a65ea97ee50a4668c266932ed6	grand-slam	usa-17190646	Grand Slam			
+87496b189f10209507e95ae6085889587ea69b1a	grand-theft-auto	usa-87496b18	Grand Theft Auto			
+86e64d11cb2105e406c78a73db958eecff3e0df4	grand-theft-auto-2	usa-86e64d11	Grand Theft Auto 2			
+cb03d4017b0e7f9775c24602f8a66db53dcd211c	grand-theft-auto-mission-pack-1-london-1969	usa-cb03d401	Grand Theft Auto - Mission Pack 1 - London 1969			
+2c5d06528db2121c167c11aad2f7f8cd066b8b3b	grandia	usa-disc-1-2c5d0652	Grandia			
+7b73d0f20df8cf094359045659578aa9434da105	grandia	usa-disc-2-7b73d0f2	Grandia			
+8feb6aa0484a21da862f1d15c794af612b5a6e9e	grid-runner	usa-8feb6aa0	Grid Runner			
+d3fee6d29efa280e12fb3bb36645596b9bf45350	grind-session	usa-d3fee6d2	Grind Session			
+71b1b7dcd9e90ee1bc1569d0768f79432f52d884	grudge-warriors	usa-71b1b7dc	Grudge Warriors			
+2053003cdf5a87484c18a237596c7587245a3188	guardians-crusade	usa-2053003c	Guardian's Crusade			
+c5fd3b93859b02f3d666e572d3698bb1fc53fdfd	gubble	usa-c5fd3b93	Gubble			
+6e73023035b2aeeff771cc0ff781e822f96277c6	guilty-gear	usa-6e730230	Guilty Gear			
+d786bc2d370094492c337f33418fb7340b2ab9fc	guilty-gear	usa-rev-1-d786bc2d	Guilty Gear			
+95e6ebe05591398e0b2245f89c8be3e91e5d332d	gundam-battle-assault	usa-95e6ebe0	Gundam Battle Assault			
+f253c907c0973edd7d7d53fb1990be900de8f0d7	gundam-battle-assault-2	usa-f253c907	Gundam Battle Assault 2			
+ab8d6c81dc69ec6a36894fd61abae0fc46b95e63	gunfighter-the-legend-of-jesse-james	usa-ab8d6c81	Gunfighter - The Legend of Jesse James			
+265fac7d89c0957ed8ec6f687480a84844ff184f	gunship	usa-265fac7d	Gunship			
+f71535496e9bd33b5bba54dbd071c704e38b082b	hardball-5	usa-f7153549	HardBall 5			
+1fea551ff3ee1e8249d53441fb8e90ab90097bbd	hardball-99	usa-1fea551f	HardBall '99			
+94cb4cc741061c57c05b649c5649cec7a4408e20	harry-potter-and-the-chamber-of-secrets	usa-94cb4cc7	Harry Potter and the Chamber of Secrets			
+a225079e93294eaf3a0939e89db4647b193b7d65	harry-potter-and-the-sorcerers-stone	usa-a225079e	Harry Potter and the Sorcerer's Stone			
+7b6f05a744f8ad31c5e1cf9f62d8b0ab6a88df99	harvest-moon-back-to-nature	usa-7b6f05a7	Harvest Moon - Back to Nature			
+99064c55767b032ffce85d4120ff80251e88619e	hbo-boxing	usa-99064c55	HBO Boxing			
+a986f786749feb34c15da5e9c491120f20ea11ce	head-to-toe-1	usa-a986f786	Head to Toe 1			
+fbe3b4671c3fbb737219eda9e183f92725dce66d	head-to-toe-2	usa-fbe3b467	Head to Toe 2			
+ab015668a7c78507aa538380a5ec5f9c2fe53341	head-to-toe-3	usa-ab015668	Head to Toe 3			
+8a0dbf749ffb86c13bc938a7317ce373c3b9e0b7	head-to-toe-4	usa-8a0dbf74	Head to Toe 4			
+88c3d421160c2711d0da12f1a01a6ad86e78b813	heart-of-darkness	usa-disc-1-88c3d421	Heart of Darkness			
+12b9b0b7663a4b835459716f70eb962f983310d0	heart-of-darkness	usa-disc-2-12b9b0b7	Heart of Darkness			
+bfe32a0ded611e10ebded616ae7f28b4f5e11c9f	hellboy-asylum-seeker	usa-bfe32a0d	Hellboy - Asylum Seeker			
+71f267425e2b94001a3117c1220c8b5e60319d87	hello-kitty-cube-frenzy	usa-71f26742	Hello Kitty - Cube Frenzy			
+82607de1e359b409d2a96d78b96def81adeb5169	hercs-adventures	usa-82607de1	Herc's Adventures			
+c62781559b0628d11107ada459519026fd0dadb4	hexen	usa-c6278155	Hexen			
+7b3b2df6e64b3799a8e83be062f70ebe4c507783	hi-octane-the-track-fights-back	usa-7b3b2df6	Hi-Octane - The Track Fights Back!			
+089294c5b6895c52b450fea4d39dccb24b0c3718	high-heat-baseball-2000	usa-089294c5	High Heat Baseball 2000			
+635c6701dda268a1fdb4022643897ae00b9e6d95	high-heat-major-league-baseball-2002	usa-635c6701	High Heat Major League Baseball 2002			
+df4df3b3cf09abbe9e332246820a18b091bfa8cf	hogs-of-war	usa-df4df3b3	Hogs of War			
+bd36a0c88da350b1f8e4b81d31506af0fd6a4d0d	hooters-road-trip	usa-bd36a0c8	Hooters - Road Trip			
+fc09ef884a4959bd561e45dba2dcf3479aa304ec	hoshigami-ruining-blue-earth	usa-fc09ef88	Hoshigami - Ruining Blue Earth			
+0ec7e6158089d1b0537e2f70ae0490c1db00a41e	hot-shots-golf	usa-0ec7e615	Hot Shots Golf			
+92e62095a41232aa75a6b84be9faadf34126d8aa	hot-shots-golf-2	usa-92e62095	Hot Shots Golf 2			
+95f9d1449f081c10cc7731c622c4161f16c75eda	hot-wheels-extreme-racing	usa-95f9d144	Hot Wheels - Extreme Racing			
+9112964acde920d4ed50816c6fce3dda8b74af38	hot-wheels-turbo-racing	usa-9112964a	Hot Wheels - Turbo Racing			
+ec836b1bc158d94572d1195ee87bae9dc458d157	hugo-the-evil-mirror	usa-ec836b1b	Hugo - The Evil Mirror			
+796b4e759882d341329d6b4412a6876b504eeca4	hydro-thunder	usa-796b4e75	Hydro Thunder			
+47e370d720e7f2bbd334825b2372b379afffdc06	i-q-intelligent-qube	usa-47e370d7	I.Q - Intelligent Qube			
+54738f3c19af7ed407d5c6e2c24322df78f294a4	ian-livingstones-deathtrap-dungeon	usa-54738f3c	Ian Livingstone's Deathtrap Dungeon			
+a22cf7a2a57d1d69f5da6faaee54e129bf1b4b77	ihra-drag-racing	usa-a22cf7a2	IHRA Drag Racing			
+dba82ceb4bdbb351113f096318b9f76f5c240bc3	impact-racing	usa-dba82ceb	Impact Racing			
+64f0a0ceb6dfb249168d155a577b92f598e76f84	in-cold-blood	usa-disc-1-64f0a0ce	In Cold Blood			
+67fab6a176add123934b5845d4688007b03fb3ff	in-cold-blood	usa-disc-2-67fab6a1	In Cold Blood			
+301c0ab563684725a8a2da7191359da2c7592ea5	in-the-hunt	usa-301c0ab5	In the Hunt			
+4ea7dbfeb67d15fe4580300a34a24229162b0021	incredible-crisis	usa-4ea7dbfe	Incredible Crisis			
+7d4fd5ea9a8d93de27bdfc7cca2e953479f32ca9	independence-day	usa-7d4fd5ea	Independence Day			
+ba80ab0a845090bbb007489925fde10fe863258f	inspector-gadget-gadgets-crazy-maze	usa-ba80ab0a	Inspector Gadget - Gadget's Crazy Maze			
+b45b2415eec0ddcc709d1dbc6c16db95c7787381	intellivision-classic-games	usa-b45b2415	Intellivision Classic Games			
+08bfb91422e817373d453391c75629acad5c7a5c	international-superstar-soccer-pro-98	usa-08bfb914	International Superstar Soccer Pro '98			
+8cdb423bc0b17f5e97b84ea4eb5cba4fce678b9b	international-track-and-field	usa-8cdb423b	International Track & Field			
+9d1cedb1ee9495542e7a957e1a58cf4e49c88680	international-track-and-field-2000	usa-9d1cedb1	International Track & Field 2000			
+85e796b8ce3805c095b97d1ef53bf74ee4f218de	interplay-sports-baseball-2000	usa-85e796b8	Interplay Sports Baseball 2000			
+f71a64383837ce10ce66c54aeda4744871b96ac3	inuyasha-a-feudal-fairy-tale	usa-f71a6438	Inuyasha - A Feudal Fairy Tale			
+44e14f15c6d8f7fe225b7010688ca1a2da546660	inuyasha-a-feudal-fairy-tale	usa-rev-1-44e14f15	Inuyasha - A Feudal Fairy Tale			
+bf472ea984fc91bc436500b47019bb5e74f19e6d	invasion-from-beyond	usa-bf472ea9	Invasion from Beyond			
+36f68de7f8fb58ea5f174217cbb459711201b048	iron-man-and-x-o-manowar-in-heavy-metal	usa-36f68de7	Iron Man & X-O Manowar in Heavy Metal			
+2a44b80764e6de1760e90d02d44999cf713ad436	iron-soldier-3	usa-2a44b807	Iron Soldier 3			
+9ab7e6868acb8a3c4670ad02dd9440bdea85e7af	irritating-stick	usa-9ab7e686	Irritating Stick			
+7cd2df7a5106461fa9d8d5256c3f08b024a1c735	iss-pro-evolution	usa-7cd2df7a	ISS Pro Evolution			
+03a29db77834ab00f5df8513574c9d2bd830d336	jackie-chan-stuntmaster	usa-03a29db7	Jackie Chan Stuntmaster			
+507a1925926fca2bca64fd86e491d4f06f27e7ec	jade-cocoon-story-of-the-tamamayu	usa-507a1925	Jade Cocoon - Story of the Tamamayu			
+677287a233728bc3e0a0f501e3590adceab02670	jarrett-and-labonte-stock-car-racing	usa-677287a2	Jarrett & Labonte Stock Car Racing			
+4aa161b9f7712dfc2f69b079baeaaf98b81564b8	jeopardy	usa-4aa161b9	Jeopardy!			
+32dfeeb7e4042835c89602f668055a72f5ac193b	jeopardy-2nd-edition	usa-32dfeeb7	Jeopardy! 2nd Edition			
+4b9cdeb6dc24ad9890d48fe180edbb903e492138	jeremy-mcgrath-supercross-2000	usa-4b9cdeb6	Jeremy McGrath Supercross 2000			
+c2423e39c4db95a8050d2f4267c9915bcf748af6	jeremy-mcgrath-supercross-98	usa-c2423e39	Jeremy McGrath Supercross 98			
+4d8acff204bca0cbfb9e885e08c013b02692fde9	jersey-devil	usa-4d8acff2	Jersey Devil			
+56236465a1164e94776964cd608a7b71bb5d71d3	jet-moto	usa-56236465	Jet Moto			
+6477cb0b7edfebf390fa5f6d84ef123be6377dc6	jet-moto-2	usa-6477cb0b	Jet Moto 2			
+4258142d5c10ab5eca20c07609c578caec05f437	jet-moto-2-championship-edition	usa-4258142d	Jet Moto 2 - Championship Edition			
+3b2da42f79b7d85f2becbf7aa59c421768d315d1	jet-moto-3	usa-3b2da42f	Jet Moto 3			
+468e69a7c3b8dddc6f3375caa0f6dbbd282a4aa7	jigsaw-madness	usa-468e69a7	Jigsaw Madness			
+d2ea7c7e39b1cac597bf319d6495c7ee46fe48bb	jim-hensons-bear-in-the-big-blue-house	usa-d2ea7c7e	Jim Henson's Bear in the Big Blue House			
+83aa62fada659f42ab01ea4d6dd86595a8180980	jimmy-johnsons-vr-football-98	usa-83aa62fa	Jimmy Johnson's VR Football '98			
+344b30e5e0b6f5a39ec0e72c7ed2119777d967c6	jimmy-whites-2-cueball	usa-344b30e5	Jimmy White's 2 - Cueball			
+b2de97aa6291a52efa54504321606b095274b21a	johnny-bazookatone	usa-b2de97aa	Johnny Bazookatone			
+6fc3c49dd379c3718bd4466ff159a98bcd98b8e2	jojos-bizarre-adventure	usa-6fc3c49d	JoJo's Bizarre Adventure			
+7174c952e00ca38d5f64906bb84f9915d026aafb	judge-dredd	usa-7174c952	Judge Dredd			
+dabad1c5bdb44b1f9eb907c308ea65687a5c5f95	juggernaut	usa-disc-1-dabad1c5	Juggernaut			
+f311e38be69249b3868699f873710d7f6568a856	juggernaut	usa-disc-2-f311e38b	Juggernaut			
+280b401460d3f5da8c961a26005b8152f5c8bdce	juggernaut	usa-disc-3-280b4014	Juggernaut			
+cb2ba781a4530cee9b2c901d23d60bd7b339c872	jumping-flash	usa-cb2ba781	Jumping Flash!			
+53c463c331232632fd94a23553edde6cc793775f	jumping-flash-2	usa-53c463c3	Jumping Flash! 2			
+11a5e0a9b66a76bab6c602d0850659e39d219086	jumpstart-wildlife-safari-field-trip	usa-11a5e0a9	JumpStart Wildlife Safari - Field Trip			
+10ca5a74405386ed17d50b3b9949d95e517232ee	jupiter-strike	usa-10ca5a74	Jupiter Strike			
+8bf33b3fcb07ed8f3e72eba4521111ce2646e177	k-1-grand-prix	usa-8bf33b3f	K-1 Grand Prix			
+303b3db6b92858aacd4673acbdad49851a633dac	k-1-revenge	usa-303b3db6	K-1 Revenge			
+f09821ac3d54e60b43ef3e65b3335d9c0e52c8eb	k-1-the-arena-fighters	usa-f09821ac	K-1 The Arena Fighters			
+8cf67af1b59115c3ce0cbf432e359bd8a6bdfd12	k9-5-1-live-in-airedale	usa-8cf67af1	K9.5 1 - Live in Airedale			
+dc05067e40402453d86dfc50f61a2f90b928ecc7	k9-5-2-we-are-the-dogs	usa-dc05067e	K9.5 2 - We Are the Dogs!			
+5edc6e1696de2a525842567d6b76c290a70a81a5	k9-5-3-webtunes	usa-5edc6e16	K9.5 3 - WebTunes			
+4a82ed716e2c743f2e48dcfa4fd6890fecfe544c	k9-5-4-the-tail-wag-tour	usa-4a82ed71	K9.5 4 - The Tail-Wag Tour			
+562ae14fbbf02b0c8e6130a6bd9b5edb10985bd8	k9-5-5-the-howlywood-premiere	usa-562ae14f	K9.5 5 - The Howlywood Premiere			
+99a0016c09e0fd97a79ba4191bbe08e4606d0264	kagero-deception-ii	usa-99a0016c	Kagero - Deception II			
+26c94d75e91e12cb7bd27339a5d74b9cce492dbb	kartia-the-word-of-fate	usa-26c94d75	Kartia - The Word of Fate			
+9f467c5fd89e6cc5d6d835d9e9212ce2abea59ba	kazmania-1-trail-of-gems	usa-9f467c5f	KazMania 1 - Trail of Gems			
+47c9ea54817e049538ef35787e467115feefe5e8	kazmania-2-chaos-in-kazmania	usa-47c9ea54	KazMania 2 - Chaos in KazMania			
+dbfef0754af91d0484f905ec872177585254df1d	kazmania-2-chaos-in-kazmania	usa-rev-1-dbfef075	KazMania 2 - Chaos in KazMania			
+952e7b5a04bb476992e03712251eeb31f31b95a3	kensei-sacred-fist	usa-952e7b5a	Kensei - Sacred Fist			
+fc887c3149d36bee0a111efac12a8c0755432c16	kickboxing	usa-fc887c31	Kickboxing			
+801d82c5bb2aa5d915933c930498e7b0b64101ec	kileak-the-dna-imperative	usa-801d82c5	Kileak - The DNA Imperative			
+e78d75698734c6f7f66e89a9f56e89d1eacdb87a	killer-loop	usa-e78d7569	Killer Loop			
+f24c664098baabf222469c7dd7d9a49bb48ed7ae	killing-zone	usa-f24c6640	Killing Zone			
+d4d1d2a31e4e87ff79141aaa011c1d8edca89a0b	kings-field	usa-d4d1d2a3	King's Field			
+0661dce1b0271e6a52b6eaf12bb1a76454086dcd	kings-field-ii	usa-0661dce1	King's Field II			
+99d73350c43e2fcad78e5a00181af6d1b5b9d355	kingsleys-adventure	usa-99d73350	Kingsley's Adventure			
+138b7f203f94d494774cecde9a0a51df054ce565	kiss-pinball	usa-138b7f20	KISS Pinball			
+4d37ad8ed50d6c4a49a0882093b7b2ccf0ad6e68	klonoa-door-to-phantomile	usa-4d37ad8e	Klonoa - Door to Phantomile			
+5feb4a315b25e0f74c21806ec5399f687083b759	knockout-kings	usa-5feb4a31	Knockout Kings			
+a7b107acab0beebe79e1e700105a3a846ef8edcb	knockout-kings-2000	usa-a7b107ac	Knockout Kings 2000			
+ad46788da1a5ed89126237da823fdd2d5604d4f6	knockout-kings-2001	usa-ad46788d	Knockout Kings 2001			
+968207e0f90deac0885a7728720a5ad07b006b5c	konami-arcade-classics	usa-968207e0	Konami Arcade Classics			
+a66a59bf46afa154715ba72f74f3b2d6fcce9488	koudelka	usa-disc-1-a66a59bf	Koudelka			
+60d631ba5f89e2a64ce69ac853883c86b60933e8	koudelka	usa-disc-2-60d631ba	Koudelka			
+1a736bc6278bb53b7fb1af51e92d57199f2e2899	koudelka	usa-disc-3-1a736bc6	Koudelka			
+6c2cc579d3f671e6e9f404850da15576005b7a29	koudelka	usa-disc-4-6c2cc579	Koudelka			
+0d56344d1d48fb356d41d395260a06d09906a130	krazy-ivan	usa-0d56344d	Krazy Ivan			
+afcb573a23ab52bdb6e0e74c783ec08ad16ef50d	kurt-warners-arena-football-unleashed	usa-afcb573a	Kurt Warner's Arena Football Unleashed			
+9affd57f4d585f43e206565cf5176962cff6f0ab	largo-winch-commando-sar	usa-9affd57f	Largo Winch - Commando SAR			
+bd1c41e093f0878e7cb7a57779d94b20a188253c	legacy-of-kain-soul-reaver	usa-bd1c41e0	Legacy of Kain - Soul Reaver			
+7ccd80ddc4746491cb13347de164ecf97bd054f9	legend-of-legaia	usa-7ccd80dd	Legend of Legaia			
+2b03d54ae95115ac8478eeed66258c58af4db6f4	legend-of-mana	usa-2b03d54a	Legend of Mana			
+8f3f8c21aa7c2d46f768271daaee4bf441843d09	lego-island-2-the-bricksters-revenge	usa-8f3f8c21	LEGO Island 2 - The Brickster's Revenge			
+b59a4a0a5278535fcae1fd3cce8a6d9a30a50310	lego-racers	usa-b59a4a0a	LEGO Racers			
+102bc0495ae4ecd0623a1e50e72e7e0a01df0149	lego-rock-raiders	usa-102bc049	LEGO Rock Raiders			
+a83782536092a2d81caf957d1484cf0dd89ea8cd	lemmings-and-oh-no-more-lemmings	usa-a8378253	Lemmings & Oh No! More Lemmings			
+623cfc04834c8f18a79e1f73b573edd60f2592c3	lethal-enforcers-i-and-ii	usa-623cfc04	Lethal Enforcers I & II			
+3c3a57c55ee46538c49deef4c91ee277a407f5e6	liquid-books-adventure-1-letys-favorite-stories	usa-3c3a57c5	Liquid Books Adventure 1 - Lety's Favorite Stories			
+f4bbf058dea4433c52d935cc1e208c1a1ef9f623	liquid-books-adventure-2-amritas-trees-and-cerdito-and-the-coyot	usa-f4bbf058	Liquid Books Adventure 2 - Amrita's Trees & Cerdito and the Coyote			
+4d86e3d2b1b12526227b280f42d3b27dcbd3a676	liquid-books-adventure-3-far-fetched-frontier-tales	usa-4d86e3d2	Liquid Books Adventure 3 - Far-Fetched Frontier Tales			
+d357e18a5d4cbd0a10527af5252191f27cf9040f	liquid-books-adventure-4-the-adventures-of-adelita-and-bo	usa-d357e18a	Liquid Books Adventure 4 - The Adventures of Adelita and Bo			
+4bfc5cccd1cbe4ad5db7f8516676e74dd2b2fc1e	liquid-books-adventure-5-pop-out-prose	usa-4bfc5ccc	Liquid Books Adventure 5 - Pop-Out Prose			
+3f1d740b6089e63274804619ec72472dca2610ba	liquid-books-adventure-6-the-wandering-path	usa-3f1d740b	Liquid Books Adventure 6 - The Wandering Path			
+8ae3844ea2a7054a6d683fa1e5634fc57de442bd	loaded	usa-8ae3844e	Loaded			
+ead447f76e93bebe82d9b099ae12b97ed652b4c2	lode-runner	usa-ead447f7	Lode Runner			
+f45e4f8f8968d611c3952bcf32796c9becbe3900	looney-tunes-racing	usa-f45e4f8f	Looney Tunes Racing			
+dc2db925700ba74aab1e9be4d3f6f5778cfe8940	looney-tunes-sheep-raider	usa-dc2db925	Looney Tunes - Sheep Raider			
+b575bfb4cc22729d10dfe959a9043bf14d210e61	lucky-luke	usa-b575bfb4	Lucky Luke			
+c134520362831bd44c9b997bc9cbec695cf957b7	lunar-2-eternal-blue-complete	usa-disc-1-c1345203	Lunar 2 - Eternal Blue Complete			
+07a6269d29a0ffe1159271340b1733d170fd8cf3	lunar-2-eternal-blue-complete	usa-disc-2-07a6269d	Lunar 2 - Eternal Blue Complete			
+00cb5476a8c936fc32364d011326a2adaa1b2bf3	lunar-2-eternal-blue-complete	usa-disc-3-00cb5476	Lunar 2 - Eternal Blue Complete			
+fd977f9cd4b330949314a32931d4a44cbf306c46	lunar-silver-star-story-complete	usa-disc-1-fd977f9c	Lunar - Silver Star Story Complete			
+745fcbb1eadad672c32ecf3ac59f02d3db929d0b	lunar-silver-star-story-complete	usa-disc-2-745fcbb1	Lunar - Silver Star Story Complete			
+d3055a3e39e60a9c80cb7ce6b1c63bca3278e47e	machine-head	usa-d3055a3e	Machine Head			
+f0bbd46d2e3d97dc98a39e3aad9a490408bc7114	machine-hunter	usa-f0bbd46d	Machine Hunter			
+aaa49ed2601dc063d9841cc29695fe3446e78111	magic-carpet	usa-aaa49ed2	Magic Carpet			
+84ecf7445e8acaba67f99bc7a056193253dccd8f	magic-the-gathering-battlemage	usa-84ecf744	Magic - The Gathering - BattleMage			
+1011c698043676031e730a5426c60b9a189949e7	mandms-shell-shocked	usa-1011c698	M&M's - Shell Shocked			
+91a370df296d315c769b783f88c5c3fc17b4ca19	marble-master	usa-91a370df	Marble Master			
+35838e88026c1ac92e41710c83ed97acf2234278	march-madness-98	usa-35838e88	March Madness '98			
+c500e34e4dab9e37cabfe6e48a6ae1c5a0021a6b	mars-moose-adventure-walkabout-1-the-natural-history-museum	usa-c500e34e	Mars Moose Adventure - WalkAbout 1 - The Natural History Museum			
+a7aec7149e26cb0d8a1669ea9fc863dc60032efd	mars-moose-adventure-walkabout-2-the-shakespeare-festival	usa-a7aec714	Mars Moose Adventure - WalkAbout 2 - The Shakespeare Festival			
+ebd8137b23638c93ca8ee1a577011448a9cbf93f	mars-moose-adventure-walkabout-3-world-sports-day	usa-ebd8137b	Mars Moose Adventure - WalkAbout 3 - World Sports Day			
+2a0cf46ca3b05ceb2b4acc19f3b0bc2960f06671	mars-moose-cosmic-quest-1-city-sights	usa-2a0cf46c	Mars Moose Cosmic Quest 1 - City Sights			
+c524aa6b3ff7ff7fe81d97b68cb5b42c78cb9fd0	mars-moose-cosmic-quest-2-fairy-tale-island	usa-c524aa6b	Mars Moose Cosmic Quest 2 - Fairy Tale Island			
+1ffe2c0690afce3faf8827b155fec298a2e2158e	mars-moose-cosmic-quest-3-race-through-france	usa-1ffe2c06	Mars Moose Cosmic Quest 3 - Race Through France			
+422aece01a0215041e2f3009d54c43cfee00b6bd	mars-moose-stay-and-play-1-in-the-clubhouse	usa-422aece0	Mars Moose Stay and Play 1 - In the Clubhouse			
+64cae4ebf3804c46b6f34128fd57101a1b9f944d	mars-moose-stay-and-play-2-in-mars-bedroom	usa-64cae4eb	Mars Moose Stay and Play 2 - In Mars' Bedroom			
+11aad1fa5d83da239843cac615e851fec2da1ba9	mars-moose-stay-and-play-3-in-lonnies-classroom	usa-11aad1fa	Mars Moose Stay and Play 3 - In Lonnie's Classroom			
+28bd56c1c4c9ee7b5536cddaed2bb9422bed93ab	martian-gothic-unification	usa-28bd56c1	Martian Gothic - Unification			
+6366329cd1126362e885aedd94f41ea1b5ce91ef	marvel-super-heroes	usa-6366329c	Marvel Super Heroes			
+5ad635bc018e53a9b16ef46a0a3870b02b12868e	marvel-super-heroes-vs-street-fighter	usa-5ad635bc	Marvel Super Heroes vs. Street Fighter			
+1ecaa9e6c3489bf2b8af4bee0529b7a2ec51621f	marvel-vs-capcom-clash-of-super-heroes	usa-1ecaa9e6	Marvel vs. Capcom - Clash of Super Heroes			
+c8e9c3ab78ea3d2cff250f29e86770d62fa4f01e	mary-kate-and-ashley-crush-course	usa-c8e9c3ab	Mary-Kate and Ashley - Crush Course			
+adb898dd614ce41478b6dff698e373b271c92df1	mary-kate-and-ashley-magical-mystery-mall	usa-adb898dd	Mary-Kate and Ashley - Magical Mystery Mall			
+97b2fc8e91de645e59d8d9c4253ce2e6dac9a6f4	mary-kate-and-ashley-winners-circle	usa-97b2fc8e	Mary-Kate and Ashley - Winners Circle			
+a80c3e4fe3af688bb9ade804fbc265710801672e	mass-destruction	usa-a80c3e4f	Mass Destruction			
+591e8f5a68d4ee92eb92c2528b8d2a08f04e5070	master-of-monsters-disciples-of-gaia	usa-591e8f5a	Master of Monsters - Disciples of Gaia			
+cf15dd99e3b18c3e370b76805bc6f7f30316a42c	mat-hoffmans-pro-bmx	usa-cf15dd99	Mat Hoffman's Pro BMX			
+ce06446800a0165fe94df2dd716290a6e05b4337	math-gallery-collection-1	usa-ce064468	Math Gallery - Collection 1			
+568e2fd169abdd984ef3f9e88a3ed6a4b6d48292	math-gallery-collection-2	usa-568e2fd1	Math Gallery - Collection 2			
+02284f0fd6402d422d2a125abac615736d32fd75	math-on-the-move-1-addition-subtraction-advanced	usa-02284f0f	Math on the Move! 1 - Addition-Subtraction Advanced			
+8152f3303f2bc76531edd259235abb87a7f2f645	math-on-the-move-1-addition-subtraction-intermediate	usa-8152f330	Math on the Move! 1 - Addition-Subtraction Intermediate			
+053ad55b4633879ad8aad66bf931abff911f24e3	math-on-the-move-2-multiplication-division-advanced	usa-053ad55b	Math on the Move! 2 - Multiplication-Division Advanced			
+6fb9ca01d939905db5b289353a1ff8d4f8567dbf	math-on-the-move-2-multiplication-division-intermediate	usa-6fb9ca01	Math on the Move! 2 - Multiplication-Division Intermediate			
+2bb4030a38f468e54d12d138d9ffd5e65d51342e	maximum-force	usa-2bb4030a	Maximum Force			
+19da580aac98c455e93a225cbc880b5f0387eb15	mdk	usa-19da580a	MDK			
+f677a15fc851705327ab5881367b7f43a8061d04	mechwarrior-2-31st-century-combat-arcade-combat-edition	usa-f677a15f	MechWarrior 2 - 31st Century Combat - Arcade Combat Edition			
+dd94d1e771e8c4e46793fc297562c84e98ed021a	medal-of-honor	usa-dd94d1e7	Medal of Honor			
+f8fb2f773bef45ac50f497e87e3f6d8979e4aba7	medal-of-honor-underground	usa-f8fb2f77	Medal of Honor - Underground			
+6d2ed1cff0e252f5e9be9f1ba708ff04d072ec63	medievil	usa-6d2ed1cf	MediEvil			
+0738e8c53f1f9e63bcc180857a5d6d14885922e7	medievil-ii	usa-0738e8c5	MediEvil II			
+f5527d14643e58cbb75dda2549d8ea8fb7f3848e	mega-man-8	usa-f5527d14	Mega Man 8			
+6bba3f7e46dd2fcf8a70d32709e06156dfeb8eee	mega-man-legends	usa-6bba3f7e	Mega Man Legends			
+74096608ce45fc8086aa06c92c323bdd8aeca8de	mega-man-legends-2	usa-74096608	Mega Man Legends 2			
+4c22c9edd972a35cbb6c9a6ee659126d941541fa	mega-man-x4	usa-4c22c9ed	Mega Man X4			
+ea9c8c7d32d868e7212e80e6d0f383d292409eec	mega-man-x5	usa-ea9c8c7d	Mega Man X5			
+9eb2bc90e64942734cc9e9f7c8132fb305acc5b0	mega-man-x6	usa-9eb2bc90	Mega Man X6			
+81dc644f11512c10c7c54ecfdbfaf8656d765a78	mega-man-x6	usa-rev-1-81dc644f	Mega Man X6			
+2dfccbd174ec8dec5cb7340ac97a692aeb96d636	men-in-black-the-series-crashdown	usa-2dfccbd1	Men in Black - The Series - Crashdown			
+1675b97e3a46e99d391c84ffe14dd9875378d5d7	metal-gear-solid	usa-disc-1-1675b97e	Metal Gear Solid			
+1d2ddbef141608b0bc7766be4226a465a2c6c2d8	metal-gear-solid	usa-disc-1-rev-1-1d2ddbef	Metal Gear Solid			
+052aee413ccfbe781929b81b3f99ecbe79b601b3	metal-gear-solid	usa-disc-2-052aee41	Metal Gear Solid			
+dbb9c8776ec348838b5c4a1068f6ebcef90d0d38	metal-gear-solid	usa-disc-2-rev-1-dbb9c877	Metal Gear Solid			
+bb90c7e058aa548264d6a72329946f4e5a25de35	metal-gear-solid-vr-missions	usa-bb90c7e0	Metal Gear Solid - VR Missions			
+6ea48ca5332f1be0c4b522deef0738969597dec2	metal-slug-x	usa-6ea48ca5	Metal Slug X			
+de653f13e061a902122a6f47f8ca652583219f96	michelin-rally-masters-race-of-champions	usa-de653f13	Michelin Rally Masters - Race of Champions			
+f617c35d073268ea287a6b8672a52b8835e2c540	micro-machines-v3	usa-f617c35d	Micro Machines V3			
+e6b40a3724250b5017aa51f09d57566e32c2ab26	mike-tyson-boxing	usa-e6b40a37	Mike Tyson Boxing			
+5a9dfcadb00cc0acafd9732a6c34c4f8f5747195	miracle-space-race	usa-5a9dfcad	Miracle Space Race			
+3b824da10f8b13e4f8ac8b58b73f6326a78aa331	miss-spiders-tea-party	usa-3b824da1	Miss Spider's Tea Party			
+ee0376223e772eba03ac1056bcf34117159b039b	missile-command	usa-ee037622	Missile Command			
+2544cd0497309d778a96b83a19bdfb5374ccec9d	mission-impossible	usa-2544cd04	Mission - Impossible			
+8919a761a8dbe737c5d445b591496e816f2daf8c	mobil-1-rally-championship	usa-8919a761	Mobil 1 Rally Championship			
+2035b890b0691061a51e8311a394b56ebe6bcc55	mobile-armor	usa-2035b890	Mobile Armor			
+d79e715fdae00e381984912d1604503bdc6b3820	mobile-light-force	usa-d79e715f	Mobile Light Force			
+daed06c1877ea382c3d87cc521426970e3ba181c	mona-and-moki-1-drive-me-wild	usa-daed06c1	Mona & Moki 1 - Drive Me Wild!			
+b62da95d69e92df0a4cc2a75e730ef5b0f50fa03	mona-and-moki-2-drive-me-wilder	usa-b62da95d	Mona & Moki 2 - Drive Me Wilder!			
+0bcb1c3bb9d74d8998d030a74a2bc6ed288eb00a	monaco-grand-prix	usa-0bcb1c3b	Monaco Grand Prix			
+fe00b45be87cdabb1da6263c42ce2f442032b553	monkey-hero	usa-fe00b45b	Monkey Hero			
+0b61d3c986b9354888e3b22c18a10d0feea03c69	monkey-magic	usa-0b61d3c9	Monkey Magic			
+44a3f8785ded7fd20da237bf046b73f7da2de6d4	monopoly	usa-44a3f878	Monopoly			
+74ef028c180ed8810936ad8b9c5c262fcd41d467	monopoly	usa-alt-74ef028c	Monopoly			
+e16510b9e16574c11be38eba4c7a4ac5ae8daa29	monster-bass	usa-e16510b9	Monster Bass			
+fa74ada560b0b24d0826900b6613cd31af7c0ba2	monster-rancher	usa-fa74ada5	Monster Rancher			
+34cefee3ab656f2116b5a3a4eec3e71eee0fa339	monster-rancher-2	usa-34cefee3	Monster Rancher 2			
+b4c833ca908f5078a56d9431bd129ce2ecbdee0c	monster-rancher-battle-card-episode-ii	usa-b4c833ca	Monster Rancher Battle Card - Episode II			
+2bd6f61b3cccec1a610b368fbd82586405fc7af6	monster-rancher-hop-a-bout	usa-2bd6f61b	Monster Rancher Hop-A-Bout			
+2385f1700ee9d9d305b6923d1369d3d5a570b9ab	monsterseed	usa-2385f170	MonsterSeed			
+cf4077e7b9f06a95e9278e3f0a92e964e33cd515	mort-the-chicken	usa-cf4077e7	Mort the Chicken			
+81c1f0d91a2c52ed36e2a4248324738f38a7d0ea	mortal-kombat-3	usa-81c1f0d9	Mortal Kombat 3			
+b193a34d4cb9a8f7acef4769ea7ea225bf109792	mortal-kombat-4	usa-b193a34d	Mortal Kombat 4			
+7b8683eb7f97055abd65915131d0b57d33c38ac4	mortal-kombat-mythologies-sub-zero	usa-7b8683eb	Mortal Kombat Mythologies - Sub-Zero			
+18bb73ba272ebbf3eaeaf23fb0c0c2265341cfff	mortal-kombat-special-forces	usa-18bb73ba	Mortal Kombat - Special Forces			
+def230a4ce03b9ced011437618691a63a4b4dfb6	mortal-kombat-trilogy	usa-def230a4	Mortal Kombat Trilogy			
+77fbe94ea9a1cd29e42d9d6369a38c94636ad67c	mortal-kombat-trilogy	usa-rev-1-77fbe94e	Mortal Kombat Trilogy			
+fafc0ea5cdbba8ebceb227d2a2834d4e14d4080c	moto-racer	usa-fafc0ea5	Moto Racer			
+888c2cd45d01c5297422adde2d67690b31943deb	moto-racer-2	usa-888c2cd4	Moto Racer 2			
+e0e2175587cdc690a179695cdbe5ae30586ba545	moto-racer-world-tour	usa-e0e21755	Moto Racer World Tour			
+3cf789e656eb8ea48e65b62d90366282efbf36b9	motocross-mania	usa-3cf789e6	Motocross Mania			
+363d9569d6903921b1cf8b24f76d81e14b78b5d5	motocross-mania-2	usa-363d9569	Motocross Mania 2			
+d59d7dc08a8e6ff6ceb58fd3b653f02f306a22a1	motor-toon-grand-prix	usa-d59d7dc0	Motor Toon Grand Prix			
+3239c6a1e6ff663790ce85b8b4746c8276503052	motorhead	usa-3239c6a1	Motorhead			
+d90533d676c5a31f17492e08543f397ffb5dfa21	mr-driller	usa-d90533d6	Mr. Driller			
+d521885ec3ab9b42c6ff7592ea4725f493343fa6	ms-pac-man-maze-madness	usa-d521885e	Ms. Pac-Man Maze Madness			
+11367411271a5596f313c47c316a164ad4ea4731	mtv-celebrity-deathmatch	usa-11367411	MTV Celebrity Deathmatch			
+041b2639adb2b2ad747cd9add9b84d4849e2253a	mtv-music-generator	usa-041b2639	MTV Music Generator			
+f1b736ed4367bc14f773a1612a72c3403fffff4b	mtv-sports-pure-ride	usa-f1b736ed	MTV Sports - Pure Ride			
+1e729982608a22b5917d45dbbe9f7c127012b359	mtv-sports-skateboarding-featuring-andy-macdonald	usa-1e729982	MTV Sports - Skateboarding featuring Andy Macdonald			
+b77580e97a13eb4d00436b3f4aee3bbf4ea55084	mtv-sports-snowboarding	usa-b77580e9	MTV Sports - Snowboarding			
+3bc9d02a101d9627c096eab94701f5558cb9fccb	mtv-sports-t-j-lavins-ultimate-bmx	usa-3bc9d02a	MTV Sports - T.J. Lavin's Ultimate BMX			
+9606d2f2f65d0ba650a3cb5fc0d260e24a536dfb	muppet-monster-adventure	usa-9606d2f2	Muppet Monster Adventure			
+c60c7cd3cf35b656bd8b914cb6d29b740d98b0dc	muppet-racemania	usa-c60c7cd3	Muppet RaceMania			
+557b30eb2f2fee1be814e13d929e1e3af62ddf8c	my-disney-kitchen	usa-557b30eb	My Disney Kitchen			
+a98651d36d791f8722e62c4027adbe4d54ed5163	myst	usa-a98651d3	Myst			
+8b1f1af61065a147de08781c1116c568b9547b7b	n-gen-racing	usa-8b1f1af6	N-Gen Racing			
+c9dddd64fe2fd7ce37139fa10d3adc4e0b13f517	n2o-nitrous-oxide	usa-c9dddd64	N2O - Nitrous Oxide			
+0ddca0f5e350baf92e02a30309e8a267cae56e09	nagano-winter-olympics-98	usa-0ddca0f5	Nagano Winter Olympics '98			
+1db1e1bfc636e3c57c2ae37551ab328684268c7b	namco-museum-vol-1	usa-1db1e1bf	Namco Museum Vol. 1			
+7233d9e0ba44ab6038e2301e97d7d9ac77a3673f	namco-museum-vol-1	usa-rev-1-7233d9e0	Namco Museum Vol. 1			
+50416f1e6855b1f4c53f8117e8d6a7a319a32641	namco-museum-vol-2	usa-50416f1e	Namco Museum Vol. 2			
+81e0addc9bd9c61d87446a8cf4aa28e28c2ea965	namco-museum-vol-3	usa-81e0addc	Namco Museum Vol. 3			
+c4e36fc05858b14415cec7ee0ce60efe778e509a	namco-museum-vol-4	usa-c4e36fc0	Namco Museum Vol. 4			
+887111bf339bf48c971f6dc6e88492401ea31761	namco-museum-vol-5	usa-887111bf	Namco Museum Vol. 5			
+80a3e8aac6a7cfe1eeb9e061867489386602024a	nanotek-warrior	usa-80a3e8aa	NanoTek Warrior			
+8bb5a078670350fa245a3fdd8f0d9a1665c0d24e	nascar-2000	usa-8bb5a078	NASCAR 2000			
+7df41623900106f1823dde056285463c502d090c	nascar-2001	usa-7df41623	NASCAR 2001			
+522b22b7ed44eaa1c7fbabd85ad59e086c8d6bd8	nascar-98	usa-522b22b7	NASCAR 98			
+4b4736a5dda5c0df4887311bf9940ea5429b87db	nascar-98-collectors-edition	usa-4b4736a5	NASCAR 98 Collector's Edition			
+1a382f19d0d890d909e35346d770d657607cf768	nascar-99	usa-1a382f19	NASCAR 99			
+4ffd6cbf5660475d9620c117ffde7bcca985c244	nascar-99-legacy	usa-4ffd6cbf	NASCAR 99 Legacy			
+def028ca57881a349d0bfc3014b6e2ca45368c47	nascar-heat	usa-def028ca	NASCAR Heat			
+c64a2c4ff5806485939dda5235c0734a5634ed50	nascar-racing	usa-c64a2c4f	NASCAR Racing			
+eaa6926a851524a93e24fe2a1298ff27a1be237c	nascar-rumble	usa-eaa6926a	NASCAR Rumble			
+b0047f4ad126b417c05e6dc8b9099144802f45ba	nascar-thunder-2002	usa-b0047f4a	NASCAR Thunder 2002			
+22f80aac9adfbcaca457bae37539e2fc20cc7217	nascar-thunder-2003	usa-22f80aac	NASCAR Thunder 2003			
+db457e394d6615f81090526ea0c6c111aa387143	nascar-thunder-2004	usa-db457e39	NASCAR Thunder 2004			
+dcf9d5a7efbb0f3734526dc04db0f85d5d8093ea	nectaris-military-madness	usa-dcf9d5a7	Nectaris - Military Madness			
+f3c120332dfaa3bd41d271db95e98a5251c6a880	need-for-speed-high-stakes	usa-f3c12033	Need for Speed - High Stakes			
+fbffc9ea72e5d122f786c809966c05ca6baf2f3f	need-for-speed-ii	usa-fbffc9ea	Need for Speed II			
+1e0cbadd90f237400a94c0afc2c22a6059ee5cee	need-for-speed-iii-hot-pursuit	usa-1e0cbadd	Need for Speed III - Hot Pursuit			
+7af827b63df8067ebb487e514e94f65bc58ac3ec	need-for-speed-porsche-unleashed	usa-7af827b6	Need for Speed - Porsche Unleashed			
+6c5c07311ead6620101abde79159a241dd0c6408	need-for-speed-v-rally	usa-6c5c0731	Need for Speed - V-Rally			
+0d68fe76263bf382cf43eca2cb908c6007670a28	need-for-speed-v-rally-2	usa-0d68fe76	Need for Speed - V-Rally 2			
+9e1b4ffa8689bc5d4a2474ce2d9b58aca99499cf	newman-haas-racing	usa-9e1b4ffa	Newman Haas Racing			
+232d5a9bb3ded2901de1b3fcb6624e51b752d66f	nick-jr-dora-the-explorer-barnyard-buddies	usa-232d5a9b	Nick Jr. Dora the Explorer - Barnyard Buddies			
+838a0e36301eb3ae27b1fc2784f18fcd0c2111af	nickelodeon-rocket-power-team-rocket-rescue	usa-838a0e36	Nickelodeon Rocket Power - Team Rocket Rescue			
+2f8c0118045ede331cac3bea2a457a457edc8010	nickelodeon-rugrats-in-paris-the-movie	usa-2f8c0118	Nickelodeon Rugrats in Paris - The Movie			
+1e1e7e8c4a1be0f744c810b44e5a7937d9be2e37	nickelodeon-rugrats-search-for-reptar	usa-1e1e7e8c	Nickelodeon Rugrats - Search for Reptar			
+dc4c3af7f4c87250dcae44767b4749ac24a47519	nickelodeon-rugrats-studio-tour	usa-dc4c3af7	Nickelodeon Rugrats - Studio Tour			
+26064747758562280bfe3eccedad16e9b0d6fc30	nickelodeon-rugrats-totally-angelica	usa-26064747	Nickelodeon Rugrats - Totally Angelica			
+f5f41dbb2dc9e736399ccdea7bad54539afd422c	nickelodeon-spongebob-squarepants-supersponge	usa-f5f41dbb	Nickelodeon SpongeBob SquarePants - SuperSponge			
+7b0fd76801a6736a9eeadfb2360431d6e4543290	nicktoons-racing	usa-7b0fd768	Nicktoons Racing			
+14ef73f14b680609537a62add6bd7780aec09a86	nightmare-creatures	usa-14ef73f1	Nightmare Creatures			
+9eb450a9ca463cba1ee7cc6b73215a511df5d903	nightmare-creatures-ii	usa-9eb450a9	Nightmare Creatures II			
+77c3a04b0316172cc78cc6dfd6263a8781395972	ninja-shadow-of-darkness	usa-77c3a04b	Ninja - Shadow of Darkness			
+dc36e86a6d87b0cd99f9b72152a24d826e70f01e	no-fear-downhill-mountain-bike-racing	usa-dc36e86a	No Fear Downhill Mountain Bike Racing			
+3c0d2c02e0b117ae6fb89b83d3479421f58d0b97	no-one-can-stop-mr-domino	usa-3c0d2c02	No One Can Stop Mr. Domino			
+090c7fc5c7bd87932b4e179818ac37302288c5f9	norse-by-norsewest-the-return-of-the-lost-vikings	usa-090c7fc5	Norse by Norsewest - The Return of the Lost Vikings			
+be7fdb4ee0a1bcb1fcbf718514728fd7cfd488a4	novastorm	usa-disc-1-be7fdb4e	Novastorm			
+a1e5165112affef9f979c426646c395761d7e12c	novastorm	usa-disc-2-a1e51651	Novastorm			
+1d8fa64dbffe65681f79781ebeda37b6acc6ae5d	nuclear-strike	usa-1d8fa64d	Nuclear Strike			
+2e1155f9df8f432e94d0855209c1c81c82a68ab3	o-d-t	usa-2e1155f9	O.D.T.			
+74f0eec806fd3475e9a8377b08e6418cb808c3f4	oddworld-abes-exoddus	usa-disc-1-74f0eec8	Oddworld - Abe's Exoddus			
+89e468dfc7803129f302926a79d68507028d2f15	oddworld-abes-exoddus	usa-disc-2-89e468df	Oddworld - Abe's Exoddus			
+e21420de1b47f7c3277f79153e744b4eac728e9a	oddworld-abes-oddysee	usa-e21420de	Oddworld - Abe's Oddysee			
+66724baa710ad3edcfbacb643f0358b4fda8ff67	oddworld-abes-oddysee	usa-rev-1-66724baa	Oddworld - Abe's Oddysee			
+4ec08d00925497b9343f8b841ce3d07fed4bf7a9	oddworld-abes-oddysee	usa-rev-2-4ec08d00	Oddworld - Abe's Oddysee			
+0f689ac10c31ccc8cd1ee4004f07ffa80c46b968	off-world-interceptor-extreme	usa-0f689ac1	Off-World Interceptor Extreme			
+5f1d8d0193a003a6bf688550ebcd2e64c3528cd1	ogre-battle-limited-edition	usa-5f1d8d01	Ogre Battle - Limited Edition			
+6289793e7f9763619e5cae32a96923a91cf0173b	olympic-soccer	usa-6289793e	Olympic Soccer			
+adc2145e49b73ff8a5a7348e3c0cfd27d45a47eb	olympic-summer-games	usa-adc2145e	Olympic Summer Games			
+b50a0e20a06433df329e47cd237653076fbe9712	omega-boost	usa-b50a0e20	Omega Boost			
+e13b4d52b7a87540ddebcba010a12f6afd8dbe5a	one	usa-e13b4d52	One			
+59bc212eb8306d98a3c3b460f601c8c2271e6f10	one-piece-mansion	usa-59bc212e	One Piece Mansion			
+664b8da51f52d0a41c12df64a2748a9324947738	overblood	usa-664b8da5	OverBlood			
+7ba17ee8976951e0bd8808f8e91bb9d6075611ef	p-k-s-math-studio	usa-7ba17ee8	P.K.'s Math Studio			
+a7ca3c8b5b418b71995ab0c636ce4592015a02a0	p-k-s-place-1-party-on-the-patio	usa-a7ca3c8b	P.K.'s Place 1 - Party on the Patio!			
+070a06b95e9fb294faeecf509110b4d74ccc6104	p-k-s-place-2-hoopo-at-sea	usa-070a06b9	P.K.'s Place 2 - Hoopo at Sea!			
+513cac499e07429b848b272b75a7d70513753833	p-k-s-place-2-hoopo-at-sea	usa-rev-1-513cac49	P.K.'s Place 2 - Hoopo at Sea!			
+90287eedcf848182d042aed94a2c7d3677c0d703	p-k-s-place-3-carlos-at-the-races	usa-90287eed	P.K.'s Place 3 - Carlos at the Races!			
+fcaab90483671969b3cb5764e3e84eaf2af8bdb3	p-k-s-place-4-daphne-and-the-seventh-wonder	usa-fcaab904	P.K.'s Place 4 - Daphne and the Seventh Wonder			
+11c4a7e0987b3278cee32c07ee3ae9e40372ddfd	pac-man-world-20th-anniversary	usa-11c4a7e0	Pac-Man World - 20th Anniversary			
+41296fdf5508763dccc407a9791ae0bf0d7512fe	pajama-sam-you-are-what-you-eat-from-your-head-to-your-feet	usa-41296fdf	Pajama Sam - You Are What You Eat from Your Head to Your Feet			
+5e7963d684fb190410e818846be5c120e6572841	pandemonium	usa-5e7963d6	Pandemonium!			
+3bdc3b0f36a756dedd72a032f64a3583de5e2f4f	pandemonium	usa-rev-1-3bdc3b0f	Pandemonium!			
+bf350a34e003cfcd401e4392e84f080d75b14930	pandemonium-2	usa-bf350a34	Pandemonium 2			
+a0a243fd3f88e7ef3c46c2b5e544889944ba58ee	panzer-front	usa-a0a243fd	Panzer Front			
+12c8cf583108aefb5112d334d81010b832086b7c	panzer-general	usa-12c8cf58	Panzer General			
+f70c850094b2c9b604ff3c127cee11d9575568cc	parappa-the-rapper	usa-f70c8500	PaRappa the Rapper			
+29dbcb58ae071311452f04c1ce1354a6746da009	parasite-eve	usa-disc-1-29dbcb58	Parasite Eve			
+7136234f797468bf77eb25542870316d86003e15	parasite-eve	usa-disc-2-7136234f	Parasite Eve			
+820bf0fa6de8d4c0f34ba4c954fa7ad137e2bc4b	parasite-eve-ii	usa-disc-1-820bf0fa	Parasite Eve II			
+50983ff8f47a5c0c35b054808c15f7cf69ea957d	parasite-eve-ii	usa-disc-2-50983ff8	Parasite Eve II			
+e5f4dad3a692d5c6bdd7d4fe5d3865fd436d67b9	patriotic-pinball	usa-e5f4dad3	Patriotic Pinball			
+5b71dc69988c01a28790bde6ec047aa3c46bfc6c	peak-performance	usa-5b71dc69	Peak Performance			
+2066b754d2c0219573f5de4aca368df1b2a0cbd2	perfect-weapon	usa-2066b754	Perfect Weapon			
+e5cddca29bc3d6948387867e5b219f6bd07dcaaa	persona	usa-e5cddca2	Persona			
+acc8dd2015cdbbe4ba70f3d54b158e9cbb786c6c	persona-2-eternal-punishment	usa-acc8dd20	Persona 2 - Eternal Punishment			
+11513471b05545c3c6712ff5738585662d85403c	peter-jacobsens-golden-tee-golf	usa-11513471	Peter Jacobsen's Golden Tee Golf			
+e6abc5d046e80f7e04c773012c38a94a3864b184	peter-pan-in-disneys-return-to-never-land	usa-e6abc5d0	Peter Pan in Disney's Return to Never Land			
+14593c6def59fdf4e26f994988df55859bbd080c	pga-tour-96	usa-14593c6d	PGA Tour 96			
+cf25ea297c80ee0c4c33a45597233e397dbcef10	pga-tour-97	usa-cf25ea29	PGA Tour 97			
+18f9e1d32e25f96a3cae76a873e30c1c0830fb58	pga-tour-98	usa-18f9e1d3	PGA Tour 98			
+2fab820f64af908925f45679b0b9e1fdeced3237	philosoma	usa-2fab820f	Philosoma			
+1660fa8358b1179aedd89a8e2f24c7c198ea1108	phix-the-adventure	usa-1660fa83	Phix - The Adventure			
+9a49d7e33b2ca5cbd4f896e2e2e9e4795d930831	pink-panther-pinkadelic-pursuit	usa-9a49d7e3	Pink Panther - Pinkadelic Pursuit			
+52e845b04339ddc50907815fa0e98a2f24b46671	pinobee	usa-52e845b0	Pinobee			
+7c9a4286a5a76355ed1da495fafa86def6ff599a	pipe-dreams-3d	usa-7c9a4286	Pipe Dreams 3D			
+44c1f3e13950cc44185c6c7b3cb41894e0e33111	pitball	usa-44c1f3e1	Pitball			
+9ecc08d3ff2523d7e1a9cac574d49170ad794578	pitfall-3d-beyond-the-jungle	usa-9ecc08d3	Pitfall 3D - Beyond the Jungle			
+8509b9dc27acaeafeb6cc83e0a04676caeb648fb	planet-of-the-apes	usa-8509b9dc	Planet of the Apes			
+f1606f7862449b0c7fe54eb00b86acfecdd0021c	play-with-the-teletubbies	usa-f1606f78	Play with the Teletubbies			
+839631f46ff2c28d5395cab306de562a680f4afb	pocket-fighter	usa-839631f4	Pocket Fighter			
+24433315d79a2905d3457266fabcf23110dbd7eb	poed	usa-24433315	PO'ed			
+5137979f479d5a84f85c0f1a385004a5b9e9cbb8	point-blank	usa-5137979f	Point Blank			
+b909544847734fbe5660fa22c5025da04e1366eb	point-blank-2	usa-b9095448	Point Blank 2			
+e799c58333fad7575871c06b5487ae444422383f	point-blank-3	usa-e799c583	Point Blank 3			
+8e3be4b1bb9319a731d02062cc2e50c78a382758	polaris-snocross	usa-8e3be4b1	Polaris SnoCross			
+e6ba4e089a67a208f6cf469722fb8623d38a4943	pong-the-next-level	usa-e6ba4e08	Pong - The Next Level			
+f800d5800bd1ae079595606d45bd5cf3654e2a9e	pool-hustler	usa-f800d580	Pool Hustler			
+e06efebe7768b691cba91b7f928198b1313de760	populous-the-beginning	usa-e06efebe	Populous - The Beginning			
+6b7ec3d37765ecfde383c7f7d31e8108c66d7a63	porsche-challenge	usa-6b7ec3d3	Porsche Challenge			
+86162a85fb8f719416d0e6bf07e8a4d909ec01bd	power-move-pro-wrestling	usa-86162a85	Power Move Pro Wrestling			
+b3bc49845e5b26e7c557ab0764e04efab38b2ae9	power-play-sports-trivia	usa-b3bc4984	Power Play - Sports Trivia			
+2cb063d21770d9f27a33973306f5569077bccf6a	power-serve-3d-tennis	usa-2cb063d2	Power Serve 3D Tennis			
+1661e7f6807f95de617ea942c084ff5c3a73a1ef	power-shovel	usa-1661e7f6	Power Shovel			
+db8ecdb60c864a37e9888a15b88f606cda12b7d7	power-spike-pro-beach-volleyball	usa-db8ecdb6	Power Spike - Pro Beach Volleyball			
+1cc0ddabcf5a9200b242db42eb94d596e6f8a05e	powerslave	usa-1cc0ddab	Powerslave			
+076a310b12e5530d5fbbf470b8b13cfaf2a42a49	poy-poy	usa-076a310b	Poy Poy			
+22c9ddce6f759ca567d908fda7ae31d17a7b232c	primal-rage	usa-22c9ddce	Primal Rage			
+ee74dda80036249f8379a791117de8dc972601ad	pro-18-world-tour-golf	usa-ee74dda8	Pro 18 - World Tour Golf			
+8c66f21cbd514c0a4e2f9c5f1762156204bad05a	pro-pinball	usa-8c66f21c	Pro-Pinball			
+ee4cd4095791b508221619c416484f279e8740bd	pro-pinball-big-race-usa	usa-ee4cd409	Pro Pinball - Big Race USA			
+be80de1fd3590577f21a757bab4aafb9fd970d16	pro-pinball-fantastic-journey	usa-be80de1f	Pro Pinball - Fantastic Journey			
+5bc6774f2bff4b5f2b7b3db9ff51de82ad0d863e	pro-pinball-timeshock	usa-5bc6774f	Pro Pinball - Timeshock!			
+c4d801cf2eb3c2ee63b7eb1bc05923df0c349bbb	professional-underground-league-of-pain	usa-c4d801cf	Professional Underground League of Pain			
+02c1dab25570d40944a70de9d43ffa4db9819b4f	project-horned-owl	usa-02c1dab2	Project - Horned Owl			
+2e6ff7d11501c3698d6548703b6e7f35061238ad	project-overkill	usa-2e6ff7d1	Project Overkill			
+b1f85b9035ccc7927b42f0d089d2e7eef53635da	psybadek	usa-b1f85b90	Psybadek			
+0c273dd094b123ba3e9220e564d5b2583ce366d9	psychic-detective	usa-disc-1-0c273dd0	Psychic Detective			
+ea68b9ab11f7c4d54fd16d653ad747d3f2fb5e73	psychic-detective	usa-disc-2-ea68b9ab	Psychic Detective			
+2c60b5cdd606ff1b635df189fcb15a8c6499f942	psychic-detective	usa-disc-3-2c60b5cd	Psychic Detective			
+09b2f931acd262de3fa33e9a4ca42193ae50d096	psychic-force	usa-09b2f931	Psychic Force			
+c27e6128cbe8c3fc096d93e14ebcc2dc25c3e444	punky-skunk	usa-c27e6128	Punky Skunk			
+07a3c526692ab1d61ccc4979a1c47d5340923f7e	putter-golf	usa-07a3c526	Putter Golf			
+a6c6748f0c964cf718e9d95273a3b735a7ac4b03	puzznic	usa-a6c6748f	Puzznic			
+8b0caab11ee887bd389bbc2a7d9a185063f31673	q-bert	usa-8b0caab1	Q-bert			
+b8e7fbb8f032ed37ddd39a4371ee3afcb758c4d1	qix-neo	usa-b8e7fbb8	Qix Neo			
+582f572522684affc2272d4c3b74e483e13eb38a	quaddle-family-mysteries-the-1-the-case-of-the-scarce-scarab-lob	usa-582f5725	Quaddle Family Mysteries, The 1 - The Case of the Scarce Scarab - Lobby & Kitchen			
+eca6f5cec38cd2bb51e89fda5926f52a8c8200dc	quaddle-family-mysteries-the-2-the-case-of-the-scarce-scarab-gar	usa-eca6f5ce	Quaddle Family Mysteries, The 2 - The Case of the Scarce Scarab - Garden			
+d6f0e92b9aec517070ffc1a12ead5a8a85ea12df	quaddle-family-mysteries-the-3-the-case-of-the-scarce-scarab-par	usa-d6f0e92b	Quaddle Family Mysteries, The 3 - The Case of the Scarce Scarab - Parlor & Family Room			
+a283363acb652898d317496d9c18d49747375c3e	quake-ii	usa-a283363a	Quake II			
+0cede1ba5157a03c3b454e716ffa2daeaf43e420	r-c-stunt-copter	usa-0cede1ba	R-C Stunt Copter			
+32f75ecfdb996651d9b09f7f6ddfeb255450204d	r-type-delta	usa-32f75ecf	R-Type Delta			
+eaa48f99aa29a5c74532b030c27e1781be3219af	r-types	usa-eaa48f99	R-Types			
+76887a905e10c276cfb9a2060a819dd94951f85e	r4-ridge-racer-type-4	usa-76887a90	R4 - Ridge Racer Type 4			
+0992f62f3c6c1ea626684b91acdf2201fa884828	racing	usa-0992f62f	Racing			
+e67e8fb196d9294650ac99897dece8e49f9295c7	rage-racer	usa-e67e8fb1	Rage Racer			
+4beb2723f79d948e109c6ea35320ed78df3af62e	rageball	usa-4beb2723	Rageball			
+15dcec08a4592df5cbf6f28f99feb1230d82c475	railroad-tycoon-ii	usa-15dcec08	Railroad Tycoon II			
+7c2e0c0555893dc454722ba625767af9fb629329	rally-cross	usa-7c2e0c05	Rally Cross			
+87161dbdb7ce8e2f4f967b531eee56549e181835	rally-cross-2	usa-87161dbd	Rally Cross 2			
+984219a15de86acd2ab66f38b0aeb306c956c793	rampage-2-universal-tour	usa-984219a1	Rampage 2 - Universal Tour			
+9968b4cdbd3e8690db36d7c01df412b0080a6a2d	rampage-through-time	usa-9968b4cd	Rampage - Through Time			
+672fdcca6bcdaf7b168cc8dbc87b46970c09c07e	rampage-world-tour	usa-672fdcca	Rampage - World Tour			
+3ce19c0f2b7689a39557ec4e484aed4b3ce4c605	rascal	usa-3ce19c0f	Rascal			
+40d9f8b4e0ba25e1a6171b627f54e1f21dbf1b8a	rascal-racers	usa-40d9f8b4	Rascal Racers			
+13587fcba84165c1a61bb3546251026680a095bc	rat-attack	usa-13587fcb	Rat Attack!			
+e7f2223f80cfca47a282ecf223bcea47f8e7b19f	ray-tracers	usa-e7f2223f	Ray Tracers			
+387eaca577ddada80415c71368af50c36e460792	raycrisis-series-termination	usa-387eaca5	RayCrisis - Series Termination			
+02832299847c4c3e1ef1c76af72c95aec1002c5d	rayman	usa-02832299	Rayman			
+131b87923754587ba3842814221447f2d3c81169	rayman-2-the-great-escape	usa-131b8792	Rayman 2 - The Great Escape			
+614361d1295cf8d1fc9d4806a55ebac91d960470	rayman-brain-games	usa-614361d1	Rayman Brain Games			
+c8bf56dfd371791fc81178a05475b26d1ec52432	rayman-rush	usa-c8bf56df	Rayman Rush			
+1d074c3947217acc3e53e4005b8c53a533a7a403	raystorm	usa-1d074c39	RayStorm			
+f047e80de477bbe139bc0ae1c8b8f28521072270	razor-freestyle-scooter	usa-f047e80d	Razor Freestyle Scooter			
+c962dcd291b7ebcf78a1cc09e6e51a31b2ba0727	razor-racing	usa-c962dcd2	Razor Racing			
+d5cd47cb501b67da81770a9d9e6aa1612edb3ed7	rc-de-go	usa-d5cd47cb	RC de Go!			
+fdd0d0ed3209915fc0da76cc2debae96f0fe3be6	rc-helicopter	usa-fdd0d0ed	RC Helicopter			
+0e670bf99ec2cae3bf05a041d2f6dc3ac4c7a64c	rc-revenge	usa-0e670bf9	RC Revenge			
+c296035ba7ef476814896909b2e1668ba32943b6	re-loaded-the-hardcore-sequel	usa-c296035b	Re-Loaded - The Hardcore Sequel			
+8760c8a3fdd9aa803b68c2c7fb362ca3e8f76ebf	re-volt	usa-8760c8a3	Re-Volt			
+789c1b8db7529fe5f2e77fc67a1491ccdb53ca1e	ready-2-rumble-boxing	usa-789c1b8d	Ready 2 Rumble Boxing			
+eef97c4e41a6e8249746d34743c1c1aaf70dc81e	ready-2-rumble-boxing-round-2	usa-eef97c4e	Ready 2 Rumble Boxing - Round 2			
+b5717db513d692e1cf1e9d6588d5daefb8b2210f	reboot	usa-b5717db5	ReBoot			
+d8510726682612a19612ba2e47c91e4ea16baebb	red-asphalt	usa-d8510726	Red Asphalt			
+3d9af5d582214c2b2dd14207355ab44c84877d84	reel-fishing	usa-3d9af5d5	Reel Fishing			
+2ccd25c406c6b6a3db82b396834f210440c97f46	reel-fishing-ii	usa-2ccd25c4	Reel Fishing II			
+3f9a22896af49bd63ac632b82cb40d4e098e842d	renegade-racers	usa-3f9a2289	Renegade Racers			
+a1913543a8cb8b268996aec38cea89a107469d5a	rescue-copter	usa-a1913543	Rescue Copter			
+d5c443ed25595e2e53b44d13e15683ea136145cf	rescue-heroes-molten-menace	usa-d5c443ed	Rescue Heroes - Molten Menace			
+7a284e70c2bd983bfb14c07014a77a495b5f7f08	resident-evil	usa-7a284e70	Resident Evil			
+4b774d0cf7cdd47ca7d184ec8890a816ec2481a3	resident-evil-2	usa-disc-1-4b774d0c	Resident Evil 2			
+66dfdfa6230b06b991f6e882abe67ba3fdc2d442	resident-evil-2	usa-disc-2-66dfdfa6	Resident Evil 2			
+bbeafa0a54c0c2b1ae910d7137b31c6802385de3	resident-evil-2-dual-shock-ver	usa-disc-1-bbeafa0a	Resident Evil 2 - Dual Shock Ver.			
+26f51669dad7e52411b40871d59ee5e03550c872	resident-evil-2-dual-shock-ver	usa-disc-2-26f51669	Resident Evil 2 - Dual Shock Ver.			
+153f63716dbd33d47e6de60b0845f4144635b9af	resident-evil-3-nemesis	usa-153f6371	Resident Evil 3 - Nemesis			
+270d7042de4e77fd9be3762f7b997079a3a6fb2c	resident-evil-directors-cut	usa-270d7042	Resident Evil - Director's Cut			
+ef6ac79d9af72394f808542cd30dd28a4b322454	resident-evil-directors-cut-dual-shock-ver	usa-ef6ac79d	Resident Evil - Director's Cut - Dual Shock Ver.			
+96cea89475244577177087d2e5ef6eecd6680f2a	resident-evil-survivor	usa-96cea894	Resident Evil - Survivor			
+db4dd1c7e2da31cade6fafed22ab9b3f71d3f64f	return-fire	usa-db4dd1c7	Return Fire			
+9bb3e695f8c300fa492bc5c7995fcfbdbe36c974	revolution-x-music-is-the-weapon	usa-9bb3e695	Revolution X - Music Is the Weapon			
+c01877859711362c3bdb784a95c7d37988d50947	rhapsody-a-musical-adventure	usa-c0187785	Rhapsody - A Musical Adventure			
+cfe6731bdbdf72e5c9128b8fbd5758e54bb73a51	ridge-racer	usa-cfe6731b	Ridge Racer			
+e8d8184f4410f6970a73268e6ebade137eeb228b	ridge-racer-revolution	usa-e8d8184f	Ridge Racer Revolution			
+0986c820a85a84f0b16e240302117eb0cf9b767c	rise-2-resurrection	usa-0986c820	Rise 2 - Resurrection			
+96a5ef1d465368afc90d0f7fc47b5313fdffdb6e	rising-zan-the-samurai-gunman	usa-96a5ef1d	Rising Zan - The Samurai Gunman			
+ab9cee62fdcace405d71145b040eaca33759ea28	risk-the-game-of-global-domination	usa-ab9cee62	Risk - The Game of Global Domination			
+6094b74a61696c1916cb89cf7bd556c531b86ea8	rival-schools-united-by-fate	usa-disc-1-arcade-disc-6094b74a	Rival Schools - United by Fate			
+ab1381e46a41510a9987e068ffe5559b92be5d34	rival-schools-united-by-fate	usa-disc-2-evolution-disc-ab1381e4	Rival Schools - United by Fate			
+385032caf87483571c1f31fd616b855bae01b0db	riven-the-sequel-to-myst	usa-disc-1-385032ca	Riven - The Sequel to Myst			
+a71052c3cc6430990632531c6d9ea0ccf3e463a0	riven-the-sequel-to-myst	usa-disc-2-a71052c3	Riven - The Sequel to Myst			
+a9106fccf8e9c29ed3319a8cd657e65bd3739514	riven-the-sequel-to-myst	usa-disc-3-a9106fcc	Riven - The Sequel to Myst			
+5279cd0a2a523307fb157f351c3aab4d7a7ad5de	riven-the-sequel-to-myst	usa-disc-4-5279cd0a	Riven - The Sequel to Myst			
+b91205878fceba4564d4aedbb6fb6a428faea780	riven-the-sequel-to-myst	usa-disc-5-b9120587	Riven - The Sequel to Myst			
+b454afbd47f6fee62dc61fa4f765b80ef4432efe	road-and-track-presents-the-need-for-speed	usa-b454afbd	Road & Track Presents - The Need for Speed			
+68dc9d0bfb4235c81481eec440127972f28bcb38	road-rash	usa-68dc9d0b	Road Rash			
+a6f14bd97e2b581e42fd364b3220d81c64a00cad	road-rash-3d	usa-a6f14bd9	Road Rash 3D			
+a659f20d21fee707cb03eaf3779fb29ee7fba606	road-rash-jailbreak	usa-a659f20d	Road Rash - Jailbreak			
+406d043f60af536af7000b104cc6789ea5359c75	road-writer	usa-406d043f	Road Writer			
+5ce2a0402b11ac89f6d14236d18b0c31e4d418c1	roadsters	usa-5ce2a040	Roadsters			
+e509105e831cfa6868b1ac96a2d688039af21f2c	robo-pit	usa-e509105e	Robo Pit			
+8d65d55b2ca20ce431a364af8ed276dfc676e89a	robo-pit-2	usa-8d65d55b	Robo Pit 2			
+e035d906e0ea2c6cdbe39a7cff45ffef149433eb	robotron-x	usa-e035d906	Robotron X			
+2abc7624b5b80486a8c2779fa23975eb49dbcd76	rock-em-sock-em-robots-arena	usa-2abc7624	Rock 'Em Sock 'Em Robots Arena			
+8d844225689420aa4516e2958052b3a256d5838d	rogue-trip-vacation-2012	usa-8d844225	Rogue Trip - Vacation 2012			
+c367284d0c22ebbf6d3ab31716c49a01d835899c	roll-away	usa-c367284d	Roll Away			
+664f72d9f0904d753e972800113efc67a855db95	rollcage	usa-664f72d9	Rollcage			
+e7c2b54cec914371b548b511fea176ef588f7946	rollcage-stage-ii	usa-e7c2b54c	Rollcage Stage II			
+e58fa8d8ca17824b7725c4986ef0c127df628361	romance-of-the-three-kingdoms-iv-wall-of-fire	usa-e58fa8d8	Romance of the Three Kingdoms IV - Wall of Fire			
+d1348b397a8e8a8a73e9ac8be7cae81b093fe162	romance-of-the-three-kingdoms-vi-awakening-of-the-dragon	usa-d1348b39	Romance of the Three Kingdoms VI - Awakening of the Dragon			
+38b05cd58a6d669d3121ad3f15af13dc72fb9f0c	rosco-mcqueen-firefighter-extreme	usa-38b05cd5	Rosco McQueen Firefighter Extreme			
+59c3e2bf45d751179fc77aa9f924612a6b6cf624	roswell-conspiracies-aliens-myths-and-legends	usa-59c3e2bf	Roswell Conspiracies - Aliens, Myths & Legends			
+38a677888ecc42a11c854bbb89b9e56d888d56bf	rpg-maker	usa-38a67788	RPG Maker			
+4bc015ddbb32fd663d814d99f0306cb60f417ddf	runabout-2	usa-4bc015dd	Runabout 2			
+752076999fb93979b421f6dd584ef56784186536	running-wild	usa-75207699	Running Wild			
+c48fbcf544c99738085659331ede0541e60e2806	rush-hour	usa-c48fbcf5	Rush Hour			
+fe4d8a98a342325aaa8cf7cc1591e8f1a72cf2e7	rushdown	usa-fe4d8a98	Rushdown			
+c7f8e14add4d80313b8fd6a5fc96fc5cd20a69ce	s-c-a-r-s	usa-c7f8e14a	S.C.A.R.S.			
+2d5cdaf6e177dbabdbd00b3fb765e5291ebe1d89	sabans-power-rangers-lightspeed-rescue	usa-2d5cdaf6	Saban's Power Rangers - Lightspeed Rescue			
+779a920fa8d1968f8666169fc0038f98feb7c046	sabans-power-rangers-time-force	usa-779a920f	Saban's Power Rangers - Time Force			
+16cf2db9fbe50e84089fb4eda19a6dd80da14dad	sabans-power-rangers-zeo-full-tilt-battle-pinball	usa-16cf2db9	Saban's Power Rangers Zeo - Full Tilt Battle Pinball			
+46e4610edfe27155f4954c42e309a8ab70f01e45	sabrina-the-teenage-witch-a-twitch-in-time	usa-46e4610e	Sabrina the Teenage Witch - A Twitch in Time!			
+0632354dc23364c8cab2e8bfdd252865812b3d8e	saga-frontier	usa-0632354d	SaGa Frontier			
+578ad74736afcd685a6b0b7dd34fbb1a41671e1d	saga-frontier-2	usa-578ad747	SaGa Frontier 2			
+3d132833eee737fde27eb182486ff977aa9b0cfb	saiyuki-journey-west	usa-3d132833	Saiyuki - Journey West			
+3cf85a80ce4d5ec5764c37ca04f130327b776533	saltwater-sportfishing	usa-3cf85a80	Saltwater Sportfishing			
+afde40f129a0466abd290e38a0dc58f0b839b0d3	sammy-sosa-high-heat-baseball-2001	usa-afde40f1	Sammy Sosa High Heat Baseball 2001			
+ad4e480b474a3f0e259fa7f3ec5f780c66dc1736	sammy-sosa-softball-slam	usa-ad4e480b	Sammy Sosa Softball Slam			
+95e7626fb55f5c69d4659d44e9cbd783870c6586	samurai-shodown-iii-blades-of-blood	usa-95e7626f	Samurai Shodown III - Blades of Blood			
+e997271f7f685a0c168286cd05e5c19272326528	samurai-shodown-warriors-rage	usa-e997271f	Samurai Shodown - Warriors Rage			
+d0c77e0b2148dbb4fcdfddf5bd869341ac737a75	san-francisco-rush-extreme-racing	usa-d0c77e0b	San Francisco Rush - Extreme Racing			
+1c7206ebad00bf15813103c2c6a1e2269773e8e2	science-is-elementary-1	usa-1c7206eb	Science Is Elementary 1			
+ccde57e9abd65d6d5e8270f167fc19157e2d20f0	science-is-elementary-2	usa-ccde57e9	Science Is Elementary 2			
+cd79480821414ddc2b130ca915fb27cfd8bcd5bf	science-is-elementary-3	usa-cd794808	Science Is Elementary 3			
+3526d6d66500d32f365b88706bb7c77366f6f2cd	scooby-doo-and-the-cyber-chase	usa-3526d6d6	Scooby-Doo and the Cyber Chase			
+fa83292c541d7197183bb1bb420282efd93c7d5b	scrabble	usa-fa83292c	Scrabble			
+df7f40c776ed2fd284436df308017a9122650d0c	sea-doo-hydro-cross	usa-df7f40c7	Sea-Doo Hydro Cross			
+d5077e9e15fd03d16150abee49766f2ca7d8b62f	sentient	usa-d5077e9e	Sentient			
+ea1f878cc7c8903c1117058baad51074779049ec	sentinel-returns	usa-ea1f878c	Sentinel Returns			
+8a30a3f8303106e2f8e1ca6be3a0ee9eb58d9314	sesame-street-elmos-letter-adventure	usa-8a30a3f8	Sesame Street - Elmo's Letter Adventure			
+97f5e3c02fb98385dce0441280231082dbd7d51a	sesame-street-elmos-number-journey	usa-97f5e3c0	Sesame Street - Elmo's Number Journey			
+947886183d693ee0c283851d8f9643d9937f1edb	sesame-street-sports	usa-94788618	Sesame Street Sports			
+ac803bb7c831c242ce967fb8cbfe83880082fadf	shadow-madness	usa-disc-1-ac803bb7	Shadow Madness			
+db93c3b9a0491d712284e7486849cdce05e8d019	shadow-madness	usa-disc-2-db93c3b9	Shadow Madness			
+4dff9e9ef212d26a720929c4713e5d6f3e11b4bf	shadow-man	usa-4dff9e9e	Shadow Man			
+370c1a2668d420085ecdad8c5dac0dfa3914cae3	shadow-master	usa-370c1a26	Shadow Master			
+57978c567a49d1de807bf47a7b97d31445963367	shadow-tower	usa-57978c56	Shadow Tower			
+f1c8888e323c867b311e2f6b13d8263b35ec5f65	shanghai-true-valor	usa-f1c8888e	Shanghai - True Valor			
+eb6beecd744404ef9aa6d208773ab1b8f2a8a853	sheep	usa-eb6beecd	Sheep			
+2e1005c3a0ef4e1f3fd5b088262cae1571b9f5cf	shellshock	usa-2e1005c3	Shellshock			
+32953f8697c115bf2d97412c3410f658aae70950	shipwreckers	usa-32953f86	Shipwreckers!			
+77ae6f5711e3ad39bc5993599f5d8f266c213f03	shockwave-assault	usa-disc-1-shockwave-invasion-earth-77ae6f57	Shockwave Assault			
+960342648b8a15f31434fceb5cda530e1839b2bc	shockwave-assault	usa-disc-2-shockwave-operation-jumpgate-96034264	Shockwave Assault			
+62bf261de2e76fc93a07a7690cfabd45d47803b3	shrek-treasure-hunt	usa-62bf261d	Shrek Treasure Hunt			
+6cdaa8c15b24d657a29cfa08072f283ccc883941	silent-bomber	usa-6cdaa8c1	Silent Bomber			
+706972c21121e418272f1ca31edd04ef622eab17	silent-hill	usa-706972c2	Silent Hill			
+161a33c5edfe8e529c5e9d7628519811e61c87a3	silhouette-mirage	usa-161a33c5	Silhouette Mirage			
+f1b82d1565a87edb3eba4e209b128a60ee0f01bf	silverload	usa-f1b82d15	Silverload			
+9aac48264cfdcd3d167ce57527076125d3e1e608	simcity-2000	usa-9aac4826	SimCity 2000			
+eb16b0d2b61887411e372e670c6109af021a7113	simtheme-park	usa-eb16b0d2	SimTheme Park			
+e91b9703a94a7cb0d1c34e05dabb8ba5a8407e88	skeleton-warriors	usa-e91b9703	Skeleton Warriors			
+5c25d2866c1f0c0f441ad84ddd8a36b13b2e66cc	skullmonkeys	usa-5c25d286	Skullmonkeys			
+b638d1244c43443668f0e1bcb0cdeef81dfbd051	skydiving-extreme	usa-b638d124	Skydiving Extreme			
+e85203d8aa4aa2b27f763d123747d2e0d59f426b	slam-n-jam-96-featuring-magic-and-kareem	usa-e85203d8	Slam 'n Jam '96 featuring Magic & Kareem			
+498ab2f5fa3ae9637e02668edecf6d500b47f5a6	slamscape	usa-498ab2f5	Slamscape			
+bcdaedabecb76fc84817ad9bdafd4142b6cdd388	sled-storm	usa-bcdaedab	Sled Storm			
+966bdb3b83d5dc2547782104c0163da4b165ad1d	slim-jim	usa-966bdb3b	Slim Jim			
+a51d622252ee938617c05dcfa3fdb9deb89c33b1	slots	usa-a51d6222	Slots			
+b7c23c116c5442fd58b53d3a0f478f2fac6db35d	small-soldiers	usa-b7c23c11	Small Soldiers			
+5034cf6a940c19888f9409eb3089ae381e558e6f	smurf-racer	usa-5034cf6a	Smurf Racer!			
+f28ff661d5929037e38be10f86dc3ec2cc30849e	snocross-championship-racing	usa-f28ff661	SnoCross Championship Racing			
+6b9570107be0c7ef285dc3d3b9661467bb521e83	snowboarding	usa-6b957010	Snowboarding			
+c3f3ccb62dce5f9fd76587416a5847d386b6d7e5	sol-divide	usa-c3f3ccb6	Sol Divide			
+cd3d9beef81f7c7fa9b890e8d65bd9c9cdc8310f	sorcerers-maze	usa-cd3d9bee	Sorcerer's Maze			
+71b295081b3c1281d9cffd643445bfc7ecb284b9	soul-blade	usa-71b29508	Soul Blade			
+b0d539b633340682c3b68221bf7b58170e4109f1	soul-blade	usa-rev-1-b0d539b6	Soul Blade			
+a9d1578dc5e050074a8be8dacd6be34c8a0073b9	soul-of-the-samurai	usa-a9d1578d	Soul of the Samurai			
+11b2f7eb280298d27aad7bf012f4c931d59dd028	south-park	usa-11b2f7eb	South Park			
+a786918ad9a2f6c14c3e6f75ab3c7efd9ba61c1b	south-park-chefs-luv-shack	usa-a786918a	South Park - Chef's Luv Shack			
+f7150b988f56713caf92ef074aef5b3f7b66e69a	south-park-rally	usa-f7150b98	South Park Rally			
+8a608a4d9b16aee7556ad78581d37354889518d3	soviet-strike	usa-8a608a4d	Soviet Strike			
+1db299c398e650542656d6caeb079b1d6b7fb985	soviet-strike	usa-rev-1-1db299c3	Soviet Strike			
+4e8663ef632c6ac74ae09f7a136f135b9076ae29	space-griffon-vf-9	usa-4e8663ef	Space Griffon VF-9			
+a37bb0982d026316eb42baf64fa7548a5c282c6b	space-hulk-vengeance-of-the-blood-angels	usa-a37bb098	Space Hulk - Vengeance of the Blood Angels			
+af9f20b2de7c4425064f88d41318dcb1a8a9a1e1	space-invaders	usa-af9f20b2	Space Invaders			
+866cf782e76cc5b9eace442c736b10d3ebc25ad2	space-jam	usa-866cf782	Space Jam			
+606fbb10775b1ce0981224e9e6b69eaf8818af7d	space-shot	usa-606fbb10	Space Shot			
+9b8960c8fb5bfb1d0d7e99e6f99f837f4c2dcb18	spawn-the-eternal	usa-9b8960c8	Spawn - The Eternal			
+e8794060247f5038657c975f4d8531eb479d2bfd	spec-ops-airborne-commando	usa-e8794060	Spec Ops - Airborne Commando			
+8d81f2754c6476df2635a4987e98bf702d934226	spec-ops-covert-assault	usa-8d81f275	Spec Ops - Covert Assault			
+546e9be09ae2facfaf5885021cc7a070dc2bc564	spec-ops-ranger-elite	usa-546e9be0	Spec Ops - Ranger Elite			
+747867a91af17ed49bacb536602a3ed8c1b9de6c	spec-ops-stealth-patrol	usa-747867a9	Spec Ops - Stealth Patrol			
+9e8549474dda1894e2f01eada3eb283e65361d6f	speed-punks	usa-9e854947	Speed Punks			
+18368e6e8dd562a30bfe60a5ff758a99eb1c81b6	speed-racer	usa-18368e6e	Speed Racer			
+3a926c3889ee051984353066ca82076f3228525b	speedball-2100	usa-3a926c38	Speedball 2100			
+a74aa92ac85e2935a745a2f8da468d6ebc8787c0	spice-world	usa-a74aa92a	Spice World			
+b8ecfb2d9fa5475afc6d7a8c03f59c3b9b520aac	spider-man	usa-b8ecfb2d	Spider-Man			
+c91a46c2145b2eeb76dee10f02489a1a9f0b3408	spider-man-2-enter-electro	usa-c91a46c2	Spider-Man 2 - Enter - Electro			
+a834e259ff71f91c9fdd854c98284ef2acbd2a12	spider-man-2-enter-electro	usa-rev-1-a834e259	Spider-Man 2 - Enter - Electro			
+d8f53d4f0bc16c8822606e3c88b0ae659692c1ae	spider-the-video-game	usa-d8f53d4f	Spider - The Video Game			
+282d1e25b3cac075de48db0a863fca1cd175fa1d	spin-jam	usa-282d1e25	Spin Jam			
+6faebc33f6e415e4305a5c4ecfd55829e787e66a	sports-car-gt	usa-6faebc33	Sports Car GT			
+b767aeaa755e36685435e4ca85c52e25476e4071	sports-superbike-2	usa-b767aeaa	Sports Superbike 2			
+0f170c24364a1639b9c1a49b723efae36e91c99f	spot-goes-to-hollywood	usa-0f170c24	Spot Goes to Hollywood			
+b6fb8abb65915be9ff040fc7b2a588caf73386bb	spyro-2-riptos-rage	usa-b6fb8abb	Spyro 2 - Ripto's Rage!			
+3926b7f16e94c709cf4313aa42a6727f604d8637	spyro-2-riptos-rage-crash-team-racing	usa-3926b7f1	Spyro 2 - Ripto's Rage! + Crash Team Racing			
+80e3f5f3ec7cca385926930891869d8461765b17	spyro-the-dragon	usa-80e3f5f3	Spyro the Dragon			
+bada0e34c827ec3f78742e0c7d5f3fabf9d686d0	spyro-year-of-the-dragon	usa-bada0e34	Spyro - Year of the Dragon			
+3fad4039375e93c82e00b279ccae46a77bd59d1b	spyro-year-of-the-dragon	usa-rev-1-3fad4039	Spyro - Year of the Dragon			
+3316e861788817a90629d373ec871c7d9a83502e	star-fighter	usa-3316e861	Star Fighter			
+920f7c5377f24577faec99c161e67092d0724c48	star-gladiator-episode-i-final-crusade	usa-920f7c53	Star Gladiator - Episode I - Final Crusade			
+0d1caf6d6488b4edda9d13e4e03e77855e8eaf58	star-ocean-the-second-story	usa-disc-1-0d1caf6d	Star Ocean - The Second Story			
+f0c9cdb087b69c9c878f5d3806c49292972c8442	star-ocean-the-second-story	usa-disc-2-f0c9cdb0	Star Ocean - The Second Story			
+1109dfc30ee7521eb04e13375eb0a77343fd6714	star-sweep	usa-1109dfc3	Star Sweep			
+ca64c272eef6710aa96e85b4187b48aee694821b	star-trek-invasion	usa-ca64c272	Star Trek - Invasion			
+e3809ebf6e56ada09348df8a6e42aaafdfc16932	star-wars-dark-forces	usa-e3809ebf	Star Wars - Dark Forces			
+bd1d3023ae8fb497084bcc542a2546c6c5c6d436	star-wars-demolition	usa-bd1d3023	Star Wars - Demolition			
+59233248a09f1baeffed9fc5b881c0d4dd0ec0ab	star-wars-episode-i-jedi-power-battles	usa-59233248	Star Wars - Episode I - Jedi Power Battles			
+a0a59a37c958e5d93a618d8606ebdfaa758e480e	star-wars-episode-i-the-phantom-menace	usa-a0a59a37	Star Wars - Episode I - The Phantom Menace			
+3c762b7ad1c1052da0195f84cb4b0a87e2c5cda4	star-wars-episode-i-the-phantom-menace	usa-rev-1-3c762b7a	Star Wars - Episode I - The Phantom Menace			
+45456142702ff57dd29a17bda758e63ee0c8726b	star-wars-masters-of-teras-kasi	usa-45456142	Star Wars - Masters of Teras Kasi			
+1f7df0de727aee12d322767bd57acfd52384420b	star-wars-rebel-assault-ii-the-hidden-empire	usa-disc-1-1f7df0de	Star Wars - Rebel Assault II - The Hidden Empire			
+edf4ca93b7cbdb44be8c0a93c230a402ec6a093a	star-wars-rebel-assault-ii-the-hidden-empire	usa-disc-2-edf4ca93	Star Wars - Rebel Assault II - The Hidden Empire			
+fbc504caa9519fa13657f9a241320c0033f7810b	starblade-alpha	usa-fbc504ca	Starblade Alpha			
+119890984a84409bea93a179f1b56d86ee1cefdb	starfighter-sanvein	usa-11989098	Starfighter Sanvein			
+d3d5cbf3ba93530bf6d891ceda8292c26cde04c2	starwinder-the-ultimate-space-race	usa-d3d5cbf3	Starwinder - The Ultimate Space Race			
+0dea0bf0e3f5c97d89fcc9a91eebb1d824f1d025	steel-harbinger	usa-0dea0bf0	Steel Harbinger			
+60808f0134e119c350d1be7c10142dfc2b0607cc	steel-reign	usa-60808f01	Steel Reign			
+fd2659b8dc672862c332fdcddb2ed780341ee682	story-lane-theater-1	usa-fd2659b8	Story Lane Theater 1			
+d0f55262e562756f0b19fa06976b3e1980f349c6	story-lane-theater-2	usa-d0f55262	Story Lane Theater 2			
+7d49c16303fdcb56a20f7bfaa72a5e0e71f033ff	story-lane-theater-3	usa-7d49c163	Story Lane Theater 3			
+0d169124bafecb6c3e37029888377d0e78cd9c98	story-lane-theater-4	usa-0d169124	Story Lane Theater 4			
+5ab9a7d5bce3fbbeee1da1f5c48fb3ebe9656ae9	story-lane-theater-5	usa-5ab9a7d5	Story Lane Theater 5			
+8c417c3aa3fcdc89566f2fca13f7be4131cf070a	str-at-e-s-1-match-a-batch	usa-8c417c3a	Str.at.e.s. 1 - Match-A-Batch			
+406f9f7c9ab229aa926daf55700bf1157e1e69b2	str-at-e-s-2-matchamania	usa-406f9f7c	Str.at.e.s. 2 - Matchamania!			
+66c279f553680630f6a8677e4a76b86e5206583e	str-at-e-s-3-title-this-title-that	usa-66c279f5	Str.at.e.s. 3 - Title This! Title That!			
+3534e0fafbda3b727eb073a73c7fea2b990e729e	str-at-e-s-4-titlerama	usa-3534e0fa	Str.at.e.s. 4 - Titlerama!			
+2b9f86c96cdd34d794f0243697b86ef656e6edbd	str-at-e-s-5-parallel-lives	usa-2b9f86c9	Str.at.e.s. 5 - Parallel Lives!			
+8c180960154ea8384c45ee7643bb4a797319e8fb	str-at-e-s-6-analogy-ology	usa-8c180960	Str.at.e.s. 6 - Analogy-ology!			
+7baa2b9c6e28cafda45aec3e3caee29f2fe21610	str-at-e-s-7-riddle-roundup	usa-7baa2b9c	Str.at.e.s. 7 - Riddle Roundup!			
+86028f17ce2f91921e56692389ba5dd42149b246	str-at-e-s-8-riddle-wrangler	usa-86028f17	Str.at.e.s. 8 - Riddle Wrangler!			
+4daaa23976fbb3c2c7f8e78b19ebf84651dc8479	streak-hoverboard-racing	usa-4daaa239	Streak Hoverboard Racing			
+bbe4b2f0a3432d9d9855e1717394847fa384cff8	street-fighter-alpha-2	usa-bbe4b2f0	Street Fighter Alpha 2			
+39944a672cae57520c645eabbefb85695236bc35	street-fighter-alpha-2	usa-rev-1-39944a67	Street Fighter Alpha 2			
+9c5a64114128fac26f7159da0309f35ad953f19d	street-fighter-alpha-3	usa-9c5a6411	Street Fighter Alpha 3			
+7a39675f51b2b4e308992cc15009e31b8fcb2f89	street-fighter-alpha-warriors-dreams	usa-7a39675f	Street Fighter Alpha - Warriors' Dreams			
+7b33d54088e7bc21d1f806b2b1240b8e3fb3eabf	street-fighter-collection	usa-disc-1-7b33d540	Street Fighter Collection			
+b12e81cdce3f4e38868ee8cd350185b0356fa69d	street-fighter-collection	usa-disc-1-rev-1-b12e81cd	Street Fighter Collection			
+43f4847c3c66ba30a8dedb110a1238bdaa9e86f1	street-fighter-collection	usa-disc-2-43f4847c	Street Fighter Collection			
+26a51e2616dbf97007c1dea8659cd579564d7f47	street-fighter-collection	usa-disc-2-rev-1-26a51e26	Street Fighter Collection			
+cf696c2bcf7bad66a006d69b2dfef993126f12f7	street-fighter-collection-2	usa-cf696c2b	Street Fighter Collection 2			
+dc09e6b55809a0d054322e405b24e915aad6e8a0	street-fighter-ex-plus-alpha	usa-dc09e6b5	Street Fighter EX Plus Alpha			
+b119499b1caef6152ddcd6025c35f26633c7d11b	street-fighter-ex2-plus	usa-b119499b	Street Fighter EX2 Plus			
+7011bab1db2655f2082efe687e01322681a7f26d	street-fighter-the-movie	usa-7011bab1	Street Fighter - The Movie			
+aaa4dcf8e359f97599255c79eabdc27a69884772	street-racer	usa-aaa4dcf8	Street Racer			
+2481180ab13ba22bd952f43cbab77e1eb6043864	street-racquetball	usa-2481180a	Street Racquetball			
+27692463fdd706976441594854fd928390099488	street-sk8er	usa-27692463	Street Sk8er			
+5393ac07c7c42503be0c1c2ff3c95a61e38a57cc	street-sk8er-2	usa-5393ac07	Street Sk8er 2			
+5e97c99da03a5d0708e167e899281eade911d602	strider	usa-5e97c99d	Strider			
+99f1f39d1fa5cfc49c847ccf4c3c6486d6b77603	strider-2	usa-99f1f39d	Strider 2			
+0271a508219c07c38a3a5aed5c9297aabd624fb5	strike-point	usa-0271a508	Strike Point			
+fe0eb7b26b54f697633466fc8f98842f53d46d38	striker-96	usa-fe0eb7b2	Striker 96			
+2eb1950522a6228cfbae3c364bc17d219f42d2b7	striker-pro-2000	usa-2eb19505	Striker Pro 2000			
+f9ed5812655bbbffb822797c1c59cf0cf718cddd	strikers-1945	usa-f9ed5812	Strikers 1945			
+6be13fa10a41ec580619c287e06fd32a87576c3f	stuart-little-2	usa-6be13fa1	Stuart Little 2			
+d21340f7a54dec94df05ef67940d8362b66ba990	suikoden	usa-d21340f7	Suikoden			
+4bb149ce07273fc2d5574f4b0f586c576c45fc8a	suikoden	usa-rev-1-4bb149ce	Suikoden			
+49a218d46660993ae7c8701849352503eb1864c4	suikoden-ii	usa-49a218d4	Suikoden II			
+4469808e63de227ea9e41aabeaeb855e66069ea8	super-bubble-pop	usa-4469808e	Super Bubble Pop			
+9670c2ab14136f44cf0333de97eb948a9f552ac8	super-puzzle-fighter-ii-turbo	usa-9670c2ab	Super Puzzle Fighter II Turbo			
+3da0b556c074adc3aaf50aad2cbd3cec75308250	super-shot-soccer	usa-3da0b556	Super Shot Soccer			
+29ab9927e882231d23b87268bebdd119f8583451	supercross-circuit	usa-29ab9927	SuperCross Circuit			
+a2e6872e20a3e67510b56f5288beeb682fed2a02	superstar-dance-club-1-hits	usa-a2e6872e	Superstar Dance Club - 1 Hits!!!			
+72c15daa4dcc3a68f1330d7eefedafeb73ab36f5	surf-riders	usa-72c15daa	Surf Riders			
+e44607ecb0a20b09abddbaa9c6f5f5b15578186c	swagman	usa-e44607ec	Swagman			
+9f43df6a3f95dfd6736082f018f7ca4b8f541933	sydney-2000	usa-9f43df6a	Sydney 2000			
+c163541951640895e204cb42b18d94aaf7646da6	syndicate-wars	usa-c1635419	Syndicate Wars			
+cd96b880cc3420c601f47e315aca2478ea788424	syphon-filter	usa-cd96b880	Syphon Filter			
+e60f64a523d835e9dd1efb0836d74bc83fff4e6c	syphon-filter	usa-rev-1-e60f64a5	Syphon Filter			
+4f2640fa18131210dbeb737f316be4a870c0b10e	syphon-filter-2	usa-disc-1-4f2640fa	Syphon Filter 2			
+398615d2534f906d2aae1739d4ba13e25915a5bd	syphon-filter-2	usa-disc-2-398615d2	Syphon Filter 2			
+92f01ef87f2d4d0aa2c2a43d345e45bd949f155a	syphon-filter-3	usa-92f01ef8	Syphon Filter 3			
+63aeaf124169f157aaff29b726a6c67efba2273c	t-r-a-g-mission-of-mercy	usa-63aeaf12	T.R.A.G. - Mission of Mercy			
+93d8253072386187bf003d60a4f5633ac6a3e4b0	tactics-ogre	usa-93d82530	Tactics Ogre			
+7a6a40102d2dbe241bf4dbd25657be46eb156c1b	tai-fu-wrath-of-the-tiger	usa-7a6a4010	T'ai Fu - Wrath of the Tiger			
+34516785a91f24b3a51feb7dc63ba69204e92261	tail-concerto	usa-34516785	Tail Concerto			
+613f05889677028ee9660765447526ecb1d62f0f	tail-of-the-sun	usa-613f0588	Tail of the Sun			
+1a1e4705c18ca655514ce6ca83c023b2b5456000	tales-of-destiny	usa-1a1e4705	Tales of Destiny			
+05cdd559733039ecbf2c7554500d44521a64e31d	tales-of-destiny-ii	usa-disc-1-05cdd559	Tales of Destiny II			
+05ffdf98add8e55eaa483e88edcfd47779fc7c30	tales-of-destiny-ii	usa-disc-2-05ffdf98	Tales of Destiny II			
+afa637ede3e4002de1f219b40e9eed05081c8330	tales-of-destiny-ii	usa-disc-3-afa637ed	Tales of Destiny II			
+3b1b5f853fc6fd94d1f3c0f2da41ebc0ff78feef	tall-infinity	usa-3b1b5f85	Tall - Infinity			
+4233eab65678c9c365e5fdf9a09f9f01d55270af	team-buddies	usa-4233eab6	Team Buddies			
+a5ef1df148b86d19c7d85c22081b29221f714587	team-losi-rc-racer	usa-a5ef1df1	Team Losi RC Racer			
+b0ab3e6200318aae61cb3f452188c8eedb6c2833	tecmo-stackers	usa-b0ab3e62	Tecmo Stackers			
+36885974c3155a62eadf9f766dec0afe154bc8a2	tecmo-super-bowl	usa-36885974	Tecmo Super Bowl			
+89a349e33a288e10a9fb5d2fe118320ddee0bbe5	tecmo-world-golf-japan	usa-89a349e3	Tecmo World Golf - Japan			
+7dc8d20c3177fe9cedcfd8f9403f8f39f2e310da	tecmos-deception-invitation-to-darkness	usa-7dc8d20c	Tecmo's Deception - Invitation to Darkness			
+2920f2780c33aed5f02be6cb0e7c32de75cd8cfb	tekken	usa-2920f278	Tekken			
+a6b296690e1aef5483e9f689ab1c7362e7a76bce	tekken-2	usa-a6b29669	Tekken 2			
+adbec302b21c13e8042bd66164cb5bea9c333171	tekken-2	usa-rev-1-adbec302	Tekken 2			
+71d375a7005a6cf85c0cacbce11343cb73571006	tekken-3	usa-71d375a7	Tekken 3			
+11b9856ee3a3ef19fbe0067dd0338517aeef15b5	tempest-x3	usa-11b9856e	Tempest X3			
+dccc3ee3ac5fe42fdb364fcb2a9688451dd430f0	ten-pin-alley	usa-dccc3ee3	Ten Pin Alley			
+9f2863c27a36804514d70f2b492cd35748589034	tenchu-2-birth-of-the-stealth-assassins	usa-9f2863c2	Tenchu 2 - Birth of the Stealth Assassins			
+61362d5b69dc2ea249df0d7770cd7b0167354a6a	tenchu-stealth-assassins	usa-61362d5b	Tenchu - Stealth Assassins			
+499146dec5a721449bb7a554b56f0dba9d6c9c86	tenchu-stealth-assassins	usa-rev-1-499146de	Tenchu - Stealth Assassins			
+baebe5763bfc35f02b15c457f5e4be5466a17b95	tennis	usa-baebe576	Tennis			
+0e2f42b53398dc58996611e084ebcf600db5d55a	tennis-arena	usa-0e2f42b5	Tennis Arena			
+c1741f1f5390c51e709e379fbb86ffc616856aa2	terry-pratchetts-discworld	usa-c1741f1f	Terry Pratchett's Discworld			
+6b97a9db2283b6f4432d6e3f98ac28f9d054f6cb	test-drive-4	usa-6b97a9db	Test Drive 4			
+b37eb3dd6f8a2d3416208f32580cd6bfb5b06071	test-drive-5	usa-b37eb3dd	Test Drive 5			
+7cc0f12e56642ce633d747f86114ae93942728b8	test-drive-6	usa-7cc0f12e	Test Drive 6			
+43c45e2cefdc34d48785c7d80950693ca46f38cc	test-drive-le-mans	usa-43c45e2c	Test Drive Le Mans			
+f09566e1fe85e8a6a1d7d0028e1a05040ed5c39d	test-drive-off-road	usa-f09566e1	Test Drive Off-Road			
+643ce211384a97ad726bbae7d52655615bd23db8	test-drive-off-road-2	usa-643ce211	Test Drive Off-Road 2			
+b246c2f692232615a624ab2753c17a27086e69fd	test-drive-off-road-3	usa-b246c2f6	Test Drive Off-Road 3			
+9eb161fab5a5e8cb09087df0b01db7d4a9b87073	tetris-plus	usa-9eb161fa	Tetris Plus			
+8813085d72b996b415f693ee762f77fb576c8766	the-adventures-of-lomax	usa-8813085d	The Adventures of Lomax			
+53a3626a8ab584ff0424f881d78448903537aa45	the-amazing-virtual-sea-monkeys	usa-53a3626a	The Amazing Virtual Sea-Monkeys			
+f7240f524801f2a15bb041b3e62a4c572e7de38f	the-bombing-islands	usa-f7240f52	The Bombing Islands			
+8fe486a66386c59509b5a1392570c273c68a4218	the-cat-in-the-hat	usa-8fe486a6	The Cat in the Hat			
+d2805e6a96d0e89ecfa29c84b4a6cd108c1628c5	the-chessmaster-3-d	usa-d2805e6a	The Chessmaster 3-D			
+52d594ddc9c0df18c6ac767440b73bc8c8a9a5e0	the-city-of-lost-children	usa-52d594dd	The City of Lost Children			
+afa334e26a096d5a93d1385e7ab3297314e1f51e	the-crow-city-of-angels	usa-afa334e2	The Crow - City of Angels			
+67693f5134f34b270df8c969b11d7f43711c41e3	the-divide-enemies-within	usa-67693f51	The Divide - Enemies Within			
+04907533b63bd6e78e7aabeb24994f65138ee8a1	the-dukes-of-hazzard-ii-daisy-dukes-it-out	usa-04907533	The Dukes of Hazzard II - Daisy Dukes It Out			
+c95d7c51893b242bf2b018b60f392835a62edbf4	the-dukes-of-hazzard-racing-for-home	usa-c95d7c51	The Dukes of Hazzard - Racing for Home			
+c728e5fba0d19319c90c9086525a2625c71aa26a	the-fifth-element	usa-c728e5fb	The Fifth Element			
+926f61afd6b7b86758e6ad64209e70f5845a8b6f	the-final-round	usa-926f61af	The Final Round			
+cc4e04699a3eb844333904faa1027691785adbcd	the-flintstones-bedrock-bowling	usa-cc4e0469	The Flintstones - Bedrock Bowling			
+10b494775f25283be9dce46db797561f61f74a3b	the-game-of-life	usa-10b49477	The Game of Life			
+fbc776a28fb18443679b669f4e9bcdf4fe241496	the-granstream-saga	usa-fbc776a2	The Granstream Saga			
+a4241e662d00b99dd82af573cef69ae2bdd5e18d	the-grinch	usa-a4241e66	The Grinch			
+cb0ed3f81a266fe11b8c48411650d05ccc752eec	the-hive	usa-disc-1-cb0ed3f8	The Hive			
+905ee36862c4d9f460949ae953adc95f09c40832	the-hive	usa-disc-2-905ee368	The Hive			
+79c70fbea65ebaafa296f29ee416703739dfce09	the-incredible-hulk-the-pantheon-saga	usa-79c70fbe	The Incredible Hulk - The Pantheon Saga			
+36d314fdcb888e5f5ac5b5b77683f61303eb268e	the-italian-job	usa-36d314fd	The Italian Job			
+71a5955a099198cece1be6a51f4cd636a766c586	the-king-of-fighters-95	usa-71a5955a	The King of Fighters '95			
+995f6af5507e9d0f34dc8c23e38ac5f15404b631	the-king-of-fighters-99	usa-995f6af5	The King of Fighters '99			
+72ba47556ecd6e324edd9fb345ec34c4e4cd8d08	the-land-before-time-big-water-adventure	usa-72ba4755	The Land Before Time - Big Water Adventure			
+0c9220a872e9286d7eb92be4c050f0f0abe62853	the-land-before-time-great-valley-racing-adventure	usa-0c9220a8	The Land Before Time - Great Valley Racing Adventure			
+7a1217ea948c3476018d7961791423c8d9f9e900	the-land-before-time-return-to-the-great-valley	usa-7a1217ea	The Land Before Time - Return to the Great Valley			
+8bfe26850614486df91ad8dfb21ff2dbc402a305	the-legend-of-dragoon	usa-disc-1-8bfe2685	The Legend of Dragoon			
+0d613e071c1e88f367ef403626a5c1e09776bd4a	the-legend-of-dragoon	usa-disc-2-0d613e07	The Legend of Dragoon			
+9c059fd1c9e3ad1c465bc121b561fbdabae8b81c	the-legend-of-dragoon	usa-disc-3-9c059fd1	The Legend of Dragoon			
+8317fb1e14a9f3f8e3882a3f1cd7e20d6a8398d2	the-legend-of-dragoon	usa-disc-4-8317fb1e	The Legend of Dragoon			
+1582a08b4cd1c3b72c8073dd3ea18159787c2a11	the-lost-world-jurassic-park	usa-1582a08b	The Lost World - Jurassic Park			
+686978805a883eb1a469298f4fd3c3376e9b5b70	the-lost-world-jurassic-park-special-edition	usa-68697880	The Lost World - Jurassic Park - Special Edition			
+b155482d91c6ae7b6bf59583b8277b1f73182c18	the-misadventures-of-tron-bonne	usa-b155482d	The Misadventures of Tron Bonne			
+b1b49408e1b9a4f498b8d23eede85bb07a75b3d8	the-mummy	usa-b1b49408	The Mummy			
+079952a0e08dbadca4e8d8b0e0f087be7d858cd2	the-next-tetris	usa-079952a0	The Next Tetris			
+8d35730e421711cecafd7d6bbdf16ddb62a2fb5f	the-powerpuff-girls-chemical-x-traction	usa-8d35730e	The Powerpuff Girls - Chemical X-Traction			
+a5d637ba0f09f5d87bf2b127d03c0d7f785baaa6	the-raiden-project	usa-a5d637ba	The Raiden Project			
+fcd09205b8f2137a9e77f62c45a7c06755d2d26c	the-secret-of-googol-1a-reshaping-googol-the-submarine	usa-fcd09205	The Secret of Googol 1a - Reshaping Googol - The Submarine			
+1e0ac867c7330201ce60f6311a9a0f1d8ada8cdf	the-secret-of-googol-1b-reshaping-googol-the-tower	usa-1e0ac867	The Secret of Googol 1b - Reshaping Googol - The Tower			
+10385bda83d1d7ad524a675bf9c51fce32eaa40f	the-secret-of-googol-2a-reshaping-googol-the-castle	usa-10385bda	The Secret of Googol 2a - Reshaping Googol - The Castle			
+05869bfb721faceada16d49f7eb6841fc3b48ec3	the-secret-of-googol-2b-reshaping-googol-under-the-ocean	usa-05869bfb	The Secret of Googol 2b - Reshaping Googol - Under the Ocean			
+30977e8b4b238323d7afa2ad94130b1ca6c95d22	the-secret-of-googol-3-the-googol-counting-fair-midways	usa-30977e8b	The Secret of Googol 3 - The Googol Counting Fair - Midways			
+17c93c3b1ce898a9ed9389840538791a94b2eacf	the-secret-of-googol-4-the-googol-counting-fair-corral-and-fun-h	usa-17c93c3b	The Secret of Googol 4 - The Googol Counting Fair - Corral & Fun House			
+7f64f634f507f6d0bc7b9abfd66fbce24dbb89a8	the-secret-of-googol-5-googolfest-party-isle-and-toy-isle	usa-7f64f634	The Secret of Googol 5 - Googolfest - Party Isle & Toy Isle			
+56cbe8a90a266c70c3301ef6bab447be367f7973	the-secret-of-googol-6-googolfest-arcade-isle-and-moon-feast-isl	usa-56cbe8a9	The Secret of Googol 6 - Googolfest - Arcade Isle & Moon Feast Isle			
+7ae54a8e727c273b04a5a253e8ed6002a5e004fe	the-secret-of-googol-7-eggs-all-around-egg-trek-and-balloon-picn	usa-7ae54a8e	The Secret of Googol 7 - Eggs All Around - Egg Trek & Balloon Picnic			
+fdfe402e789518edbfabc1972db1e650681eca6f	the-secret-of-googol-8-googol-gulch-general-store-and-math-arcad	usa-fdfe402e	The Secret of Googol 8 - Googol Gulch - General Store & Math Arcade			
+95bf50351235e0e0c6852e2f371d3396848d607a	the-simpsons-wrestling	usa-95bf5035	The Simpsons Wrestling			
+a262e0fe819ac8dff981b25bcb869b9bfacdd145	the-smurfs	usa-a262e0fe	The Smurfs			
+0d7aa2cf2d837ee8db310a1fc558bb7e8e8c9560	the-three-decoders-1-riddle-of-the-ring	usa-0d7aa2cf	The Three Decoders 1 - Riddle of the Ring			
+0a43548cfdcb5d9c295b68c4569cbe909f7f59c5	the-three-decoders-2-key-to-the-carousel	usa-0a43548c	The Three Decoders 2 - Key to the Carousel			
+37d615b6982cb4192be0596b25659fb94f8a192f	the-three-stooges	usa-37d615b6	The Three Stooges			
+e5ad5c3892bc6950e878d7bc1d68de1f5d2eab05	the-unholy-war	usa-e5ad5c38	The Unholy War			
+05ce058106863e901a5bd4e917aa3f5b512807c3	the-weakest-link	usa-05ce0581	The Weakest Link			
+69928d004ecb174bd25757f5413ccf3205679e5d	the-weakest-link	usa-rev-1-69928d00	The Weakest Link			
+fb430f5e961b4aa709ddb971179b5e239770bd8d	the-wild-thornberrys-animal-adventures	usa-fb430f5e	The Wild Thornberrys - Animal Adventures			
+17beb3398a9698e44bce37db4ccae0791dd121a8	the-x-files	usa-disc-1-17beb339	The X-Files			
+4a871fb3371d6a0be6ef115588fa58b16606c050	the-x-files	usa-disc-2-4a871fb3	The X-Files			
+d8b3a6fc5d5e01c080de6d0a39de6a20bfe0e80c	the-x-files	usa-disc-3-d8b3a6fc	The X-Files			
+f39d6a65ae457559ee26c53596f991fc45884644	the-x-files	usa-disc-4-f39d6a65	The X-Files			
+3ad70b0912f123fb19d2b2078507e4c6d3442fa8	theme-hospital	usa-3ad70b09	Theme Hospital			
+6c2aadcef88e2729a69a76266de44891d13cb4be	theme-park	usa-6c2aadce	Theme Park			
+5c8522fbc0c1821726a8e47a6ea31434f179fa86	thousand-arms	usa-disc-1-5c8522fb	Thousand Arms			
+7707ca37073bcc0795ebfe2b38d30214dfe6061d	thousand-arms	usa-disc-2-7707ca37	Thousand Arms			
+2013226b239e8cd5708b8417c95ff51ced6239fc	thrasher-skate-and-destroy	usa-2013226b	Thrasher - Skate and Destroy			
+fbb90037554e99ab90339f55dcba9d2390465b2d	threads-of-fate	usa-fbb90037	Threads of Fate			
+7a6b2c153ab2e4ca5f10e8741a0080e7bd23abb8	thunder-force-v-perfect-system	usa-7a6b2c15	Thunder Force V - Perfect System			
+92c1faaa2130196769a88abcd530728a8cf39a48	thunder-truck-rally	usa-92c1faaa	Thunder Truck Rally			
+fe0a16ab0a0938dd94131671a87245add0fd1e6a	thunderstrike-2	usa-fe0a16ab	Thunderstrike 2			
+149663ec63a554941be63b86a677ce9ffe4ca757	tiger-woods-99-pga-tour-golf	usa-149663ec	Tiger Woods 99 PGA Tour Golf			
+124256e27eb1db2080665a34b919567f78fc5ebf	tiger-woods-99-pga-tour-golf	usa-rev-1-124256e2	Tiger Woods 99 PGA Tour Golf			
+0cef4e426d68abe7d2381fc7c145eab953b5e318	tiger-woods-pga-tour-2000	usa-0cef4e42	Tiger Woods PGA Tour 2000			
+25a2c35d1c7797adca73d06c36d6d49eb22cee77	tiger-woods-pga-tour-golf	usa-25a2c35d	Tiger Woods PGA Tour Golf			
+413785754b54496ff0100f0191a5080f03c4a80a	tigershark	usa-41378575	Tigershark			
+6f771e31890e8e5a17eed1b25ba9c148457605b6	time-commando	usa-6f771e31	Time Commando			
+806bc1390d7c02dcd028c897d2e9f8513d9f7d69	time-crisis	usa-806bc139	Time Crisis			
+71ff99c3d159118abf0367148dcb66e14bd4cbd3	time-crisis-project-titan	usa-71ff99c3	Time Crisis - Project Titan			
+e811d87a19d47c22e7dd65e8d56a7c982a454499	timeless-jade-trade	usa-e811d87a	Timeless Jade Trade			
+ef5a6e427d3c9e6f7cf18d51968861f579f6eba2	timeless-math-1-maya-search-and-rescue	usa-ef5a6e42	Timeless Math 1 - Maya, Search and Rescue			
+f84f9a5a5827112e56d525246cbf04e640f1733d	timeless-math-2-maya-observatory	usa-f84f9a5a	Timeless Math 2 - Maya, Observatory			
+7bdfe3e40a204caab4dd85bdd4144e8bd45582d4	timeless-math-3-maya-king-jaguars-village	usa-7bdfe3e4	Timeless Math 3 - Maya, King Jaguar's Village			
+8903d87216b235d9418b2f1b2f3dccbb764cee44	timeless-math-4-lunar-base	usa-8903d872	Timeless Math 4 - Lunar Base			
+27d6bc38259653927bb79d4b8705e0c44bf810dd	timeless-math-5-space-flight-rescue	usa-27d6bc38	Timeless Math 5 - Space Flight Rescue			
+8ee28c217af9ca6b27279c9c44df1a7d726cc4a7	timeless-math-6-brainswarm	usa-8ee28c21	Timeless Math 6 - Brainswarm			
+af36105b0626c2c38820f2d3cc0c85d5404021ec	timeless-math-7-rover-recovery	usa-af36105b	Timeless Math 7 - Rover Recovery			
+91a0c234c32965ecdb8e74a91c095e5246c65831	tiny-tank	usa-91a0c234	Tiny Tank			
+c77545aca7e1ec063c16675b324b6f30284db0f5	tiny-toon-adventures-pluckys-big-adventure	usa-c77545ac	Tiny Toon Adventures - Plucky's Big Adventure			
+51dad3af9e449b88a0fa7e9a11a0025107d5118e	tiny-toon-adventures-the-great-beanstalk	usa-51dad3af	Tiny Toon Adventures - The Great Beanstalk			
+6c2f781fca36c0e23e1a5f5a34de6480861e161f	tiny-toon-adventures-toonenstein-dare-to-scare	usa-6c2f781f	Tiny Toon Adventures - Toonenstein - Dare to Scare!			
+ee2b7052ab6965e86d2e24a95679110e2266453d	tnn-motor-sports-hardcore-4x4	usa-ee2b7052	TNN Motor Sports HardCore 4X4			
+d6b3d3e9bf1b4ca9962fb2b5f5a780673984e9eb	tnn-motorsports-hardcore-tr	usa-d6b3d3e9	TNN Motorsports HardCore TR			
+216df48df114beff0ebcf6ae90a207911703f258	tobal-no-1	usa-216df48d	Tobal No. 1			
+70da97729f9276fbef07a908a5bc7ed7ab26c70a	toca-2-touring-car-challenge	usa-70da9772	TOCA 2 - Touring Car Challenge			
+b8cd4b03c12fc00514155cc1c932207f999f5eed	toca-championship-racing	usa-b8cd4b03	TOCA Championship Racing			
+f4da63170874aecbffbecc5a1883ee4dddc82c86	tokyo-highway-battle	usa-f4da6317	Tokyo Highway Battle			
+65a0353f7f103bed4897b4ff1a34e600aef4a788	tom-and-jerry-in-house-trap	usa-65a0353f	Tom and Jerry in House Trap			
+57478dd7576967191cfe1379f59cd7a3f47efda8	tom-clancys-rainbow-six	usa-57478dd7	Tom Clancy's Rainbow Six			
+da6e53b1d53b4683b93d71e4a2c237967f2e5d42	tom-clancys-rainbow-six-lone-wolf	usa-da6e53b1	Tom Clancy's Rainbow Six - Lone Wolf			
+9b25c5ff0700f81ff2dd62d99422098a5b1fb01f	tom-clancys-rainbow-six-rogue-spear	usa-9b25c5ff	Tom Clancy's Rainbow Six - Rogue Spear			
+2b9be21803f5ee644cbbfbd56418586839437bf3	tomb-raider	usa-2b9be218	Tomb Raider			
+b0950610372319b40d811c47b81bc425645087c2	tomb-raider	usa-rev-1-b0950610	Tomb Raider			
+d7bd43bf002621a1392a836b800ff15c2a5da4e1	tomb-raider	usa-rev-2-d7bd43bf	Tomb Raider			
+b68a57cd2d60f9d5a5784b25c36075367669ad8b	tomb-raider	usa-rev-3-b68a57cd	Tomb Raider			
+3709372595e658659595bc3f666505973bbfa28e	tomb-raider	usa-rev-4-37093725	Tomb Raider			
+e4f7204769cbccac29723d9982c07fbd65a4e35e	tomb-raider	usa-rev-5-e4f72047	Tomb Raider			
+d6fc984910bf6e7eb2adfa57fc2d470774014515	tomb-raider	usa-rev-6-d6fc9849	Tomb Raider			
+666d5d42901b80912de5ea0508efe37c0d9d158a	tomb-raider-chronicles	usa-666d5d42	Tomb Raider Chronicles			
+6396b2427f078e494a1ff1f45dec458b73fbb733	tomb-raider-chronicles	usa-rev-1-6396b242	Tomb Raider Chronicles			
+2a8eef94e284df736d34012fe89670eb9e4a026f	tomb-raider-ii-starring-lara-croft	usa-2a8eef94	Tomb Raider II - Starring Lara Croft			
+d6dab4e906ce9c0cb73d23726030f1d42d6a996e	tomb-raider-ii-starring-lara-croft	usa-rev-1-d6dab4e9	Tomb Raider II - Starring Lara Croft			
+0d22eeb56002bd030be601ab6aa691a8639dce38	tomb-raider-ii-starring-lara-croft	usa-rev-2-0d22eeb5	Tomb Raider II - Starring Lara Croft			
+32f5f6c8f3b25add91eead2f795517caeb7dbf24	tomb-raider-ii-starring-lara-croft	usa-rev-3-32f5f6c8	Tomb Raider II - Starring Lara Croft			
+8ce73d80e654aac415d530ce3422cf5ece7cc066	tomb-raider-iii-adventures-of-lara-croft	usa-8ce73d80	Tomb Raider III - Adventures of Lara Croft			
+cdcf3a90617eb0420d4522de78590fbd117fa383	tomb-raider-iii-adventures-of-lara-croft	usa-rev-1-cdcf3a90	Tomb Raider III - Adventures of Lara Croft			
+9c866d76fae8b547f9bd69a9f38396749b4b201a	tomb-raider-iii-adventures-of-lara-croft	usa-rev-2-9c866d76	Tomb Raider III - Adventures of Lara Croft			
+9fd2e62979f63d708efdb492ceccfbca72464e6d	tomb-raider-the-last-revelation	usa-9fd2e629	Tomb Raider - The Last Revelation			
+84bf6ec248e2645fcf3f7a65c34abe9d40a5cb1a	tomb-raider-the-last-revelation	usa-rev-1-84bf6ec2	Tomb Raider - The Last Revelation			
+38d307d211e9f2729fad660ee2eb07236b005c4a	tomba	usa-38d307d2	Tomba!			
+68f59afafd12acf7ff791f9537fcb3cd02b5e053	tomba-2-the-evil-swine-return	usa-68f59afa	Tomba! 2 - The Evil Swine Return			
+8bd7c4a1d2f859657941004b6ef7858bf9b3ff0d	tonka-space-station	usa-8bd7c4a1	Tonka Space Station			
+3c58e24f315f0968cac278502e66b0d52f27da0f	tony-hawks-pro-skater	usa-3c58e24f	Tony Hawk's Pro Skater			
+a6b01851eb03fbbf9f1e8e0f5dfc788a4a52da71	tony-hawks-pro-skater-2	usa-a6b01851	Tony Hawk's Pro Skater 2			
+4de408682a795d1b624aa0aee1cdfa0dcba7cb2d	tony-hawks-pro-skater-3	usa-4de40868	Tony Hawk's Pro Skater 3			
+86b05d06c12ec9c55e2937cbcc5d6910d3209e5a	tony-hawks-pro-skater-4	usa-86b05d06	Tony Hawk's Pro Skater 4			
+4fc8c5ce167389017840084a459b8412f18893d6	top-gun-fire-at-will	usa-4fc8c5ce	Top Gun - Fire at Will!			
+76fe0755af6ccde8125dcddfee74c517fb9d893f	top-shop	usa-76fe0755	Top Shop			
+e29a85d58679d0825c3fd3ee75692e67023bb882	total-eclipse-turbo	usa-e29a85d5	Total Eclipse Turbo			
+aa796b6e3b247474d53943a6e1b58d79e2b7211f	transformers-beast-wars-transmetals	usa-aa796b6e	Transformers - Beast Wars Transmetals			
+b97f11dd5d4e2121d51904e4a60c0d52933c27e4	trap-gunner	usa-b97f11dd	Trap Gunner			
+a0f693f035744ce21669318b79bfc3461b451521	treasures-of-the-deep	usa-a0f693f0	Treasures of the Deep			
+95f59471c9b32662ea8e756a5e21ed728ed3237e	trickn-snowboarder	usa-95f59471	Trick'n Snowboarder			
+56b919b3f08de9d538a035b129ec8b82f33e9224	triple-play-2000	usa-56b919b3	Triple Play 2000			
+a74df64c3f8ec1c692fc098a5c2fe2f7feb74fd9	triple-play-2001	usa-a74df64c	Triple Play 2001			
+de374542b976657355bc84b7d4c9e179e5a324f2	triple-play-97	usa-de374542	Triple Play 97			
+27795fbec5d77f8318becddd51c60a6547794858	triple-play-98	usa-27795fbe	Triple Play 98			
+e576a977373f4a50f4f283625502e89401f8bf3f	triple-play-99	usa-e576a977	Triple Play 99			
+abc8989da366d239d8f93c64ac595ea234754dc8	triple-play-baseball	usa-abc8989d	Triple Play Baseball			
+bca2f03924e5f1550470da416bb26fa50b7e3247	true-pinball	usa-bca2f039	True Pinball			
+d62f2dc10b111e58d8b35bd349a269f2b34db22a	tunnel-b1	usa-d62f2dc1	Tunnel B1			
+5eb5a415439b7813840fd7921682873f2acec9f1	turbo-prop-racing	usa-5eb5a415	Turbo Prop Racing			
+0dbc296b858402deee3e710653718b7fead57e89	turnabout	usa-0dbc296b	Turnabout			
+e706b130e4d86351ad3e54da9d079e84106556e9	twisted-metal	usa-e706b130	Twisted Metal			
+a2f0cce11932091d5820f2bac48f59275e8152f6	twisted-metal-2	usa-a2f0cce1	Twisted Metal 2			
+504b1ded111a7c8bc0a134fb53a8a8fa8edcaeb2	twisted-metal-4	usa-504b1ded	Twisted Metal 4			
+2359d8bf31cffa8405247f200b1275d576fe3d77	twisted-metal-4	usa-rev-1-2359d8bf	Twisted Metal 4			
+b90ffe0e50990a6290acf7e985231ac1cbee5981	twisted-metal-iii	usa-b90ffe0e	Twisted Metal III			
+c801de7d1975c9aa656e69edcd2847cf7d9f22c8	twisted-metal-small-brawl	usa-c801de7d	Twisted Metal - Small Brawl			
+00666486936e6c974ca6096c236c2da35698c9af	tyco-r-c-assault-with-a-battery	usa-00666486	Tyco R-C - Assault with a Battery			
+bbb8028ff2b3fffcd05f473f018619f16286a695	ultimate-8-ball	usa-bbb8028f	Ultimate 8 Ball			
+85c89c918ed730c486c5653c41898592205c2353	ultimate-brain-games	usa-85c89c91	Ultimate Brain Games			
+e48c3362fe3182c3a418044f54e650407cc91914	ultimate-fighting-championship	usa-e48c3362	Ultimate Fighting Championship			
+494ae85da6df9f7f23019040b19efd24e82b5f6a	um-jammer-lammy	usa-494ae85d	Um Jammer Lammy			
+3ea2a71eceafcbaee18f628863038e366bcd3872	unknown-variable-1-masque-manor	usa-3ea2a71e	Unknown Variable 1 - Masque Manor			
+e4042a70fbe74ce7ab04033f4a8ad996f1d9d2f3	unknown-variable-2-ravens-ridge	usa-e4042a70	Unknown Variable 2 - Raven's Ridge			
+e9594e698637c18a1a6bedaa0067b3d19196de16	uprising-x	usa-e9594e69	Uprising X			
+7d5e280e1249da989ddbd962b4d0cd683994fed5	urban-chaos	usa-7d5e280e	Urban Chaos			
+948f68db0001b14c5f3cb881b7f694c6681796e0	v-i-p	usa-948f68db	V.I.P.			
+42771cb005bc54c1be44263421e51af11bae8526	v-tennis	usa-42771cb0	V-Tennis			
+17cc643b19448b5d78a8ff74d8965face5915e99	vagrant-story	usa-17cc643b	Vagrant Story			
+6c6cbac3656dfb970539b5ba7f1222a1d45bcae4	valkyrie-profile	usa-disc-1-6c6cbac3	Valkyrie Profile			
+fa70d55184b884fbca8493a4318950d5459aa759	valkyrie-profile	usa-disc-2-fa70d551	Valkyrie Profile			
+e38cf0d70b598c6c676c16b08849d0ccd9cfc096	vampire-hunter-d	usa-e38cf0d7	Vampire Hunter D			
+292b81cc91c741337bdc5f71c660c0e63b6bb2b2	vanark	usa-292b81cc	Vanark			
+bc75389b9a754a8fa3f86ec247de3e83cc92fd23	vandal-hearts	usa-bc75389b	Vandal Hearts			
+21ce5861eb509f1d93c6d5473bc561061b93edaf	vandal-hearts-ii	usa-21ce5861	Vandal Hearts II			
+6b6e8b3cb66bbb0b0fc6c4c8a2d15b9a1a1ddccf	vanguard-bandits	usa-6b6e8b3c	Vanguard Bandits			
+878554b1ca0ca797537354e8ff65fb197a883edb	vanishing-point	usa-878554b1	Vanishing Point			
+3ac14ee697e43882cc1a1f44d948efb7a1ef8869	vegas-games-2000	usa-3ac14ee6	Vegas Games 2000			
+328be271f12e29329a66a23721f55c64fc533567	viewpoint	usa-328be271	Viewpoint			
+b7d77106b07f325fe404ed9a05a6d64c6935ea87	vigilante-8	usa-b7d77106	Vigilante 8			
+c4e8c3f12b7c8a444b07b277af06da17dcef4434	vigilante-8	usa-rev-1-c4e8c3f1	Vigilante 8			
+860baa0376423286f57812d97c9c569f55967e5a	vigilante-8-2nd-offense	usa-860baa03	Vigilante 8 - 2nd Offense			
+e8eaa26f79e3c2a6090b09bc531924e6957cb1f3	virtual-kasparov	usa-e8eaa26f	Virtual Kasparov			
+fbdec7395bc32a380709252d585b0c61a057c6e8	virtual-pool	usa-fbdec739	Virtual Pool			
+034972b268edb7f4112107607047e3fc8c968718	virtual-pool-3	usa-034972b2	Virtual Pool 3			
+5f0aec717818ee01bd5fdec50929bf555e8d90b3	viva-soccer	usa-5f0aec71	Viva Soccer			
+1385c44128f1eda45e75f72c2a71347db8b7e405	vmx-racing	usa-1385c441	VMX Racing			
+ac26f123a2e2cbbbbe94a931180b3162d36e4373	vr-baseball-97	usa-ac26f123	VR Baseball '97			
+0047cb43756f32c969aba2355fc018c309e50802	vr-baseball-99	usa-0047cb43	VR Baseball 99			
+c1a4aeb631f1e92a462809d6d249cb238a16abe7	vr-golf-97	usa-c1a4aeb6	VR Golf '97			
+e8349983f0ce8a9838e7ed4cda365e039860b5c8	vr-soccer-96	usa-e8349983	VR Soccer '96			
+971d203aebcaba5c903e147cf4b3e0553721419a	vr-sports-powerboat-racing	usa-971d203a	VR Sports Powerboat Racing			
+143b79bb4d9b8c16bdefcde1214bfeccf9ac8209	vs	usa-143b79bb	Vs.			
+1daca6053ae16b79c7e18030c097eef5a17af77c	walt-disney-world-quest-magical-racing-tour	usa-1daca605	Walt Disney World Quest - Magical Racing Tour			
+273248567afc84ceac7428e72de46270ce06c88b	walt-disneys-the-jungle-book-rhythm-n-groove	usa-27324856	Walt Disney's The Jungle Book - Rhythm n' Groove			
+88beb86a810d12849ec7e49176957b4e3050bbff	war-gods	usa-88beb86a	War Gods			
+a5736436bec68ac2a9cd3bf96905708f605c5565	warcraft-ii-the-dark-saga	usa-a5736436	WarCraft II - The Dark Saga			
+ebe58b73c4f2da0e4791344d3e9c43d852aa0ff6	wargames-defcon-1	usa-ebe58b73	WarGames - Defcon 1			
+70511635260039a85838b0fbcbddca77ea3d08fb	warhammer-dark-omen	usa-70511635	Warhammer - Dark Omen			
+53f95e9dc295e617c8ed38426079e9ec7615d0ef	warhammer-shadow-of-the-horned-rat	usa-53f95e9d	Warhammer - Shadow of the Horned Rat			
+ab44465c0f0a5eee402c121c8ec72be1bdca2d3b	warhawk-the-red-mercury-missions	usa-ab44465c	Warhawk - The Red Mercury Missions			
+049a93ec5e95948a330c05da6f6e09e4d5a9d12b	warpath-jurassic-park	usa-049a93ec	Warpath - Jurassic Park			
+375df8de5a5afba38881a66955e0a8660a63d8c7	warriors-of-might-and-magic	usa-375df8de	Warriors of Might and Magic			
+6bfce7da123e35a64a6b7c16310098fa7a3e31b4	warzone-2100	usa-6bfce7da	Warzone 2100			
+e824ff057dbf75415aa5c82331f19a6c32c61b54	wayne-gretzkys-3d-hockey-98	usa-e824ff05	Wayne Gretzky's 3D Hockey '98			
+baf4d90ccdddfd9b1aafe56d1f41370176ece43a	wcw-backstage-assault	usa-baf4d90c	WCW Backstage Assault			
+3fe79107390a8c78bebdb61dcbc5e795994a25e2	wcw-mayhem	usa-3fe79107	WCW Mayhem			
+2210a378da6aa37b1dbf690998680f09eb7dca5e	wcw-nitro	usa-2210a378	WCW Nitro			
+96bacbc7d3214909c44af963026d4499d19ed6ef	wcw-nwo-thunder	usa-96bacbc7	WCW-nWo Thunder			
+cd993ae836ef1bab72259fd0b3c9aaa51f243e62	wcw-vs-the-world	usa-cd993ae8	WCW vs. the World			
+a00f1e9baf5557d15a4463bd2984196a7aff757e	wheel-of-fortune	usa-a00f1e9b	Wheel of Fortune			
+69d3c5430801498a5e6f9e0ff52fc79468f14fc5	wheel-of-fortune-2nd-edition	usa-69d3c543	Wheel of Fortune - 2nd Edition			
+bc6926fb23c5ff8a888348c3e50c9fc870eda90d	who-wants-to-be-a-millionaire-2nd-edition	usa-bc6926fb	Who Wants to Be a Millionaire - 2nd Edition			
+b8973ff3be0bf3947632c501ae920404c502bfd4	who-wants-to-be-a-millionaire-3rd-edition	usa-b8973ff3	Who Wants to Be a Millionaire - 3rd Edition			
+a202c291379eb83c042e9fd9705cd9bedddb5895	wild-9	usa-a202c291	Wild 9			
+129d5b5df8474295b0ce348789d0209874ffa084	wild-arms	usa-129d5b5d	Wild Arms			
+f1bcc2ac0266701e69dbe7074e718b7a505806d0	wild-arms-2	usa-disc-1-f1bcc2ac	Wild Arms 2			
+5f30835d06bc3f74a60242b9581d4e4b8b3af814	wild-arms-2	usa-disc-2-5f30835d	Wild Arms 2			
+e324e42b9b701cd3c9c18cda27ac5186bb385dca	williams-arcades-greatest-hits	usa-e324e42b	Williams Arcade's Greatest Hits			
+3e7a2dedcb5d3e56a35668c8279c9c72f15429a3	wing-commander-iii-heart-of-the-tiger	usa-disc-1-3e7a2ded	Wing Commander III - Heart of the Tiger			
+ac2584d05fd659ffe9bb3210e9a6249dfd3e8c16	wing-commander-iii-heart-of-the-tiger	usa-disc-2-ac2584d0	Wing Commander III - Heart of the Tiger			
+15db1108f6ac815df73d436e547c13d2ebf874f1	wing-commander-iii-heart-of-the-tiger	usa-disc-3-15db1108	Wing Commander III - Heart of the Tiger			
+3ee08eb8f148357494f3d11c91a9f0d5a9fdc306	wing-commander-iii-heart-of-the-tiger	usa-disc-4-3ee08eb8	Wing Commander III - Heart of the Tiger			
+e38effd9fb7808438d2df7d738bc3fa5785c668a	wing-commander-iv-the-price-of-freedom	usa-disc-1-e38effd9	Wing Commander IV - The Price of Freedom			
+7970b330904312a44c649a3a0076f5e99e16cc71	wing-commander-iv-the-price-of-freedom	usa-disc-2-7970b330	Wing Commander IV - The Price of Freedom			
+3f5f4e29288581ffa16a31e66f19cfcee701abdb	wing-commander-iv-the-price-of-freedom	usa-disc-3-3f5f4e29	Wing Commander IV - The Price of Freedom			
+28ced409bd3a28ddc39de7ae375483d50be43340	wing-commander-iv-the-price-of-freedom	usa-disc-4-28ced409	Wing Commander IV - The Price of Freedom			
+7c13307d3d65915aa7d36f43eb3c5531b7e0ebe2	wipeout	usa-7c13307d	WipEout			
+48194f8d0bba22eb51412abe44e68635d194c509	wipeout-3	usa-48194f8d	WipEout 3			
+f3d38de5e368bcdd1bad29efbe1d4da712f387a8	wipeout-xl	usa-f3d38de5	Wipeout XL			
+6d090164d91ccf8338df0ccd7d1b27bc0704a1b8	woody-woodpecker-racing	usa-6d090164	Woody Woodpecker Racing			
+6b1e3d4b9232d5eed14fb577fb97570800db2189	world-cup-98	usa-6b1e3d4b	World Cup 98			
+9b0de2d9139c020d9c61e60f75a8b9802051d8c3	world-cup-golf-professional-edition	usa-9b0de2d9	World Cup Golf - Professional Edition			
+f860ab6c135c584a0c8fa0fa8d587e6e68cca40b	world-destruction-league-thunder-tanks	usa-f860ab6c	World Destruction League - Thunder Tanks			
+1987b0e8ac6e69cd006dbdedead186f81217170b	world-destruction-league-warjetz	usa-1987b0e8	World Destruction League - WarJetz			
+b4dcda818ec68150374f5f823b345fd58365f6c3	world-of-dragon-warrior-torneko-the-last-hope	usa-b4dcda81	World of Dragon Warrior - Torneko - The Last Hope			
+71c65aa11f7184b8c859332be16ca822d7741ff4	worlds-scariest-police-chases	usa-71c65aa1	World's Scariest Police Chases			
+cdb5ae32d0fc66c44e8f1885b88c547efd118c7b	worms	usa-cdb5ae32	Worms			
+360faf882cd099ba5e0d59e7073b179570b8b4f1	worms-armageddon	usa-360faf88	Worms Armageddon			
+772339a991da2f27a97fd0ab307546e94329120f	worms-world-party	usa-772339a9	Worms World Party			
+2c9291455b5f6c52b1f884daba9ec465a130702b	wreckin-crew-drive-dangerously	usa-2c929145	Wreckin Crew - Drive Dangerously			
+50f4822d7d74b7386a1549d5a55fe8bcba797732	write-away-1	usa-50f4822d	Write Away 1			
+18cca78df0293dd1ec10319ecdebf2ef1d7c8618	write-away-10	usa-18cca78d	Write Away 10			
+a0a90a411bdc1f8776df9f9061ef793b44ebffb5	write-away-2	usa-a0a90a41	Write Away 2			
+2fefdeb3ba1753ec3f440cfbecf330f604066611	write-away-3	usa-2fefdeb3	Write Away 3			
+88c7bef7df59298a8ee8e7fba68b519456a41caf	write-away-4	usa-88c7bef7	Write Away 4			
+87137d94795bf854f81a0e85b9fdefca3e4fa349	write-away-5	usa-87137d94	Write Away 5			
+d340a08773f30ed8467684ddecb9b5553f6a5163	write-away-6	usa-d340a087	Write Away 6			
+6574198d43d41ae381367f2851d92c14094c94aa	write-away-7	usa-6574198d	Write Away 7			
+a588c78af1bc330e5fa7c518f6966dbb784a328e	write-away-8	usa-a588c78a	Write Away 8			
+e3ccdc9cf0b9ac07c3816f5ec8c2a7c77455494f	write-away-9	usa-e3ccdc9c	Write Away 9			
+421045ac589133d8774add5d1c06fc9405dbc026	wu-tang-shaolin-style	usa-421045ac	Wu-Tang - Shaolin Style			
+afae3663589a4cbbe16f9b6e1945487ead724b50	wwf-attitude	usa-afae3663	WWF Attitude			
+571821610647d08dc38faa68822840c4975d5e0a	wwf-in-your-house	usa-57182161	WWF In Your House			
+9d5f096b5b555bf9e6c4182ec16a8436f31bf7c7	wwf-in-your-house	usa-rev-1-9d5f096b	WWF In Your House			
+1720340d7c8126a15f7dcfb7fda3bd6cdcc2ecaf	wwf-smackdown	usa-1720340d	WWF SmackDown!			
+b1d48d7cd6b1eaca8b74213bf4a7c08b68bec481	wwf-smackdown-2-know-your-role	usa-b1d48d7c	WWF SmackDown! 2 - Know Your Role			
+df2e0641434ea5e0e0b97751ab596a8b2d5ae0e9	wwf-war-zone	usa-df2e0641	WWF War Zone			
+88db5fae4b24c2c9dcf7232906a393e128582f81	wwf-war-zone	usa-rev-1-88db5fae	WWF War Zone			
+b855aeabb53278b1db526d1b8367e6bbcc33c2c7	wwf-wrestlemania-the-arcade-game	usa-b855aeab	WWF WrestleMania - The Arcade Game			
+e02c7553550bab1910435e7ca146f99221c003d0	x-bladez-inline-skater	usa-e02c7553	X-Bladez - Inline Skater			
+95cf89a70781e4098d8af9d0124cfd5c0df802ad	x-com-ufo-defense	usa-95cf89a7	X-COM - UFO Defense			
+b96b7fce4caa72561281f55df5f8f9a5b3a57cfe	x-games-pro-boarder	usa-b96b7fce	X Games Pro Boarder			
+331ee95a33d013a6ba99753318018bdc3dd6a1d1	x-men-children-of-the-atom	usa-331ee95a	X-Men - Children of the Atom			
+bbefab945bdad1edfc40ae70d47e49a2d1311a50	x-men-mutant-academy	usa-bbefab94	X-Men - Mutant Academy			
+be7b9a7d34bbeb78f02b15b735325fedb9f5b49c	x-men-mutant-academy-2	usa-be7b9a7d	X-Men - Mutant Academy 2			
+66dfea8049f660f4047dc1715eefc47bc88214fb	x-men-vs-street-fighter	usa-66dfea80	X-Men vs. Street Fighter			
+7901ccaf563483c4fb8b4b9c6149aa21a8608ba5	xena-warrior-princess	usa-7901ccaf	Xena - Warrior Princess			
+efa69424188129e3138b5117be34c137aef0ecfd	xenogears	usa-disc-1-efa69424	Xenogears			
+8dd21265ac6e34102469f3fbea7fb486ce2760c4	xenogears	usa-disc-2-8dd21265	Xenogears			
+7f231f073678d6c109f0f018cc47d0e6ee895cdc	xevious-3d-g	usa-7f231f07	Xevious 3D-G+			
+c30b056e7ba2649d00f24c770fbee9c80aae5ed5	xs-airboat-racing	usa-c30b056e	XS Airboat Racing			
+b4fdfc800d8b78ff03d9e41d3fa90f90c6a0f3aa	xs-junior-league-dodgeball	usa-b4fdfc80	XS Junior League Dodgeball			
+e4cc7e9e7bc5cc70c23bd5bc878ae953558e15a1	xs-junior-league-football	usa-e4cc7e9e	XS Junior League Football			
+8ecd72ca81fb87f80e56b32f6b34b8735cd017e9	xs-junior-league-soccer	usa-8ecd72ca	XS Junior League Soccer			
+24e7b0e0503784245aa1a9ff0f3cb496405b53e2	xs-moto	usa-24e7b0e0	XS Moto			
+8dcd287e03aa9c72c9649203dc146f59a54fd2b6	you-dont-know-jack	usa-disc-1-8dcd287e	You Don't Know Jack			
+961d0b85a563fa2d9e06f0d16c2dd3c5cfc4e49b	you-dont-know-jack	usa-disc-2-961d0b85	You Don't Know Jack			
+5d9159ec3f62ff79c1f7cfb3004ad5890d9dde94	you-dont-know-jack-mock-2	usa-5d9159ec	You Don't Know Jack - Mock 2			
+21c69438c74468858b5e0a34de069f8dc1c6e666	yu-gi-oh-forbidden-memories	usa-21c69438	Yu-Gi-Oh! Forbidden Memories			
+e06d6c7680b0c204ab6d68e94241fee21eaf1bd9	zero-divide	usa-e06d6c76	Zero Divide			
+c45f3f2b219dc55ecf7ecbc5c5d8b1d525f3d12a	zoboomafoo-leapin-lemurs	usa-c45f3f2b	Zoboomafoo - Leapin' Lemurs!			
+eb254ce85e59b055f601fb17ae48641d7839f6d9	zoop-americas-largest-killer-of-time	usa-eb254ce8	Zoop - America's Largest Killer of Time!			
