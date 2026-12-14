@@ -2,7 +2,7 @@
 //! rasterizer, plus 2x/4x upscaling, texture filtering, anisotropic filtering, FXAA,
 //! and `GP0(C0h)` readback downsampling tests.
 
-use ps1_gpu::{DisplayDownsample, Gpu, RenderConfig, TexFilter, VRAM_WIDTH};
+use ps1_gpu::{ColorPrecision, DisplayDownsample, Gpu, RenderConfig, TexFilter, VRAM_WIDTH};
 use ps1_gpu_vk::VulkanGpu;
 
 struct Rng(u64);
@@ -319,7 +319,7 @@ fn vulkan_2x_and_4x_upscaling_filtering_fxaa_and_readback_work() {
             filter,
             anisotropy: aniso,
             fxaa,
-            downsample: DisplayDownsample::Off,
+            ..RenderConfig::default()
         });
         assert_eq!(vk.output_resolution(), (320 * scale as usize, 240 * scale as usize));
 
@@ -432,10 +432,8 @@ fn vulkan_ssaa_box_and_adaptive_downsampling_match_exact_rgb8_box_average() {
         // Render diagonal triangle edges at Sx with Off first to obtain the ground-truth Sx frame.
         vk.set_render_config(RenderConfig {
             scale,
-            filter: TexFilter::Nearest,
-            anisotropy: 1,
-            fxaa: false,
             downsample: DisplayDownsample::Off,
+            ..RenderConfig::default()
         });
         vk.write_gp0(0x0200_0000); // black background
         vk.write_gp0(0);
@@ -452,10 +450,8 @@ fn vulkan_ssaa_box_and_adaptive_downsampling_match_exact_rgb8_box_average() {
         // Switch to Box downsampling without redrawing: display.comp must produce exact 1x SSAA.
         vk.set_render_config(RenderConfig {
             scale,
-            filter: TexFilter::Nearest,
-            anisotropy: 1,
-            fxaa: false,
             downsample: DisplayDownsample::Box,
+            ..RenderConfig::default()
         });
         assert_eq!(vk.output_resolution(), (320, 240));
         let mut ssaa_rgba = Vec::new();
@@ -503,10 +499,8 @@ fn vulkan_ssaa_box_and_adaptive_downsampling_match_exact_rgb8_box_average() {
         // Adaptive downsamples 320x240 progressive to 1x, and matches Box bit-for-bit.
         vk.set_render_config(RenderConfig {
             scale,
-            filter: TexFilter::Nearest,
-            anisotropy: 1,
-            fxaa: false,
             downsample: DisplayDownsample::Adaptive,
+            ..RenderConfig::default()
         });
         assert_eq!(vk.output_resolution(), (320, 240));
         let mut adaptive_240p = Vec::new();
@@ -516,10 +510,9 @@ fn vulkan_ssaa_box_and_adaptive_downsampling_match_exact_rgb8_box_average() {
         // Adaptive + FXAA runs cleanly at 1x dimensions.
         vk.set_render_config(RenderConfig {
             scale,
-            filter: TexFilter::Nearest,
-            anisotropy: 1,
             fxaa: true,
             downsample: DisplayDownsample::Adaptive,
+            ..RenderConfig::default()
         });
         let mut adaptive_fxaa = Vec::new();
         assert_eq!(vk.present_rgba(&mut adaptive_fxaa), (320, 240));
@@ -529,10 +522,8 @@ fn vulkan_ssaa_box_and_adaptive_downsampling_match_exact_rgb8_box_average() {
     vk.write_gp1(0x0800_0027);
     vk.set_render_config(RenderConfig {
         scale: 2,
-        filter: TexFilter::Nearest,
-        anisotropy: 1,
-        fxaa: false,
         downsample: DisplayDownsample::Adaptive,
+        ..RenderConfig::default()
     });
     assert_eq!(vk.output_resolution(), (1280, 960));
     let mut hi_480i = Vec::new();
@@ -541,10 +532,8 @@ fn vulkan_ssaa_box_and_adaptive_downsampling_match_exact_rgb8_box_average() {
     // Box mode still downsamples 640x480i to 1x (640x480).
     vk.set_render_config(RenderConfig {
         scale: 2,
-        filter: TexFilter::Nearest,
-        anisotropy: 1,
-        fxaa: false,
         downsample: DisplayDownsample::Box,
+        ..RenderConfig::default()
     });
     assert_eq!(vk.output_resolution(), (640, 480));
     let mut box_480i = Vec::new();
@@ -557,10 +546,8 @@ fn vulkan_ssaa_box_and_adaptive_downsampling_match_exact_rgb8_box_average() {
     assert_eq!(vk.present_rgba(&mut rgb24_1x), (320, 240));
     vk.set_render_config(RenderConfig {
         scale: 2,
-        filter: TexFilter::Nearest,
-        anisotropy: 1,
-        fxaa: false,
         downsample: DisplayDownsample::Box,
+        ..RenderConfig::default()
     });
     let mut rgb24_box = Vec::new();
     assert_eq!(vk.present_rgba(&mut rgb24_box), (320, 240));
@@ -614,13 +601,7 @@ fn vulkan_advanced_texfilters_prevent_atlas_bleed_and_preserve_2d_rects() {
     vk.write_gp0(0xE200_0000);
 
     let draw_scene = |gpu: &mut Gpu, filter: TexFilter| -> Vec<u8> {
-        gpu.set_render_config(RenderConfig {
-            scale: 4,
-            filter,
-            anisotropy: 1,
-            fxaa: false,
-            downsample: DisplayDownsample::Off,
-        });
+        gpu.set_render_config(RenderConfig { scale: 4, filter, ..RenderConfig::default() });
         // Clear screen to black.
         gpu.write_gp0(0x0200_0000);
         gpu.write_gp0(0);
@@ -704,4 +685,168 @@ fn vulkan_advanced_texfilters_prevent_atlas_bleed_and_preserve_2d_rects() {
             }
         }
     }
+}
+
+#[test]
+fn vulkan_color_precision_modes_dither_truecolor_and_readback_work() {
+    let Some((_sw, mut vk)) = open_pair() else { return };
+
+    // Enable 320x240 15-bit display at (0,0), full draw area, DTD = 1.
+    vk.write_gp1(0x0300_0000);
+    vk.write_gp1(0x0800_0001);
+    vk.write_gp1(0x0500_0000);
+    vk.write_gp0(0xE300_0000);
+    vk.write_gp0(0xE400_0000 | (239 << 10) | 319);
+    vk.write_gp0(0xE500_0000);
+    vk.write_gp0(0xE100_0200);
+
+    // 1. NoDither15Bit removes 4x4 Bayer dither pattern at both 1x and 2x.
+    let dither_quad = [
+        0x387F_7F7Fu32,
+        (10 << 16) | 10,
+        0x007F_7F7F,
+        (10 << 16) | 42,
+        0x007F_7F7F,
+        (42 << 16) | 10,
+        0x007F_7F7F,
+        (42 << 16) | 42,
+    ];
+    let mut rgba = Vec::new();
+    for scale in [1u32, 2u32] {
+        vk.set_render_config(RenderConfig {
+            scale,
+            color_precision: ColorPrecision::NoDither15Bit,
+            ..RenderConfig::default()
+        });
+        for &w in &dither_quad {
+            vk.write_gp0(w);
+        }
+        let (w, _h) = vk.present_rgba(&mut rgba);
+        let s = scale as usize;
+        let mut distinct = std::collections::BTreeSet::new();
+        for y in (12 * s)..(28 * s) {
+            for x in (12 * s)..(28 * s) {
+                distinct.insert(rgba[(y * w + x) * 4]);
+            }
+        }
+        assert_eq!(distinct.len(), 1, "NoDither15Bit must remove Bayer dither at scale={scale}");
+    }
+
+    // 2. Native15Bit vs ScaledDither at 2x: Native15Bit dithers in 2x2 blocks, ScaledDither per-subpixel.
+    vk.set_render_config(RenderConfig {
+        scale: 2,
+        color_precision: ColorPrecision::Native15Bit,
+        ..RenderConfig::default()
+    });
+    for &w in &dither_quad {
+        vk.write_gp0(w);
+    }
+    let (w2, _h2) = vk.present_rgba(&mut rgba);
+    let mut block_matches_native = 0usize;
+    let mut block_total = 0usize;
+    for y in (12..28).map(|v| v * 2) {
+        for x in (12..28).map(|v| v * 2) {
+            let p00 = rgba[(y * w2 + x) * 4];
+            let p10 = rgba[(y * w2 + x + 1) * 4];
+            let p01 = rgba[((y + 1) * w2 + x) * 4];
+            let p11 = rgba[((y + 1) * w2 + x + 1) * 4];
+            if p00 == p10 && p00 == p01 && p00 == p11 {
+                block_matches_native += 1;
+            }
+            block_total += 1;
+        }
+    }
+    assert_eq!(
+        block_matches_native, block_total,
+        "Native15Bit at 2x must keep uniform 2x2 dither blocks"
+    );
+
+    vk.set_render_config(RenderConfig {
+        scale: 2,
+        color_precision: ColorPrecision::ScaledDither,
+        ..RenderConfig::default()
+    });
+    for &w in &dither_quad {
+        vk.write_gp0(w);
+    }
+    vk.present_rgba(&mut rgba);
+    let mut block_diffs_scaled = 0usize;
+    for y in (12..28).map(|v| v * 2) {
+        for x in (12..28).map(|v| v * 2) {
+            let p00 = rgba[(y * w2 + x) * 4];
+            let p10 = rgba[(y * w2 + x + 1) * 4];
+            let p01 = rgba[((y + 1) * w2 + x) * 4];
+            let p11 = rgba[((y + 1) * w2 + x + 1) * 4];
+            if !(p00 == p10 && p00 == p01 && p00 == p11) {
+                block_diffs_scaled += 1;
+            }
+        }
+    }
+    assert!(block_diffs_scaled > 0, "ScaledDither at 2x must dither at upscaled coordinates");
+
+    // 3. TrueColor24Bit at scale=1 and scale=2: smooth 8-bit gradient, 24-bit blend, 15-bit readback.
+    let grad_quad = [
+        0x3800_0000u32,
+        (10 << 16) | 10,
+        0x0000_00FF,
+        (10 << 16) | 266,
+        0x0000_0000,
+        (40 << 16) | 10,
+        0x0000_00FF,
+        (40 << 16) | 266,
+    ];
+    for scale in [1u32, 2u32] {
+        vk.set_render_config(RenderConfig {
+            scale,
+            color_precision: ColorPrecision::TrueColor24Bit,
+            ..RenderConfig::default()
+        });
+        for &w in &grad_quad {
+            vk.write_gp0(w);
+        }
+        // 24-bit semi-transparency blend: bg (100, 140, 200) + mode 0 fg (50, 20, 40) -> (75, 80, 120).
+        vk.write_gp0(0xE100_0000);
+        vk.write_gp0(0x60C8_8C64);
+        vk.write_gp0((80 << 16) | 20);
+        vk.write_gp0((16 << 16) | 16);
+        vk.write_gp0(0x6228_1432);
+        vk.write_gp0((80 << 16) | 20);
+        vk.write_gp0((16 << 16) | 16);
+
+        let (w, h) = vk.present_rgba(&mut rgba);
+        let s = scale as usize;
+        assert_eq!((w, h), (320 * s, 240 * s));
+
+        let mut distinct_r = std::collections::BTreeSet::new();
+        for x in (10 * s)..(266 * s) {
+            distinct_r.insert(rgba[((20 * s) * w + x) * 4]);
+        }
+        assert!(
+            distinct_r.len() > 200,
+            "Vulkan TrueColor24Bit scale={scale} expected >200 gradient levels, got {}",
+            distinct_r.len()
+        );
+
+        let blend_off = ((84 * s) * w + (24 * s)) * 4;
+        assert_eq!(
+            &rgba[blend_off..blend_off + 4],
+            &[75, 80, 120, 255],
+            "Vulkan TrueColor24Bit scale={scale} expected exact 24-bit semi-trans average"
+        );
+
+        // Downsample / GP0(C0h) readback produces canonical 15-bit RGB555.
+        let expected_15 = ((75u16 >> 3) | ((80u16 >> 3) << 5) | ((120u16 >> 3) << 10)) as u32;
+        vk.write_gp0(0xC000_0000);
+        vk.write_gp0((84 << 16) | 24);
+        vk.write_gp0((1 << 16) | 2);
+        assert_eq!(
+            vk.read_gpuread(),
+            expected_15 | (expected_15 << 16),
+            "Vulkan TrueColor24Bit scale={scale} readback mismatch"
+        );
+    }
+
+    // Return to Native15Bit 1x cleanly.
+    vk.set_render_config(RenderConfig::default());
+    assert_eq!(vk.output_resolution(), (320, 240));
 }

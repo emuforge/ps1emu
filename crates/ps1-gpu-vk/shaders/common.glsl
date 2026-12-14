@@ -99,3 +99,87 @@ uint rgb555_to_rgba8(uint px) {
     uint b = (b5 << 3u) | (b5 >> 2u);
     return r | (g << 8u) | (b << 16u) | 0xFF000000u;
 }
+
+// vram_hi bit-31 tagged 24-bit True Color convention:
+//   bit 31 == 0: legacy RGB555 (bits 0..14 = RGB555, bit 15 = mask_bit)
+//   bit 31 == 1: True Color RGB888 (bits 0..7 = R8, bits 8..15 = G8,
+//                bits 16..23 = B8, bit 24 = mask_bit)
+const uint TC24_TAG_BIT  = 0x80000000u;
+const uint TC24_MASK_BIT = 0x01000000u;
+
+const uint COLOR_MODE_NATIVE_15BIT  = 0u;
+const uint COLOR_MODE_SCALED_DITHER = 1u;
+const uint COLOR_MODE_NO_DITHER_15  = 2u;
+const uint COLOR_MODE_TRUE_COLOR_24 = 3u;
+
+bool is_tc24(uint px) {
+    return (px & TC24_TAG_BIT) != 0u;
+}
+
+bool vram_hi_mask_set(uint px) {
+    return is_tc24(px) ? ((px & TC24_MASK_BIT) != 0u) : ((px & 0x8000u) != 0u);
+}
+
+uint vram_hi_set_mask(uint px, bool force_mask) {
+    if (!force_mask) {
+        return px;
+    }
+    return is_tc24(px) ? (px | TC24_MASK_BIT) : (px | 0x8000u);
+}
+
+uint pack_tc24(int r8, int g8, int b8, bool mask_bit) {
+    return TC24_TAG_BIT
+        | (uint(r8) & 255u)
+        | ((uint(g8) & 255u) << 8u)
+        | ((uint(b8) & 255u) << 16u)
+        | (mask_bit ? TC24_MASK_BIT : 0u);
+}
+
+ivec3 unpack_vram_hi_rgb8(uint px) {
+    if (is_tc24(px)) {
+        return ivec3(int(px & 255u), int((px >> 8u) & 255u), int((px >> 16u) & 255u));
+    }
+    int r5 = int(px & 31u);
+    int g5 = int((px >> 5u) & 31u);
+    int b5 = int((px >> 10u) & 31u);
+    return ivec3((r5 << 3) | (r5 >> 2), (g5 << 3) | (g5 >> 2), (b5 << 3) | (b5 >> 2));
+}
+
+ivec3 unpack_vram_hi_rgb5(uint px) {
+    if (is_tc24(px)) {
+        return ivec3(int((px >> 3u) & 31u), int((px >> 11u) & 31u), int((px >> 19u) & 31u));
+    }
+    return ivec3(int(px & 31u), int((px >> 5u) & 31u), int((px >> 10u) & 31u));
+}
+
+ivec3 blend_5bit_hi(uint bg_word, int fr, int fg, int fb, uint mode) {
+    ivec3 b = unpack_vram_hi_rgb5(bg_word);
+    if (mode == 0u) {
+        return ivec3((b.x + fr) >> 1, (b.y + fg) >> 1, (b.z + fb) >> 1);
+    } else if (mode == 1u) {
+        return ivec3(min(b.x + fr, 31), min(b.y + fg, 31), min(b.z + fb, 31));
+    } else if (mode == 2u) {
+        return ivec3(max(b.x - fr, 0), max(b.y - fg, 0), max(b.z - fb, 0));
+    } else {
+        return ivec3(min(b.x + (fr >> 2), 31), min(b.y + (fg >> 2), 31), min(b.z + (fb >> 2), 31));
+    }
+}
+
+ivec3 blend_8bit(ivec3 bg, ivec3 fg, uint mode) {
+    if (mode == 0u) {
+        return (bg + fg) >> 1;
+    } else if (mode == 1u) {
+        return min(bg + fg, ivec3(255));
+    } else if (mode == 2u) {
+        return max(bg - fg, ivec3(0));
+    } else {
+        return min(bg + (fg >> 2), ivec3(255));
+    }
+}
+
+uint vram_hi_to_rgba8(uint px) {
+    if (is_tc24(px)) {
+        return (px & 0x00FFFFFFu) | 0xFF000000u;
+    }
+    return rgb555_to_rgba8(px);
+}

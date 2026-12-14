@@ -19,10 +19,13 @@ use ps1_cdrom::CdRegion;
 use ps1_deinterlace::{DeinterlaceMode, Deinterlacer};
 #[cfg(all(feature = "downsample", not(target_arch = "wasm32")))]
 use ps1_downsample::DownsampleMode;
+#[cfg(feature = "truecolor")]
+use ps1_gpu::ColorPrecision;
 #[cfg(all(feature = "downsample", not(target_arch = "wasm32")))]
 use ps1_gpu::DisplayDownsample;
+use ps1_gpu::RenderConfig;
 #[cfg(not(target_arch = "wasm32"))]
-use ps1_gpu::{GpuBackend, RenderConfig, TexFilter};
+use ps1_gpu::{GpuBackend, TexFilter};
 #[cfg(not(target_arch = "wasm32"))]
 use ps1_gpu_vk::VulkanGpu;
 #[cfg(feature = "mdec_chroma")]
@@ -31,6 +34,8 @@ use ps1_mdec_chroma::ChromaSmoothing;
 use ps1_r3000_jit::R3000Jit;
 #[cfg(all(feature = "texfilter", not(target_arch = "wasm32")))]
 use ps1_texfilter::ExtraTexFilter;
+#[cfg(feature = "truecolor")]
+use ps1_truecolor::ColorMode;
 use ps1emu_core::{
     ControllerKind, MAIN_RAM_BYTES, PowerOn, Region, System, buttons, detect_disc_region,
     disc_id_data,
@@ -154,6 +159,15 @@ static SETTINGS: &[Setting] = &[
         ps1_downsample::SETTING_NAME,
         ps1_downsample::SETTING_LABEL,
         Values::Choice(ps1_downsample::CHOICES),
+        0,
+        false,
+        false,
+    ),
+    #[cfg(feature = "truecolor")]
+    setting(
+        ps1_truecolor::SETTING_NAME,
+        ps1_truecolor::SETTING_LABEL,
+        Values::Choice(ps1_truecolor::CHOICES),
         0,
         false,
         false,
@@ -310,7 +324,6 @@ struct Game {
     cpu_mode: i32,
     #[cfg(not(target_arch = "wasm32"))]
     gpu_mode: i32,
-    #[cfg(not(target_arch = "wasm32"))]
     render_config: RenderConfig,
     #[cfg(not(target_arch = "wasm32"))]
     base_tex_filter: TexFilter,
@@ -374,7 +387,6 @@ impl Game {
             cpu_mode: -1,
             #[cfg(not(target_arch = "wasm32"))]
             gpu_mode: -1,
-            #[cfg(not(target_arch = "wasm32"))]
             render_config: RenderConfig::default(),
             #[cfg(not(target_arch = "wasm32"))]
             base_tex_filter: TexFilter::Nearest,
@@ -512,6 +524,7 @@ impl Game {
         }
         if mode == 2 {
             self.system.set_gpu_backend(None);
+            self.system.set_render_config(self.render_config);
             self.gpu_label = None;
             return;
         }
@@ -531,6 +544,7 @@ impl Game {
             }
             None => {
                 self.system.set_gpu_backend(None);
+                self.system.set_render_config(self.render_config);
                 self.gpu_label = None;
             }
         }
@@ -845,6 +859,17 @@ impl Console for Game {
                     DownsampleMode::Off => DisplayDownsample::Off,
                     DownsampleMode::Box => DisplayDownsample::Box,
                     DownsampleMode::Adaptive => DisplayDownsample::Adaptive,
+                };
+                self.system.set_render_config(self.render_config);
+            }
+            #[cfg(feature = "truecolor")]
+            ps1_truecolor::SETTING_NAME => {
+                let mode = ColorMode::from_index(usize::try_from(value).unwrap_or(0));
+                self.render_config.color_precision = match mode {
+                    ColorMode::Native15Bit => ColorPrecision::Native15Bit,
+                    ColorMode::ScaledDither => ColorPrecision::ScaledDither,
+                    ColorMode::NoDither15Bit => ColorPrecision::NoDither15Bit,
+                    ColorMode::TrueColor24Bit => ColorPrecision::TrueColor24Bit,
                 };
                 self.system.set_render_config(self.render_config);
             }
@@ -1315,5 +1340,26 @@ mod tests {
         assert!(!game.system.force_progressive());
         assert!(game.system.display_info().is_interlaced_480i());
         assert!(!game.video_postprocess_active());
+    }
+
+    #[cfg(feature = "truecolor")]
+    #[test]
+    fn truecolor_setting_switches_live_across_all_modes() {
+        let mut game = Game::load_exe(&minimal_psx_exe(), &Start::for_tests(&default_values()))
+            .expect("loads");
+        let idx = setting_index(ps1_truecolor::SETTING_NAME).expect("true_color setting");
+        assert!(!SETTINGS[idx].at_reset, "true_color must be live-switchable");
+        assert_eq!(SETTINGS[idx].default, 0);
+        assert_eq!(game.system.render_config().color_precision, ColorPrecision::Native15Bit);
+
+        for (choice, expected) in [
+            (1, ColorPrecision::ScaledDither),
+            (2, ColorPrecision::NoDither15Bit),
+            (3, ColorPrecision::TrueColor24Bit),
+            (0, ColorPrecision::Native15Bit),
+        ] {
+            game.set(idx, choice);
+            assert_eq!(game.system.render_config().color_precision, expected);
+        }
     }
 }

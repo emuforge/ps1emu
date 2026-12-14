@@ -36,9 +36,10 @@ layout(push_constant) uniform Push {
     uint cmd_count;
     int  tile_origin_x; // in 16px output tiles
     int  tile_origin_y; // in 16px output tiles
-    uint scale;         // 2 or 4
+    uint scale;         // 1, 2, or 4
     uint filter_mode;   // 0=Nearest, 1=Bilinear, 2=BilinearNoEdgeBleed, 3=Bilinear3dOnly, 4=ThreePoint, 5=Xbr, 6=Jinc2
     uint anisotropy;    // 1 = off, 2, 4, 8, 16
+    uint color_mode;    // 0 = Native15Bit, 1 = ScaledDither, 2 = NoDither15Bit, 3 = TrueColor24Bit
 } pc;
 
 shared uint s_mask[8];
@@ -407,8 +408,9 @@ vec3 sample_jinc2(GpuPrim p, float uf, float vf, ivec4 bounds, uint center) {
     return res;
 }
 
-// Sample textured color with Nearest, Bilinear, sprite-safe, 3-Point, xBR, JINC2, or Anisotropic filtering.
-// Returns true if visible, writing 5-bit RGB (0..31) and tex_stp (0 or 0x8000).
+// Sample textured color with Nearest, Bilinear, sprite-safe, 3-Point, xBR, JINC2, or Anisotropic
+// filtering. Returns true if visible, writing RGB (5-bit 0..31 in 15-bit modes, 8-bit 0..255 in
+// TrueColor24Bit mode) and tex_stp (0 or 0x8000).
 bool sample_filtered_tex(
     GpuPrim p,
     float uf,
@@ -416,15 +418,25 @@ bool sample_filtered_tex(
     vec2 duv_dx,
     vec2 duv_dy,
     bool allow_aniso,
-    out ivec3 out_rgb5,
+    out ivec3 out_rgb,
     out uint out_stp
 ) {
+    bool tc24 = (pc.color_mode == COLOR_MODE_TRUE_COLOR_24);
+
     uint hires_px;
     if (try_sample_hires_15bpp(p, uf, vf, hires_px)) {
+        if (is_tc24(hires_px)) {
+            if ((hires_px & 0x01FFFFFFu) == 0u) {
+                return false;
+            }
+            out_rgb = tc24 ? unpack_vram_hi_rgb8(hires_px) : unpack_vram_hi_rgb5(hires_px);
+            out_stp = vram_hi_mask_set(hires_px) ? 0x8000u : 0u;
+            return true;
+        }
         if (hires_px == 0u) {
             return false;
         }
-        out_rgb5 = ivec3(int(hires_px & 31u), int((hires_px >> 5u) & 31u), int((hires_px >> 10u) & 31u));
+        out_rgb = tc24 ? unpack_vram_hi_rgb8(hires_px) : unpack_vram_hi_rgb5(hires_px);
         out_stp = hires_px & 0x8000u;
         return true;
     }
@@ -435,7 +447,7 @@ bool sample_filtered_tex(
         if (texel == 0u) {
             return false;
         }
-        out_rgb5 = ivec3(int(texel & 31u), int((texel >> 5u) & 31u), int((texel >> 10u) & 31u));
+        out_rgb = tc24 ? unpack_vram_hi_rgb8(texel) : unpack_vram_hi_rgb5(texel);
         out_stp = texel & 0x8000u;
         return true;
     }
@@ -492,7 +504,11 @@ bool sample_filtered_tex(
             }
             if (wsum > 0.0) {
                 vec3 avg = acc / wsum;
-                out_rgb5 = clamp(ivec3(round(avg)), ivec3(0), ivec3(31));
+                if (tc24) {
+                    out_rgb = clamp(ivec3(round(avg * (255.0 / 31.0))), ivec3(0), ivec3(255));
+                } else {
+                    out_rgb = clamp(ivec3(round(avg)), ivec3(0), ivec3(31));
+                }
                 return true;
             }
         }
@@ -500,36 +516,48 @@ bool sample_filtered_tex(
 
     if (pc.filter_mode == 1u || (pc.filter_mode == 3u && p.kind != PRIM_RECT)) {
         vec4 s = sample_bilinear(p, uf, vf);
-        out_rgb5 = clamp(ivec3(round(s.xyz)), ivec3(0), ivec3(31));
+        if (tc24) {
+            out_rgb = clamp(ivec3(round(s.xyz * (255.0 / 31.0))), ivec3(0), ivec3(255));
+        } else {
+            out_rgb = clamp(ivec3(round(s.xyz)), ivec3(0), ivec3(31));
+        }
         return true;
     } else if (pc.filter_mode == 2u) {
         vec4 s = sample_bilinear_clamped(p, uf, vf, bounds, center_stp);
         vec3 rgb = (s.w > 0.0) ? s.xyz : unpack_rgb555_f(center);
-        out_rgb5 = clamp(ivec3(round(rgb)), ivec3(0), ivec3(31));
+        out_rgb = tc24
+            ? clamp(ivec3(round(rgb * (255.0 / 31.0))), ivec3(0), ivec3(255))
+            : clamp(ivec3(round(rgb)), ivec3(0), ivec3(31));
         return true;
     } else if (pc.filter_mode == 4u) {
         vec4 s = sample_three_point(p, uf, vf, bounds);
         vec3 rgb = (s.w > 0.0) ? s.xyz : unpack_rgb555_f(center);
-        out_rgb5 = clamp(ivec3(round(rgb)), ivec3(0), ivec3(31));
+        out_rgb = tc24
+            ? clamp(ivec3(round(rgb * (255.0 / 31.0))), ivec3(0), ivec3(255))
+            : clamp(ivec3(round(rgb)), ivec3(0), ivec3(31));
         return true;
     } else if (pc.filter_mode == 5u) {
         vec3 rgb = sample_xbr(p, uf, vf, bounds, center);
-        out_rgb5 = clamp(ivec3(round(rgb)), ivec3(0), ivec3(31));
+        out_rgb = tc24
+            ? clamp(ivec3(round(rgb * (255.0 / 31.0))), ivec3(0), ivec3(255))
+            : clamp(ivec3(round(rgb)), ivec3(0), ivec3(31));
         return true;
     } else if (pc.filter_mode == 6u) {
         vec3 rgb = sample_jinc2(p, uf, vf, bounds, center);
-        out_rgb5 = clamp(ivec3(round(rgb)), ivec3(0), ivec3(31));
+        out_rgb = tc24
+            ? clamp(ivec3(round(rgb * (255.0 / 31.0))), ivec3(0), ivec3(255))
+            : clamp(ivec3(round(rgb)), ivec3(0), ivec3(31));
         return true;
     }
 
-    out_rgb5 = ivec3(int(center & 31u), int((center >> 5u) & 31u), int((center >> 10u) & 31u));
+    out_rgb = tc24 ? unpack_vram_hi_rgb8(center) : unpack_vram_hi_rgb5(center);
     return true;
 }
 
 void write_shaded_hi(
     inout uint dst_px,
-    int x,
-    int y,
+    int x_hi,
+    int y_hi,
     int r8,
     int g8,
     int b8,
@@ -539,11 +567,21 @@ void write_shaded_hi(
     uint set_mask,
     bool check_mask
 ) {
-    if (check_mask && (dst_px & 0x8000u) != 0u) {
+    if (check_mask && vram_hi_mask_set(dst_px)) {
         return;
     }
-    if (dither) {
-        int d = dither_offset(x, y);
+    if (pc.color_mode == COLOR_MODE_TRUE_COLOR_24) {
+        ivec3 rgb8 = ivec3(r8, g8, b8);
+        if (semi_trans) {
+            rgb8 = blend_8bit(unpack_vram_hi_rgb8(dst_px), rgb8, blend_mode);
+        }
+        dst_px = pack_tc24(rgb8.x, rgb8.y, rgb8.z, set_mask != 0u);
+        return;
+    }
+    if (dither && pc.color_mode != COLOR_MODE_NO_DITHER_15) {
+        int dx_d = (pc.color_mode == COLOR_MODE_SCALED_DITHER) ? x_hi : (x_hi / int(pc.scale));
+        int dy_d = (pc.color_mode == COLOR_MODE_SCALED_DITHER) ? y_hi : (y_hi / int(pc.scale));
+        int d = dither_offset(dx_d, dy_d);
         r8 = clamp(r8 + d, 0, 255);
         g8 = clamp(g8 + d, 0, 255);
         b8 = clamp(b8 + d, 0, 255);
@@ -552,7 +590,7 @@ void write_shaded_hi(
     int g5 = g8 >> 3;
     int b5 = b8 >> 3;
     if (semi_trans) {
-        ivec3 bl = blend_5bit(dst_px, r5, g5, b5, blend_mode);
+        ivec3 bl = blend_5bit_hi(dst_px, r5, g5, b5, blend_mode);
         r5 = bl.x;
         g5 = bl.y;
         b5 = bl.z;
@@ -562,9 +600,9 @@ void write_shaded_hi(
 
 void write_textured_hi(
     inout uint dst_px,
-    int x,
-    int y,
-    ivec3 tex5,
+    int x_hi,
+    int y_hi,
+    ivec3 tex_rgb,
     uint tex_stp,
     int sr,
     int sg,
@@ -576,30 +614,45 @@ void write_textured_hi(
     uint set_mask,
     bool check_mask
 ) {
-    if (check_mask && (dst_px & 0x8000u) != 0u) {
+    if (check_mask && vram_hi_mask_set(dst_px)) {
         return;
     }
     bool do_blend = semi_trans && (tex_stp != 0u);
-    uint out_mask = tex_stp | set_mask;
+    if (pc.color_mode == COLOR_MODE_TRUE_COLOR_24) {
+        ivec3 rgb8;
+        if (raw_tex) {
+            rgb8 = tex_rgb;
+        } else {
+            rgb8 = min((tex_rgb * ivec3(sr, sg, sb)) >> 7, ivec3(255));
+        }
+        if (do_blend) {
+            rgb8 = blend_8bit(unpack_vram_hi_rgb8(dst_px), rgb8, blend_mode);
+        }
+        dst_px = pack_tc24(rgb8.x, rgb8.y, rgb8.z, (tex_stp != 0u) || (set_mask != 0u));
+        return;
+    }
 
+    uint out_mask = tex_stp | set_mask;
     int r5, g5, b5;
     if (raw_tex) {
-        r5 = tex5.x;
-        g5 = tex5.y;
-        b5 = tex5.z;
-    } else if (dither) {
-        int d = dither_offset(x, y);
-        r5 = clamp(((tex5.x * sr) >> 4) + d, 0, 255) >> 3;
-        g5 = clamp(((tex5.y * sg) >> 4) + d, 0, 255) >> 3;
-        b5 = clamp(((tex5.z * sb) >> 4) + d, 0, 255) >> 3;
+        r5 = tex_rgb.x;
+        g5 = tex_rgb.y;
+        b5 = tex_rgb.z;
+    } else if (dither && pc.color_mode != COLOR_MODE_NO_DITHER_15) {
+        int dx_d = (pc.color_mode == COLOR_MODE_SCALED_DITHER) ? x_hi : (x_hi / int(pc.scale));
+        int dy_d = (pc.color_mode == COLOR_MODE_SCALED_DITHER) ? y_hi : (y_hi / int(pc.scale));
+        int d = dither_offset(dx_d, dy_d);
+        r5 = clamp(((tex_rgb.x * sr) >> 4) + d, 0, 255) >> 3;
+        g5 = clamp(((tex_rgb.y * sg) >> 4) + d, 0, 255) >> 3;
+        b5 = clamp(((tex_rgb.z * sb) >> 4) + d, 0, 255) >> 3;
     } else {
-        r5 = min((tex5.x * sr) >> 7, 31);
-        g5 = min((tex5.y * sg) >> 7, 31);
-        b5 = min((tex5.z * sb) >> 7, 31);
+        r5 = min((tex_rgb.x * sr) >> 7, 31);
+        g5 = min((tex_rgb.y * sg) >> 7, 31);
+        b5 = min((tex_rgb.z * sb) >> 7, 31);
     }
 
     if (do_blend) {
-        ivec3 bl = blend_5bit(dst_px, r5, g5, b5, blend_mode);
+        ivec3 bl = blend_5bit_hi(dst_px, r5, g5, b5, blend_mode);
         r5 = bl.x;
         g5 = bl.y;
         b5 = bl.z;
@@ -731,6 +784,18 @@ void main() {
                         int y1 = y_hi / s;
                         if (steps == 0) {
                             hit = (x1 == p.aux0 && y1 == p.aux1);
+                        } else if (s == 1) {
+                            if ((flags & FLAG_LINE_Y_MAJOR) == 0u) {
+                                step_hi = (x_hi - p.aux0) * p.aux3;
+                                if (step_hi >= 0 && step_hi <= steps) {
+                                    hit = (((p.e0_b + p.e1_b * step_hi) >> 12) == y_hi);
+                                }
+                            } else {
+                                step_hi = (y_hi - p.aux1) * p.aux3;
+                                if (step_hi >= 0 && step_hi <= steps) {
+                                    hit = (((p.e0_a + p.e1_a * step_hi) >> 12) == x_hi);
+                                }
+                            }
                         } else if ((flags & FLAG_LINE_Y_MAJOR) == 0u) {
                             int steps_hi = steps * s;
                             step_hi = (x_hi - p.aux0 * s) * p.aux3;

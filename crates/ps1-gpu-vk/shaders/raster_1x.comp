@@ -22,6 +22,7 @@ layout(push_constant) uniform Push {
     uint cmd_count;
     int  tile_origin_x; // in 16px tiles
     int  tile_origin_y; // in 16px tiles
+    uint no_dither;     // 0 = native PS1 dither, 1 = disable 4x4 Bayer dithering
 } pc;
 
 shared uint s_mask[8];
@@ -212,7 +213,7 @@ void main() {
                     bool check_mask = (flags & FLAG_CHECK_MASK) != 0u;
                     uint set_mask   = ((flags & FLAG_SET_MASK) != 0u) ? 0x8000u : 0u;
                     bool semi_trans = (flags & FLAG_SEMI_TRANS) != 0u;
-                    bool dither     = (flags & FLAG_DITHER) != 0u;
+                    bool dither     = (flags & FLAG_DITHER) != 0u && (pc.no_dither == 0u);
                     uint blend_mode = (flags >> 9u) & 3u;
 
                     if (p.kind == PRIM_QUICK_FILL) {

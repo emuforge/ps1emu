@@ -1,0 +1,13 @@
+[package]
+name = "ps1-truecolor"
+description = "Optional PlayStation 24-bit true-color rendering and dithering control extra for ps1emu."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

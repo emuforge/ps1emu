@@ -96,7 +96,23 @@ impl DisplayDownsample {
     }
 }
 
-/// Runtime rendering configuration for an attached [`GpuBackend`].
+/// Color precision and dithering behavior for rendering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ColorPrecision {
+    /// Exact PlayStation 15-bit `RGB555` with native 1x 4x4 Bayer dithering.
+    #[default]
+    Native15Bit = 0,
+    /// 15-bit `RGB555` with 4x4 Bayer dithering evaluated at internal upscaled coordinates.
+    ScaledDither = 1,
+    /// 15-bit `RGB555` with 4x4 Bayer dithering disabled.
+    NoDither15Bit = 2,
+    /// Full 24-bit `RGB888` Gouraud shading, texture modulation, and 24-bit semi-transparency
+    /// blending without 15-bit quantization or dithering.
+    TrueColor24Bit = 3,
+}
+
+/// Runtime rendering configuration for an attached [`GpuBackend`] or software rasterizer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RenderConfig {
     /// Internal resolution multiplier (`1`, `2`, or `4`).
@@ -109,6 +125,8 @@ pub struct RenderConfig {
     pub fxaa: bool,
     /// Presentation downsampling (SSAA) mode applied when `scale > 1`.
     pub downsample: DisplayDownsample,
+    /// Color precision and dithering control (default: exact native 15-bit + 1x dither).
+    pub color_precision: ColorPrecision,
 }
 
 impl Default for RenderConfig {
@@ -119,6 +137,7 @@ impl Default for RenderConfig {
             anisotropy: 1,
             fxaa: false,
             downsample: DisplayDownsample::Off,
+            color_precision: ColorPrecision::Native15Bit,
         }
     }
 }
