@@ -133,12 +133,13 @@ memory card backup behavior on state load.
   packages, plus libretro/`forge-c` zips and lab tarballs. When the Vulkan GPU backend and OpenGL
   share the same GPU with external-memory/semaphore extensions, frames present with zero CPU copy.
   `ps1-r3000-jit` is enabled automatically on x86-64 Unix hosts.
-- **macOS (`universal`: `arm64` + `x86_64`, macOS 12+):** Unpack `ps1emu.app` from
-  `ps1emu-universal-macos.zip`. Uses Vulkan via MoltenVK when installed or falls back to the exact
-  1x CPU software GPU automatically. Pre-releases are ad-hoc signed; allow once in Privacy &
-  Security or run `xattr -dr com.apple.quarantine /Applications/ps1emu.app`.
-- **iOS (`arm64`):** Published as an unsigned/ad-hoc `.ipa` for sideloading, plus
-  `ps1emu_core.framework` (`forge-c`) for multi-system front ends.
+- **macOS (Apple silicon `arm64`, macOS 12+):** Unpack `ps1emu.app` from
+  `ps1emu-arm64-macos.zip`. `libMoltenVK.dylib` is bundled inside `Contents/Frameworks`, so Vulkan
+  works out of the box with no separate Vulkan SDK (falling back to exact 1x CPU software if
+  needed). Pre-releases are ad-hoc signed; allow once in Privacy & Security or run
+  `xattr -dr com.apple.quarantine /Applications/ps1emu.app`.
+- **iOS (`arm64`):** Published as an unsigned/ad-hoc `.ipa` (bundling `MoltenVK.framework`) for
+  sideloading, plus `ps1emu_core.framework` (`forge-c`) for multi-system front ends.
 - **Windows (`x86_64`):** Portable `.zip` with `ps1emu.exe` (static MSVC CRT) and companion
   `ps1emu_libretro.dll`. Uses Vulkan 1.1 when a Vulkan driver is available or falls back to the
   exact 1x CPU software GPU.
@@ -162,7 +163,7 @@ ps1emu --install-libretro ~/.config/retroarch/cores
 
 Standalone libretro archives are also published on the
 [releases page](https://github.com/emuforge/ps1emu/releases) for Linux (x86-64 and arm64, glibc
-and musl), macOS (universal), Windows (x86-64), and Android (arm64), alongside the iOS
+and musl), macOS (arm64), Windows (x86-64), and Android (arm64), alongside the iOS
 `ps1emu_core.framework` (`forge-c`) archive.
 
 In libretro mode:

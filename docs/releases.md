@@ -25,10 +25,10 @@ Built and attested by CI (see [Releasing](releasing.md) for exact filenames and 
 
 - **Linux (`x86_64` and `aarch64`, glibc 2.28+ and Alpine musl):** standalone `.AppImage` and
   `.tar.gz`, `ps1emu-lab` tarball, and libretro/`forge-c` core zip.
-- **macOS (`universal`: `arm64` + `x86_64`, macOS 12+):** `ps1emu.app` zip and universal
-  libretro/`forge-c` core zip.
-- **iOS (`arm64`):** unsigned/ad-hoc `.ipa` for sideloading and `ps1emu_core.framework`
-  (`forge-c`) zip.
+- **macOS (`arm64`, Apple silicon, macOS 12+):** `ps1emu.app` zip with bundled
+  `libMoltenVK.dylib` and arm64 libretro/`forge-c` core zip.
+- **iOS (`arm64`):** unsigned/ad-hoc `.ipa` with bundled `MoltenVK.framework` for sideloading
+  and `ps1emu_core.framework` (`forge-c`) zip.
 - **Windows (`x86_64`):** portable `.zip` with static MSVC CRT and standalone libretro/`forge-c`
   core zip.
 - **Android (`arm64`):** signed `.apk` and libretro/`forge-c` core zip.

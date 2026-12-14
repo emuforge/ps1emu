@@ -30,9 +30,9 @@ followed by the CI report. Published files (shown with `<prefix>` = `ps1emu-<com
 | `<prefix>-aarch64-linux-musl.AppImage`, `.tar.gz` | standalone Linux arm64 app (musl / Alpine) |
 | `<prefix>-aarch64-linux-musl-lab.tar.gz` | compatibility lab (`ps1emu-lab`) for Linux arm64 (musl) |
 | `<prefix>-aarch64-linux-musl-libretro.zip` | libretro + `forge-c` core (`ps1emu_libretro.so` and `.info`) for Linux arm64 musl |
-| `<prefix>-universal-macos.zip` | universal macOS app (`arm64` + `x86_64`, macOS 12+): unpack `ps1emu.app` |
-| `<prefix>-universal-macos-libretro.zip` | universal libretro + `forge-c` core (`ps1emu_libretro.dylib` and `.info`) for macOS |
-| `<prefix>-arm64-ios.ipa` | unsigned/ad-hoc iOS arm64 app for sideloading |
+| `<prefix>-arm64-macos.zip` | macOS Apple silicon app (`arm64`, macOS 12+) with bundled `libMoltenVK.dylib`: unpack `ps1emu.app` |
+| `<prefix>-arm64-macos-libretro.zip` | macOS Apple silicon libretro + `forge-c` core (`ps1emu_libretro.dylib` and `.info`) |
+| `<prefix>-arm64-ios.ipa` | unsigned/ad-hoc iOS arm64 app with bundled `MoltenVK.framework` for sideloading |
 | `<prefix>-arm64-ios-core.zip` | `forge-c` core framework (`ps1emu_core.framework`) for iOS arm64 |
 | `<prefix>-x86_64-windows.zip` | portable Windows x86-64 app (`ps1emu.exe` with static MSVC CRT and companion libretro DLL) |
 | `<prefix>-x86_64-windows-libretro.zip` | standalone Windows x86-64 libretro + `forge-c` core (`ps1emu_libretro.dll`, `.info`, and install script) |
@@ -74,11 +74,13 @@ LIBC=musl ../forge/release/check-linux.sh ps1emu target/release-linux-musl/dist 
 
 ## macOS, iOS, Windows, Android, and WebAssembly builds
 
-- **macOS (`universal`):** built on `macos-15` via `../forge/release/build-macos.sh .` combining
-  `aarch64-apple-darwin` and `x86_64-apple-darwin` into `ps1emu.app` and
-  `ps1emu_libretro.dylib`. Pre-releases are ad-hoc signed.
-- **iOS (`arm64`):** built on `macos-15` via `../forge/release/build-ios.sh .` targeting
-  `aarch64-apple-ios`, packaging an unsigned/ad-hoc `.ipa` and `ps1emu_core.framework`.
+- **macOS (`arm64` with MoltenVK):** built on `macos-15` with `ARCHS=arm64 MOLTENVK=brew
+  ../forge/release/build-macos.sh .`. Bundles Homebrew's `libMoltenVK.dylib` in
+  `Contents/Frameworks` (with its Apache-2.0 license in `Contents/Resources/licenses/`). Pre-releases
+  are ad-hoc signed.
+- **iOS (`arm64` with MoltenVK):** built on `macos-15` via `../forge/release/build-ios.sh .` with
+  Khronos `MoltenVK.framework` bundled into the unsigned/ad-hoc `.ipa`, plus
+  `ps1emu_core.framework`.
 - **Windows (`x86_64`):** built on `windows-latest` via `../forge/release/build-windows.sh .` with
   static MSVC CRT linking (`+crt-static`) and verified in-box system DLL imports.
 - **Android (`arm64`):** built on `ubuntu-latest` via `../forge/release/build-android.sh .`,
@@ -90,7 +92,7 @@ LIBC=musl ../forge/release/check-linux.sh ps1emu target/release-linux-musl/dist 
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `ci.yml` | pull requests, pushes to `main`, version tags (`[0-9].*`, `v[0-9].*`) | calls `emuforge/forge`'s `emulator.yml` (format, clippy, workspace tests, `forge-docs check`, `cargo-deny`) and `emulator-release.yml` (Linux x86-64/arm64 glibc + musl, macOS universal, iOS arm64, Windows x86-64, Android arm64, WebAssembly, and GitHub release publishing) |
+| `ci.yml` | pull requests, pushes to `main`, version tags (`[0-9].*`, `v[0-9].*`) | calls `emuforge/forge`'s `emulator.yml` (format, clippy, workspace tests, `forge-docs check`, `cargo-deny`) and `emulator-release.yml` (Linux x86-64/arm64 glibc + musl, macOS arm64 with MoltenVK, iOS arm64 with MoltenVK, Windows x86-64, Android arm64, WebAssembly, and GitHub release publishing) |
 | `report.yml` | completion of `ci.yml` | calls `emuforge/forge`'s `build-report.yml` to attach `ci-report.json`, post a Discord notification, and trigger a hub/site refresh |
 
 CI has no game files, external test archives, or Vulkan GPU attached; tests requiring external
