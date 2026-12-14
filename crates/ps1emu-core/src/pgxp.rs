@@ -76,9 +76,20 @@ pub trait PgxpBusHook: GtePrecisionHook + Send {
     /// `Memory + CPU` mode).
     fn on_cpu_gpr_sra(&mut self, dst: u8, src: u8, shamt: u8, val: u32, pending_reg: u8);
 
-    /// Propagate a low-bit flag update on a left-shifted GPR shadow when the upper payload bits
-    /// are unchanged (`Memory + CPU` mode).
+    /// Propagate a logical right shift `dst <- src >> shamt` (`SRL`, `Memory + CPU` mode).
+    fn on_cpu_gpr_srl(&mut self, dst: u8, src: u8, shamt: u8, val: u32, pending_reg: u8) {
+        let _ = (src, shamt, val);
+        self.on_cpu_gpr_invalidate(dst, pending_reg);
+    }
+
+    /// Propagate a bitwise low-bit flag update or X/Y halfword pack/extract (`Memory + CPU` mode).
     fn on_cpu_gpr_flag_op(&mut self, dst: u8, src_a: u8, src_b: u8, val: u32, pending_reg: u8);
+
+    /// Propagate an additive/subtractive operation (`ADD`/`ADDU`/`ADDI`/`ADDIU`/`SUB`/`SUBU`)
+    /// supporting shifted flags, X/Y recombine, and screen-offset tracking (`Memory + CPU` mode).
+    fn on_cpu_gpr_add_op(&mut self, dst: u8, src_a: u8, src_b: u8, val: u32, pending_reg: u8) {
+        self.on_cpu_gpr_flag_op(dst, src_a, src_b, val, pending_reg);
+    }
 
     /// Invalidate GPR shadow `dst` after a non-copy ALU write, committing `pending_reg`
     /// (`Memory + CPU` mode).
@@ -96,10 +107,28 @@ pub trait PgxpBusHook: GtePrecisionHook + Send {
     /// `Memory + CPU` mode).
     fn on_cpu_lw(&mut self, dst: u8, phys_addr: u32, val: u32, pending_reg: u8);
 
+    /// Schedule a partial 16-bit load-delay shadow into `dst` from `phys_addr` (`LH`/`LHU`,
+    /// `Memory + CPU` mode).
+    fn on_cpu_lh(&mut self, dst: u8, phys_addr: u32, val: u32, pending_reg: u8) {
+        let _ = (phys_addr, val);
+        self.on_cpu_load_invalidate(dst, pending_reg);
+    }
+
     /// Schedule an invalid load-delay shadow into `dst` (`Memory + CPU` mode).
     fn on_cpu_load_invalidate(&mut self, dst: u8, pending_reg: u8);
 
     /// Propagate GPR shadow `src` to physical address `phys_addr` (`SW`, before load-delay commit,
     /// `Memory + CPU` mode).
     fn on_cpu_sw(&mut self, src: u8, phys_addr: u32, val: u32);
+
+    /// Propagate or invalidate a 16-bit halfword shadow at `phys_addr` (`SH`, before load-delay
+    /// commit, `Memory + CPU` mode).
+    fn on_cpu_sh(&mut self, src: u8, phys_addr: u32, val: u32) {
+        let _ = (src, val);
+        if phys_addr < 0x0080_0000 {
+            self.invalidate_ram_word(phys_addr as usize);
+        } else if (0x1F80_0000..0x1F80_0400).contains(&phys_addr) {
+            self.invalidate_scratchpad_word((phys_addr & 0x3FF) as usize);
+        }
+    }
 }

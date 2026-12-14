@@ -1319,7 +1319,7 @@ impl Bus for BusState {
         let page = idx >> 12;
         self.jit_dirty_pages[page >> 6] |= 1u64 << (page & 63);
         self.jit_dirty_pages_any = true;
-        if self.pgxp.is_some() {
+        if self.pgxp.is_some() && !self.pgxp_needs_cpu() {
             self.pgxp_invalidate_ram(idx);
         }
     }
@@ -1377,7 +1377,7 @@ impl Bus for BusState {
         let b = value.to_le_bytes();
         self.scratchpad[idx] = b[0];
         self.scratchpad[idx + 1] = b[1];
-        if self.pgxp.is_some() {
+        if self.pgxp.is_some() && !self.pgxp_needs_cpu() {
             self.pgxp_invalidate_scratchpad(idx);
         }
     }
@@ -1476,7 +1476,7 @@ impl Bus for BusState {
             let page = idx >> 12;
             self.jit_dirty_pages[page >> 6] |= 1u64 << (page & 63);
             self.jit_dirty_pages_any = true;
-            if self.pgxp.is_some() {
+            if self.pgxp.is_some() && !self.pgxp_needs_cpu() {
                 self.pgxp_invalidate_ram(idx);
             }
             return;
@@ -1486,7 +1486,7 @@ impl Bus for BusState {
             let [b0, b1] = value.to_le_bytes();
             self.scratchpad[idx] = b0;
             self.scratchpad[idx + 1] = b1;
-            if self.pgxp.is_some() {
+            if self.pgxp.is_some() && !self.pgxp_needs_cpu() {
                 self.pgxp_invalidate_scratchpad(idx);
             }
             return;
@@ -1625,9 +1625,23 @@ impl Bus for BusState {
     }
 
     #[inline(always)]
+    fn on_cpu_gpr_srl(&mut self, dst: u8, src: u8, shamt: u8, val: u32, pending_reg: u8) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_cpu_gpr_srl(dst, src, shamt, val, pending_reg);
+        }
+    }
+
+    #[inline(always)]
     fn on_cpu_gpr_flag_op(&mut self, dst: u8, src_a: u8, src_b: u8, val: u32, pending_reg: u8) {
         if let Some(pgxp) = self.pgxp.as_mut() {
             pgxp.on_cpu_gpr_flag_op(dst, src_a, src_b, val, pending_reg);
+        }
+    }
+
+    #[inline(always)]
+    fn on_cpu_gpr_add_op(&mut self, dst: u8, src_a: u8, src_b: u8, val: u32, pending_reg: u8) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_cpu_gpr_add_op(dst, src_a, src_b, val, pending_reg);
         }
     }
 
@@ -1660,6 +1674,13 @@ impl Bus for BusState {
     }
 
     #[inline(always)]
+    fn on_cpu_lh(&mut self, dst: u8, phys_addr: u32, val: u32, pending_reg: u8) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_cpu_lh(dst, phys_addr, val, pending_reg);
+        }
+    }
+
+    #[inline(always)]
     fn on_cpu_load_invalidate(&mut self, dst: u8, pending_reg: u8) {
         if let Some(pgxp) = self.pgxp.as_mut() {
             pgxp.on_cpu_load_invalidate(dst, pending_reg);
@@ -1670,6 +1691,13 @@ impl Bus for BusState {
     fn on_cpu_sw(&mut self, src: u8, phys_addr: u32, val: u32) {
         if let Some(pgxp) = self.pgxp.as_mut() {
             pgxp.on_cpu_sw(src, phys_addr, val);
+        }
+    }
+
+    #[inline(always)]
+    fn on_cpu_sh(&mut self, src: u8, phys_addr: u32, val: u32) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_cpu_sh(src, phys_addr, val);
         }
     }
 

@@ -262,13 +262,18 @@ pub trait Bus {
     fn on_cpu_gpr_sll(&mut self, _dst: u8, _src: u8, _shamt: u8, _val: u32, _pending_reg: u8) {}
 
     /// Propagate an arithmetic right shift `dst <- (src as i32) >> shamt` (`SRA` with
-    /// `shamt > 0`), committing `pending_reg`. Restores a previously left-shifted `SXY` shadow.
+    /// `shamt > 0`), committing `pending_reg`. Restores a previously left-shifted `SXY` shadow
+    /// or extracts a high-16 `Y` component at `shamt == 16`.
     #[inline(always)]
     fn on_cpu_gpr_sra(&mut self, _dst: u8, _src: u8, _shamt: u8, _val: u32, _pending_reg: u8) {}
 
-    /// Propagate a low-bit flag update (`ADDI`/`ADDIU`/`ORI`/`ANDI`/`XORI`/`ADD`/`ADDU`/`OR`/
-    /// `AND`/`XOR`) on a left-shifted GPR shadow when the upper shifted payload bits are
-    /// unchanged, committing `pending_reg`.
+    /// Propagate a logical right shift `dst <- src >> shamt` (`SRL` with `shamt > 0`), committing
+    /// `pending_reg`. Used when games extract a high-16 `Y` coordinate via `SRL 16`.
+    #[inline(always)]
+    fn on_cpu_gpr_srl(&mut self, _dst: u8, _src: u8, _shamt: u8, _val: u32, _pending_reg: u8) {}
+
+    /// Propagate a bitwise low-bit flag update or X/Y halfword pack/extract (`ORI`/`ANDI`/`XORI`/
+    /// `OR`/`AND`/`XOR`), committing `pending_reg`.
     #[inline(always)]
     fn on_cpu_gpr_flag_op(
         &mut self,
@@ -278,6 +283,13 @@ pub trait Bus {
         _val: u32,
         _pending_reg: u8,
     ) {
+    }
+
+    /// Propagate an additive/subtractive GPR operation (`ADD`/`ADDU`/`ADDI`/`ADDIU`/`SUB`/`SUBU`)
+    /// supporting shifted flags, X/Y recombine, and screen-offset tracking, committing
+    /// `pending_reg`.
+    #[inline(always)]
+    fn on_cpu_gpr_add_op(&mut self, _dst: u8, _src_a: u8, _src_b: u8, _val: u32, _pending_reg: u8) {
     }
 
     /// Invalidate GPR shadow `dst` after a non-copy register write, committing `pending_reg`.
@@ -296,13 +308,21 @@ pub trait Bus {
     #[inline(always)]
     fn on_cpu_lw(&mut self, _dst: u8, _phys_addr: u32, _val: u32, _pending_reg: u8) {}
 
-    /// Schedule an invalid load-delay shadow into `dst` (`LB`/`LH`/`LWL`/`LWR`/`MFC0`/`CFC2`).
+    /// Schedule a partial 16-bit load-delay shadow into `dst` from `phys_addr` (`LH`/`LHU`).
+    #[inline(always)]
+    fn on_cpu_lh(&mut self, _dst: u8, _phys_addr: u32, _val: u32, _pending_reg: u8) {}
+
+    /// Schedule an invalid load-delay shadow into `dst` (`LB`/`LBU`/`LWL`/`LWR`/`MFC0`/`CFC2`).
     #[inline(always)]
     fn on_cpu_load_invalidate(&mut self, _dst: u8, _pending_reg: u8) {}
 
     /// Propagate GPR shadow `src` to physical address `phys_addr` (`SW`, before load-delay commit).
     #[inline(always)]
     fn on_cpu_sw(&mut self, _src: u8, _phys_addr: u32, _val: u32) {}
+
+    /// Propagate or invalidate a 16-bit halfword shadow at `phys_addr` (`SH`, before load-delay commit).
+    #[inline(always)]
+    fn on_cpu_sh(&mut self, _src: u8, _phys_addr: u32, _val: u32) {}
 }
 
 /// MIPS R3000A processor state.

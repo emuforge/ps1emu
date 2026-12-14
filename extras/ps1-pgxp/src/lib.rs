@@ -28,18 +28,32 @@ const VERTEX_CACHE_SIZE: usize = 4096;
 /// integer `(sx, sy)` for unclamped vertices.
 const DEFAULT_TOLERANCE: f32 = 2.0;
 
-/// Bitmask indicating `x` and `y` in [`PgxpValue`] are valid.
-pub const PGXP_FLAG_VALID_XY: u32 = 1 << 0;
+/// Bitmask indicating the low-16 `x` coordinate in [`PgxpValue`] is valid.
+pub const PGXP_FLAG_VALID_X: u32 = 1 << 0;
 
 /// Bitmask indicating `z` in [`PgxpValue`] is valid and positive.
 pub const PGXP_FLAG_VALID_Z: u32 = 1 << 1;
 
-/// Bitmask indicating all coordinates (`x`, `y`, `z`) in [`PgxpValue`] are valid.
-pub const PGXP_FLAG_VALID_ALL: u32 = PGXP_FLAG_VALID_XY | PGXP_FLAG_VALID_Z;
-
 /// Bitmask indicating the integer GTE `SXY` output was clamped to `[-1024, 1023]` while
 /// [`PgxpConfig::preserve_projection`] retained unclamped floating-point coordinates.
 pub const PGXP_FLAG_CLAMPED: u32 = 1 << 2;
+
+/// Bitmask indicating the high-16 `y` coordinate in [`PgxpValue`] is valid.
+pub const PGXP_FLAG_VALID_Y: u32 = 1 << 3;
+
+/// Bitmask indicating a single-component `y` value is currently stored in the low 16 bits of
+/// a GPR (for example, after `SRA 16`, `SRL 16`, or `LH`/`LHU` from `addr + 2`).
+const PGXP_FLAG_HALF_Y_LO: u32 = 1 << 4;
+
+/// Bitmask indicating a single-component `x` value is temporarily shifted into the high 16 bits
+/// of a GPR (for example, during a `SLL 16; SRA 16` 16-bit sign-extension sequence).
+const PGXP_FLAG_X_IN_HI: u32 = 1 << 5;
+
+/// Bitmask indicating both `x` and `y` in [`PgxpValue`] are valid.
+pub const PGXP_FLAG_VALID_XY: u32 = PGXP_FLAG_VALID_X | PGXP_FLAG_VALID_Y;
+
+/// Bitmask indicating all coordinates (`x`, `y`, `z`) in [`PgxpValue`] are valid.
+pub const PGXP_FLAG_VALID_ALL: u32 = PGXP_FLAG_VALID_XY | PGXP_FLAG_VALID_Z;
 
 /// Bit shift of the 4-bit left-shift count packed in [`PgxpValue::flags`] when a game
 /// shifts a packed `SXY` word left (`SLL`) to store flag bits in the low bits before
@@ -151,7 +165,56 @@ impl PgxpValue {
     #[inline]
     pub fn is_valid(&self) -> bool {
         (self.flags & PGXP_FLAG_VALID_ALL) == PGXP_FLAG_VALID_ALL
+            && (self.flags & (PGXP_FLAG_HALF_Y_LO | PGXP_FLAG_X_IN_HI)) == 0
             && self.x.is_finite()
+            && self.y.is_finite()
+            && self.z.is_finite()
+            && self.z > 0.0
+    }
+
+    /// Returns `true` when this shadow entry carries either a complete `(x, y, z)` vertex or
+    /// a valid single-component `x`/`y` halfword shadow with positive `z`.
+    #[must_use]
+    #[inline]
+    fn has_any_valid(&self) -> bool {
+        (self.flags & PGXP_FLAG_VALID_Z) != 0
+            && (self.flags & PGXP_FLAG_VALID_XY) != 0
+            && self.z.is_finite()
+            && self.z > 0.0
+            && ((self.flags & PGXP_FLAG_VALID_X) == 0 || self.x.is_finite())
+            && ((self.flags & PGXP_FLAG_VALID_Y) == 0 || self.y.is_finite())
+    }
+
+    /// Returns `true` when this unshifted entry has a valid `x` component in its low 16 bits.
+    #[inline]
+    fn has_x_lo(&self) -> bool {
+        (self.flags & (PGXP_FLAG_VALID_X | PGXP_FLAG_VALID_Z))
+            == (PGXP_FLAG_VALID_X | PGXP_FLAG_VALID_Z)
+            && (self.flags & (PGXP_FLAG_HALF_Y_LO | PGXP_FLAG_X_IN_HI)) == 0
+            && self.shift() == 0
+            && self.x.is_finite()
+            && self.z.is_finite()
+            && self.z > 0.0
+    }
+
+    /// Returns `true` when this unshifted entry has a valid `y` component in its high 16 bits.
+    #[inline]
+    fn has_y_hi(&self) -> bool {
+        (self.flags & (PGXP_FLAG_VALID_Y | PGXP_FLAG_VALID_Z))
+            == (PGXP_FLAG_VALID_Y | PGXP_FLAG_VALID_Z)
+            && (self.flags & (PGXP_FLAG_HALF_Y_LO | PGXP_FLAG_X_IN_HI)) == 0
+            && self.shift() == 0
+            && self.y.is_finite()
+            && self.z.is_finite()
+            && self.z > 0.0
+    }
+
+    /// Returns `true` when this unshifted entry carries a `y` component in its low 16 bits.
+    #[inline]
+    fn has_y_lo(&self) -> bool {
+        (self.flags & (PGXP_FLAG_VALID_Y | PGXP_FLAG_VALID_Z | PGXP_FLAG_HALF_Y_LO))
+            == (PGXP_FLAG_VALID_Y | PGXP_FLAG_VALID_Z | PGXP_FLAG_HALF_Y_LO)
+            && self.shift() == 0
             && self.y.is_finite()
             && self.z.is_finite()
             && self.z > 0.0
@@ -206,6 +269,131 @@ const fn pack_sxy_pair(xy: [i16; 2]) -> u32 {
 const fn cache_slot(raw_xy: u32) -> usize {
     // Knuth multiplicative hash mapped to VERTEX_CACHE_SIZE power-of-two slots.
     ((raw_xy.wrapping_mul(0x9E37_79B1)) >> 20) as usize & (VERTEX_CACHE_SIZE - 1)
+}
+
+/// Evaluate PGXP shadow propagation for bitwise / flag / halfword-pack operations
+/// (`AND`/`ANDI`/`OR`/`ORI`/`XOR`/`XORI`, plus shifted-flag and X/Y recombine paths of `ADD`/`ADDU`).
+#[inline]
+fn eval_bitwise_shadow(a: PgxpValue, b: PgxpValue, src_a: u8, src_b: u8, val: u32) -> PgxpValue {
+    // 1. Shifted low-bit flag packing (`SLL` + flag op + `SRA`).
+    let a_shifted = a.is_valid() && a.shift() > 0;
+    let b_shifted = b.is_valid() && b.shift() > 0;
+    let shifted_cand = match (a_shifted, b_shifted) {
+        (true, false) => Some(a),
+        (false, true) => Some(b),
+        (true, true) if src_a == src_b => Some(a),
+        _ => None,
+    };
+    if let Some(src_val) = shifted_cand {
+        let k = src_val.shift();
+        if ((val as i32) >> k) == ((src_val.raw_xy as i32) >> k) {
+            return src_val.with_shift(k, val);
+        }
+        return PgxpValue::INVALID;
+    }
+
+    // 2. Recombine an unshifted low-16 X shadow and an unshifted high-16 Y shadow (`OR`/`ADDU`).
+    if src_b != 0 && src_a != src_b {
+        if a.has_x_lo()
+            && b.has_y_hi()
+            && (a.raw_xy & 0xFFFF) == (val & 0xFFFF)
+            && (b.raw_xy & 0xFFFF_0000) == (val & 0xFFFF_0000)
+        {
+            return PgxpValue {
+                x: a.x,
+                y: b.y,
+                z: a.z,
+                flags: PGXP_FLAG_VALID_ALL | ((a.flags | b.flags) & PGXP_FLAG_CLAMPED),
+                raw_xy: val,
+            };
+        }
+        if b.has_x_lo()
+            && a.has_y_hi()
+            && (b.raw_xy & 0xFFFF) == (val & 0xFFFF)
+            && (a.raw_xy & 0xFFFF_0000) == (val & 0xFFFF_0000)
+        {
+            return PgxpValue {
+                x: b.x,
+                y: a.y,
+                z: b.z,
+                flags: PGXP_FLAG_VALID_ALL | ((a.flags | b.flags) & PGXP_FLAG_CLAMPED),
+                raw_xy: val,
+            };
+        }
+    }
+
+    // 3. Extract low-16 X (`ANDI 0xFFFF` / `AND`) or high-16 Y (`AND 0xFFFF_0000`) from a single operand.
+    let a_any = a.has_any_valid() && a.shift() == 0;
+    let b_any = b.has_any_valid() && b.shift() == 0;
+    let single = match (a_any, b_any) {
+        (true, false) => Some(a),
+        (false, true) => Some(b),
+        _ => None,
+    };
+    if let Some(s) = single {
+        if s.has_x_lo() && val == (s.raw_xy & 0xFFFF) {
+            return PgxpValue {
+                x: s.x,
+                y: 0.0,
+                z: s.z,
+                flags: PGXP_FLAG_VALID_X | PGXP_FLAG_VALID_Z | (s.flags & PGXP_FLAG_CLAMPED),
+                raw_xy: val,
+            };
+        }
+        if s.has_y_hi() && val == (s.raw_xy & 0xFFFF_0000) {
+            return PgxpValue {
+                x: 0.0,
+                y: s.y,
+                z: s.z,
+                flags: PGXP_FLAG_VALID_Y | PGXP_FLAG_VALID_Z | (s.flags & PGXP_FLAG_CLAMPED),
+                raw_xy: val,
+            };
+        }
+    }
+
+    PgxpValue::INVALID
+}
+
+/// Apply an integer screen-offset adjustment (`ADD`/`ADDU`/`ADDI`/`ADDIU`/`SUB`/`SUBU`) to an
+/// unshifted full vertex or single X/Y coordinate component while preserving sub-pixel fractions.
+#[inline]
+fn apply_screen_offset(v: PgxpValue, val: u32) -> PgxpValue {
+    if v.is_valid() {
+        let old_x = v.raw_xy as i16;
+        let old_y = (v.raw_xy >> 16) as i16;
+        let new_x = val as i16;
+        let new_y = (val >> 16) as i16;
+        let dx = i32::from(new_x) - i32::from(old_x);
+        let dy = i32::from(new_y) - i32::from(old_y);
+        if dx.abs() <= 1024 && dy.abs() <= 1024 && new_x.abs() <= 2048 && new_y.abs() <= 2048 {
+            return PgxpValue {
+                x: v.x + dx as f32,
+                y: v.y + dy as f32,
+                z: v.z,
+                flags: v.flags,
+                raw_xy: val,
+            };
+        }
+        return PgxpValue::INVALID;
+    }
+    if v.has_x_lo() && (v.flags & PGXP_FLAG_VALID_Y) == 0 {
+        let old_x = v.raw_xy as i16;
+        let new_x = val as i16;
+        let dx = i32::from(new_x) - i32::from(old_x);
+        if dx.abs() <= 1024 && new_x.abs() <= 2048 {
+            return PgxpValue { x: v.x + dx as f32, y: 0.0, z: v.z, flags: v.flags, raw_xy: val };
+        }
+        return PgxpValue::INVALID;
+    }
+    if v.has_y_lo() {
+        let old_y = v.raw_xy as i16;
+        let new_y = val as i16;
+        let dy = i32::from(new_y) - i32::from(old_y);
+        if dy.abs() <= 1024 && new_y.abs() <= 2048 {
+            return PgxpValue { x: 0.0, y: v.y + dy as f32, z: v.z, flags: v.flags, raw_xy: val };
+        }
+    }
+    PgxpValue::INVALID
 }
 
 /// Complete PGXP runtime state implementing [`GtePrecisionHook`] and [`PgxpBusHook`].
@@ -422,7 +610,7 @@ impl PgxpState {
                 let mask = self.ram_shadow.len() - 1;
                 let word_idx = ((phys_addr >> 2) as usize) & mask;
                 self.ram_shadow[word_idx] = val;
-                self.set_ram_valid_bit(word_idx, val.is_valid());
+                self.set_ram_valid_bit(word_idx, val.has_any_valid());
             }
         } else if (0x1F80_0000..0x1F80_0400).contains(&phys_addr)
             && !self.scratchpad_shadow.is_empty()
@@ -496,7 +684,7 @@ impl PgxpState {
         }
         self.gpr_shadow[idx] = val;
         let bit = 1u32 << idx;
-        if val.is_valid() {
+        if val.has_any_valid() {
             self.gpr_valid_mask |= bit;
         } else {
             self.gpr_valid_mask &= !bit;
@@ -507,7 +695,7 @@ impl PgxpState {
     #[inline]
     fn set_pending_gpr_load(&mut self, reg: u8, val: PgxpValue) {
         self.pending_gpr_load = (reg, val);
-        if reg != 0 && val.is_valid() {
+        if reg != 0 && val.has_any_valid() {
             self.gpr_valid_mask |= 1;
         } else {
             self.gpr_valid_mask &= !1;
@@ -736,7 +924,7 @@ impl PgxpBusHook for PgxpState {
         let src_val = self.gpr_shadow[(src & 31) as usize];
         self.commit_pending_unless(pending_reg, dst);
         if dst != 0 {
-            let entry = if src_val.is_valid() && src_val.raw_xy == val {
+            let entry = if src_val.has_any_valid() && src_val.raw_xy == val {
                 src_val
             } else {
                 PgxpValue::INVALID
@@ -750,16 +938,45 @@ impl PgxpBusHook for PgxpState {
         let src_val = self.gpr_shadow[(src & 31) as usize];
         self.commit_pending_unless(pending_reg, dst);
         if dst != 0 {
-            let new_shift = src_val.shift().saturating_add(shamt);
-            let entry = if src_val.is_valid()
-                && shamt > 0
-                && new_shift <= 15
-                && src_val.raw_xy.wrapping_shl(u32::from(shamt)) == val
-                && ((val as i32) >> shamt) as u32 == src_val.raw_xy
-            {
-                src_val.with_shift(new_shift, val)
+            let entry = if shamt == 16 && src_val.raw_xy.wrapping_shl(16) == val {
+                if src_val.has_y_lo() {
+                    // Shift extracted low-16 Y back into high 16 bits for `OR` repacking.
+                    PgxpValue {
+                        x: 0.0,
+                        y: src_val.y,
+                        z: src_val.z,
+                        flags: PGXP_FLAG_VALID_Y
+                            | PGXP_FLAG_VALID_Z
+                            | (src_val.flags & PGXP_FLAG_CLAMPED),
+                        raw_xy: val,
+                    }
+                } else if src_val.has_x_lo() {
+                    // `SLL 16` before `SRA 16` to sign-extend X in the low 16 bits.
+                    PgxpValue {
+                        x: src_val.x,
+                        y: 0.0,
+                        z: src_val.z,
+                        flags: PGXP_FLAG_VALID_X
+                            | PGXP_FLAG_VALID_Z
+                            | PGXP_FLAG_X_IN_HI
+                            | (src_val.flags & PGXP_FLAG_CLAMPED),
+                        raw_xy: val,
+                    }
+                } else {
+                    PgxpValue::INVALID
+                }
             } else {
-                PgxpValue::INVALID
+                let new_shift = src_val.shift().saturating_add(shamt);
+                if src_val.is_valid()
+                    && shamt > 0
+                    && new_shift <= 15
+                    && src_val.raw_xy.wrapping_shl(u32::from(shamt)) == val
+                    && ((val as i32) >> shamt) as u32 == src_val.raw_xy
+                {
+                    src_val.with_shift(new_shift, val)
+                } else {
+                    PgxpValue::INVALID
+                }
             };
             self.set_gpr_shadow(dst, entry);
         }
@@ -771,12 +988,67 @@ impl PgxpBusHook for PgxpState {
         self.commit_pending_unless(pending_reg, dst);
         if dst != 0 {
             let cur_shift = src_val.shift();
-            let entry = if src_val.is_valid()
+            let entry = if shamt == 16 && ((src_val.raw_xy as i32) >> 16) as u32 == val {
+                if (src_val.flags & PGXP_FLAG_X_IN_HI) != 0
+                    && (src_val.flags & (PGXP_FLAG_VALID_X | PGXP_FLAG_VALID_Z))
+                        == (PGXP_FLAG_VALID_X | PGXP_FLAG_VALID_Z)
+                    && cur_shift == 0
+                {
+                    // Finish `SLL 16; SRA 16` sign-extension of X into the low 16 bits.
+                    PgxpValue {
+                        x: src_val.x,
+                        y: 0.0,
+                        z: src_val.z,
+                        flags: PGXP_FLAG_VALID_X
+                            | PGXP_FLAG_VALID_Z
+                            | (src_val.flags & PGXP_FLAG_CLAMPED),
+                        raw_xy: val,
+                    }
+                } else if src_val.has_y_hi() {
+                    // Extract signed high-16 Y component into the low 16 bits.
+                    PgxpValue {
+                        x: 0.0,
+                        y: src_val.y,
+                        z: src_val.z,
+                        flags: PGXP_FLAG_VALID_Y
+                            | PGXP_FLAG_VALID_Z
+                            | PGXP_FLAG_HALF_Y_LO
+                            | (src_val.flags & PGXP_FLAG_CLAMPED),
+                        raw_xy: val,
+                    }
+                } else {
+                    PgxpValue::INVALID
+                }
+            } else if src_val.is_valid()
                 && shamt > 0
                 && shamt <= cur_shift
                 && ((src_val.raw_xy as i32) >> shamt) as u32 == val
             {
                 src_val.with_shift(cur_shift - shamt, val)
+            } else {
+                PgxpValue::INVALID
+            };
+            self.set_gpr_shadow(dst, entry);
+        }
+    }
+
+    #[inline]
+    fn on_cpu_gpr_srl(&mut self, dst: u8, src: u8, shamt: u8, val: u32, pending_reg: u8) {
+        let src_val = self.gpr_shadow[(src & 31) as usize];
+        self.commit_pending_unless(pending_reg, dst);
+        if dst != 0 {
+            let entry = if shamt == 16 && src_val.has_y_hi() && (src_val.raw_xy >> 16) == val {
+                // Extract unsigned high-16 Y component into the low 16 bits.
+                PgxpValue {
+                    x: 0.0,
+                    y: src_val.y,
+                    z: src_val.z,
+                    flags: PGXP_FLAG_VALID_Y
+                        | PGXP_FLAG_VALID_Z
+                        | PGXP_FLAG_HALF_Y_LO
+                        | (src_val.flags & PGXP_FLAG_CLAMPED),
+                    raw_xy: val,
+                }
             } else {
                 PgxpValue::INVALID
             };
@@ -791,26 +1063,33 @@ impl PgxpBusHook for PgxpState {
             if src_b != 0 { self.gpr_shadow[(src_b & 31) as usize] } else { PgxpValue::INVALID };
         self.commit_pending_unless(pending_reg, dst);
         if dst != 0 {
-            let a_shifted = a.is_valid() && a.shift() > 0;
-            let b_shifted = b.is_valid() && b.shift() > 0;
-            // Preserve only when a single operand holds a left-shifted vertex word and the
-            // arithmetic/bitwise operation left all upper coordinate bits untouched.
-            let candidate = match (a_shifted, b_shifted) {
-                (true, false) => Some(a),
-                (false, true) => Some(b),
-                (true, true) if src_a == src_b => Some(a),
-                _ => None,
-            };
-            let entry = if let Some(src_val) = candidate {
-                let k = src_val.shift();
-                if ((val as i32) >> k) == ((src_val.raw_xy as i32) >> k) {
-                    src_val.with_shift(k, val)
-                } else {
-                    PgxpValue::INVALID
+            let entry = eval_bitwise_shadow(a, b, src_a, src_b, val);
+            self.set_gpr_shadow(dst, entry);
+        }
+    }
+
+    #[inline]
+    fn on_cpu_gpr_add_op(&mut self, dst: u8, src_a: u8, src_b: u8, val: u32, pending_reg: u8) {
+        let a = self.gpr_shadow[(src_a & 31) as usize];
+        let b =
+            if src_b != 0 { self.gpr_shadow[(src_b & 31) as usize] } else { PgxpValue::INVALID };
+        self.commit_pending_unless(pending_reg, dst);
+        if dst != 0 {
+            let mut entry = eval_bitwise_shadow(a, b, src_a, src_b, val);
+            if !entry.has_any_valid() {
+                // Screen-offset adjustment when exactly one operand carries an unshifted vertex
+                // or single X/Y coordinate component.
+                let a_ok = a.has_any_valid() && a.shift() == 0;
+                let b_ok = b.has_any_valid() && b.shift() == 0;
+                let single = match (a_ok, b_ok) {
+                    (true, false) => Some(a),
+                    (false, true) => Some(b),
+                    _ => None,
+                };
+                if let Some(v) = single {
+                    entry = apply_screen_offset(v, val);
                 }
-            } else {
-                PgxpValue::INVALID
-            };
+            }
             self.set_gpr_shadow(dst, entry);
         }
     }
@@ -849,7 +1128,40 @@ impl PgxpBusHook for PgxpState {
         let mem = self.read_mem_shadow(phys_addr);
         self.commit_pending_unless(pending_reg, dst);
         if dst != 0 {
-            let entry = if mem.is_valid() && mem.raw_xy == val { mem } else { PgxpValue::INVALID };
+            let entry =
+                if mem.has_any_valid() && mem.raw_xy == val { mem } else { PgxpValue::INVALID };
+            self.set_pending_gpr_load(dst, entry);
+        }
+    }
+
+    #[inline]
+    fn on_cpu_lh(&mut self, dst: u8, phys_addr: u32, val: u32, pending_reg: u8) {
+        let mem = self.read_mem_shadow(phys_addr & !3);
+        let hi_half = (phys_addr & 2) != 0;
+        self.commit_pending_unless(pending_reg, dst);
+        if dst != 0 {
+            let entry = if !hi_half && mem.has_x_lo() && (mem.raw_xy as u16) == (val as u16) {
+                PgxpValue {
+                    x: mem.x,
+                    y: 0.0,
+                    z: mem.z,
+                    flags: PGXP_FLAG_VALID_X | PGXP_FLAG_VALID_Z | (mem.flags & PGXP_FLAG_CLAMPED),
+                    raw_xy: val,
+                }
+            } else if hi_half && mem.has_y_hi() && ((mem.raw_xy >> 16) as u16) == (val as u16) {
+                PgxpValue {
+                    x: 0.0,
+                    y: mem.y,
+                    z: mem.z,
+                    flags: PGXP_FLAG_VALID_Y
+                        | PGXP_FLAG_VALID_Z
+                        | PGXP_FLAG_HALF_Y_LO
+                        | (mem.flags & PGXP_FLAG_CLAMPED),
+                    raw_xy: val,
+                }
+            } else {
+                PgxpValue::INVALID
+            };
             self.set_pending_gpr_load(dst, entry);
         }
     }
@@ -865,12 +1177,59 @@ impl PgxpBusHook for PgxpState {
     #[inline]
     fn on_cpu_sw(&mut self, src: u8, phys_addr: u32, val: u32) {
         let gpr = self.gpr_shadow[(src & 31) as usize];
-        let entry = if gpr.is_valid() && gpr.raw_xy == val { gpr } else { PgxpValue::INVALID };
         if phys_addr == 0x1F80_1810 {
-            self.direct_gp0_pending = if entry.is_valid() { Some(entry) } else { None };
+            let entry = if gpr.is_valid() && gpr.raw_xy == val { Some(gpr) } else { None };
+            self.direct_gp0_pending = entry;
         } else {
+            let entry =
+                if gpr.has_any_valid() && gpr.raw_xy == val { gpr } else { PgxpValue::INVALID };
             self.write_mem_shadow(phys_addr, entry);
         }
+    }
+
+    #[inline]
+    fn on_cpu_sh(&mut self, src: u8, phys_addr: u32, val: u32) {
+        let word_addr = phys_addr & !3;
+        let hi_half = (phys_addr & 2) != 0;
+        let gpr = self.gpr_shadow[(src & 31) as usize];
+        let mut mem = self.read_mem_shadow(word_addr);
+        if mem.shift() != 0 || (mem.flags & (PGXP_FLAG_HALF_Y_LO | PGXP_FLAG_X_IN_HI)) != 0 {
+            mem = PgxpValue::INVALID;
+        }
+        if !hi_half {
+            if gpr.has_x_lo() && (gpr.raw_xy as u16) == (val as u16) {
+                mem.x = gpr.x;
+                if (mem.flags & PGXP_FLAG_VALID_Y) == 0 || mem.z <= 0.0 || !mem.z.is_finite() {
+                    mem.z = gpr.z;
+                }
+                mem.flags = (mem.flags & (PGXP_FLAG_VALID_Y | PGXP_FLAG_CLAMPED))
+                    | PGXP_FLAG_VALID_X
+                    | PGXP_FLAG_VALID_Z
+                    | (gpr.flags & PGXP_FLAG_CLAMPED);
+                mem.raw_xy = (mem.raw_xy & 0xFFFF_0000) | (val & 0xFFFF);
+            } else {
+                mem.flags &= !PGXP_FLAG_VALID_X;
+                if (mem.flags & PGXP_FLAG_VALID_Y) == 0 {
+                    mem = PgxpValue::INVALID;
+                }
+            }
+        } else if gpr.has_y_lo() && (gpr.raw_xy as u16) == (val as u16) {
+            mem.y = gpr.y;
+            if (mem.flags & PGXP_FLAG_VALID_X) == 0 || mem.z <= 0.0 || !mem.z.is_finite() {
+                mem.z = gpr.z;
+            }
+            mem.flags = (mem.flags & (PGXP_FLAG_VALID_X | PGXP_FLAG_CLAMPED))
+                | PGXP_FLAG_VALID_Y
+                | PGXP_FLAG_VALID_Z
+                | (gpr.flags & PGXP_FLAG_CLAMPED);
+            mem.raw_xy = (mem.raw_xy & 0x0000_FFFF) | ((val & 0xFFFF) << 16);
+        } else {
+            mem.flags &= !PGXP_FLAG_VALID_Y;
+            if (mem.flags & PGXP_FLAG_VALID_X) == 0 {
+                mem = PgxpValue::INVALID;
+            }
+        }
+        self.write_mem_shadow(word_addr, mem);
     }
 }
 
@@ -1727,5 +2086,155 @@ mod tests {
         assert_eq!(jit_tris, interp_tris, "JIT PGXP Memory + CPU must match interpreter exactly");
         assert!(jit_tris[0].0.is_some(), "triangle 0 must carry valid PGXP vertices");
         assert!(jit_tris[1].0.is_none(), "triangle 1 invalidated vertices must drop PGXP");
+    }
+
+    #[test]
+    fn pgxp_memory_cpu_tracks_halfword_split_repack_and_screen_offsets() {
+        const fn insn_andi(rt: u32, rs: u32, imm: u16) -> u32 {
+            (0x0C << 26) | (rs << 21) | (rt << 16) | (imm as u32)
+        }
+        const fn insn_sll(rd: u32, rt: u32, sh: u32) -> u32 {
+            (rt << 16) | (rd << 11) | (sh << 6)
+        }
+        const fn insn_srl(rd: u32, rt: u32, sh: u32) -> u32 {
+            (rt << 16) | (rd << 11) | (sh << 6) | 0x02
+        }
+        const fn insn_sra(rd: u32, rt: u32, sh: u32) -> u32 {
+            (rt << 16) | (rd << 11) | (sh << 6) | 0x03
+        }
+        const fn insn_lh(rt: u32, rs: u32, off: i16) -> u32 {
+            (0x21 << 26) | (rs << 21) | (rt << 16) | ((off as u16) as u32)
+        }
+        const fn insn_lhu(rt: u32, rs: u32, off: i16) -> u32 {
+            (0x25 << 26) | (rs << 21) | (rt << 16) | ((off as u16) as u32)
+        }
+        const fn insn_sh(rt: u32, rs: u32, off: i16) -> u32 {
+            (0x29 << 26) | (rs << 21) | (rt << 16) | ((off as u16) as u32)
+        }
+
+        let run_case = |use_jit: bool| -> (Vec<RecordedTriangle>, [(f32, f32, f32); 3]) {
+            let mut sys = System::default();
+            sys.cpu.cop0.sr |= 1 << 30;
+            sys.cpu.icache.control = 1 << 11;
+
+            let recorded = Arc::new(Mutex::new(Vec::new()));
+            sys.set_gpu_backend(Some(Box::new(RecordingBackend {
+                triangles: Arc::clone(&recorded),
+                config: RenderConfig::default(),
+            })));
+            #[cfg(all(target_arch = "x86_64", unix))]
+            if use_jit {
+                let jit = ps1_r3000_jit::R3000Jit::new().expect("allocate JIT");
+                sys.set_cpu_runner(Some(Box::new(jit)));
+            }
+            let _ = use_jit;
+            sys.set_pgxp(Some(Box::new(PgxpState::new(PgxpConfig {
+                mode: PgxpMode::MemoryCpu,
+                vertex_cache: false,
+                ..PgxpConfig::default()
+            }))));
+
+            sys.bus.gpu.write_gp0(0xE300_0000);
+            sys.bus.gpu.write_gp0(0xE400_0000 | (239 << 10) | 319);
+            sys.bus.gpu.write_gp0(0xE500_0000);
+            let expected = setup_subpixel_gte(&mut sys.bus.gte);
+
+            // Transform 3 vertices with RTPT, then exercise all 3 advanced CPU vertex pipelines:
+            // - V0: SWC2 to RAM -> LH (+0) & LHU (+2) -> ADDIU (+8, -4) -> SH (+0) & SH (+2) into GP0 pkt!
+            // - V1: MFC2 -> ANDI 0xFFFF (X) & SRA 16 (Y) -> ADDIU (+6, +5) -> ANDI 0xFFFF & SLL 16 -> OR -> SW!
+            // - V2: MFC2 -> packed 32-bit ADDU (+10, -2) -> SLL 16; SRA 16 (X) & SRL 16 (Y) -> SLL 16 -> OR -> SW!
+            let prog = [
+                insn_rtpt(),
+                insn_lui(4, 0x8002), // $a0 = packet base 0x8002_0000
+                insn_lui(5, 0x1F80), // $a1 = I/O base
+                // V0 via SWC2 -> LH/LHU -> ADDIU -> SH/SH
+                insn_swc2(12, 4, 0x0100),
+                insn_lh(8, 4, 0x0100),
+                insn_lhu(9, 4, 0x0102),
+                0,
+                insn_addiu(8, 8, 8),  // x0 + 8
+                insn_addiu(9, 9, -4), // y0 - 4
+                insn_sh(8, 4, 8),
+                insn_sh(9, 4, 10),
+                // V1 via MFC2 -> ANDI 0xFFFF / SRA 16 -> ADDIU -> SLL 16 -> OR -> SW
+                insn_mfc2(10, 13),
+                0,
+                insn_andi(11, 10, 0xFFFF),
+                insn_sra(12, 10, 16),
+                insn_addiu(11, 11, 6), // x1 + 6
+                insn_addiu(12, 12, 5), // y1 + 5
+                insn_andi(11, 11, 0xFFFF),
+                insn_sll(12, 12, 16),
+                insn_or(13, 11, 12),
+                insn_sw(13, 4, 12),
+                // V2 via MFC2 -> packed ADDU (+10, -2) -> SLL 16/SRA 16 (X) & SRL 16 (Y) -> SLL 16 -> OR -> SW
+                insn_mfc2(14, 14),
+                insn_lui(15, 0xFFFE), // -2 in high 16
+                insn_ori(15, 15, 10), // +10 in low 16
+                insn_addu(14, 14, 15),
+                insn_sll(16, 14, 16),
+                insn_sra(16, 16, 16),
+                insn_andi(16, 16, 0xFFFF),
+                insn_srl(17, 14, 16),
+                insn_sll(17, 17, 16),
+                insn_or(18, 16, 17),
+                insn_sw(18, 4, 16),
+                // Write header & flat triangle command
+                insn_lui(22, 0x04FF),
+                insn_ori(22, 22, 0xFFFF),
+                insn_sw(22, 4, 0),
+                insn_lui(23, 0x2000),
+                insn_ori(23, 23, 0x00FF),
+                insn_sw(23, 4, 4),
+                // Trigger DMA2
+                insn_ori(24, 0, 0x0800),
+                insn_sw(24, 5, 0x10F0),
+                insn_lui(25, 0x0002),
+                insn_sw(25, 5, 0x10A0),
+                insn_sw(0, 5, 0x10A4),
+                insn_lui(26, 0x0100),
+                insn_ori(26, 26, 0x0401),
+                insn_sw(26, 5, 0x10A8),
+                insn_beq_self(),
+                0,
+            ];
+            write_code(&mut sys, 0x8001_0000, &prog);
+            sys.cpu.set_pc(0x8001_0000);
+            sys.run_cycles(400);
+
+            (recorded.lock().unwrap().clone(), expected)
+        };
+
+        let (interp_tris, expected) = run_case(false);
+        assert_eq!(interp_tris.len(), 1);
+        let pv = interp_tris[0]
+            .0
+            .expect("expected full PGXP vertices across halfword/repack/offset ops");
+        let offsets = [(8.0f32, -4.0f32), (6.0, 5.0), (10.0, -2.0)];
+        for (i, (&(ex, ey, ez), &(dx, dy))) in expected.iter().zip(offsets.iter()).enumerate() {
+            assert!(pv[i].valid, "v{i} invalid: pv={pv:?}");
+            assert!(
+                (pv[i].x - (ex + dx)).abs() < 1e-3,
+                "v{i}.x mismatch: got {}, expected {}",
+                pv[i].x,
+                ex + dx
+            );
+            assert!(
+                (pv[i].y - (ey + dy)).abs() < 1e-3,
+                "v{i}.y mismatch: got {}, expected {}",
+                pv[i].y,
+                ey + dy
+            );
+            assert!((pv[i].z - ez).abs() < 1e-3, "v{i}.z mismatch: got {}, expected {ez}", pv[i].z);
+        }
+
+        #[cfg(all(target_arch = "x86_64", unix))]
+        {
+            let (jit_tris, _) = run_case(true);
+            assert_eq!(
+                jit_tris, interp_tris,
+                "JIT must match interpreter bit-for-bit on halfword/repack/offset PGXP ops"
+            );
+        }
     }
 }

@@ -43,7 +43,7 @@ If somebody is missing or something is wrong, please say so: that comes first.
 - **Native fast paths (`ps1-r3000-jit` and `ps1-gpu-vk`):** optional native-only crates that plug into the pure-Rust
   core without touching WebAssembly: a cycle-exact x86_64 Unix R3000A dynamic recompiler on `forge-jit-memory` (100%
   byte-for-byte identical screen and audio output to the interpreter) and a Vulkan 1.1 compute GPU backend (with MoltenVK
-  support on macOS and iOS) providing 1x bit-exact rendering, 2x/4x upscaling, nearest/bilinear/sprite-safe/3-point/xBR/JINC2
+  support on macOS and iOS) providing 1x bit-exact rendering, 2x-9x upscaling (including 3x 720p, 5x 1080p, 6x 1440p, 9x 4K), nearest/bilinear/sprite-safe/3-point/xBR/JINC2
   and anisotropic texture filtering, 24-bit True Color, PGXP geometry precision, Box/Adaptive 1x SSAA downsampling, FXAA,
   and Unix zero-copy `Screen::share` presentation ([performance](performance.md)).
 - **Standalone, libretro/C API, and WebAssembly:** desktop app with DualShock/Digital controls, live-switchable native

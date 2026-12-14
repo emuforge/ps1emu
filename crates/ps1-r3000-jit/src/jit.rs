@@ -1081,6 +1081,7 @@ enum SlowStoreKind {
     Other,
     Swc2(u8),
     SwCpu(u8),
+    ShCpu(u8),
 }
 
 enum ColdStub {
@@ -1256,13 +1257,13 @@ fn emit_pgxp_gpr_move(asm: &mut Asm, dst: u8, src: u8, pending_load: Option<u8>)
     asm.patch_here(skip);
 }
 
-/// Guarded PGXP CPU `SLL` / `SRA` propagation (result value in `eax`).
+/// Guarded PGXP CPU `SLL` / `SRA` / `SRL` propagation (result value in `eax`).
 fn emit_pgxp_gpr_shift(
     asm: &mut Asm,
     dst: u8,
     src: u8,
     shamt: u8,
-    is_sra: bool,
+    kind: u8, // 0 = SLL, 1 = SRA, 2 = SRL
     pending_load: Option<u8>,
 ) {
     if dst == 0 {
@@ -1278,17 +1279,17 @@ fn emit_pgxp_gpr_shift(
     asm.mov32_ri(Reg::Rdx, u32::from(src));
     asm.mov32_ri(Reg::Rcx, u32::from(shamt));
     asm.mov32_ri(Reg::R9, u32::from(pending_load.unwrap_or(0)));
-    let helper = if is_sra {
-        jit_pgxp_gpr_sra as *const () as usize
-    } else {
-        jit_pgxp_gpr_sll as *const () as usize
+    let helper = match kind {
+        1 => jit_pgxp_gpr_sra as *const () as usize,
+        2 => jit_pgxp_gpr_srl as *const () as usize,
+        _ => jit_pgxp_gpr_sll as *const () as usize,
     };
     asm.mov64_ri(Reg::Rax, helper as u64);
     asm.call_reg(Reg::Rax);
     asm.patch_here(skip);
 }
 
-/// Guarded PGXP CPU low-bit flag-op propagation on shifted vertices (result value in `eax`).
+/// Guarded PGXP CPU bitwise flag/halfword-pack propagation (result value in `eax`).
 fn emit_pgxp_gpr_flag_op(asm: &mut Asm, dst: u8, src_a: u8, src_b: u8, pending_load: Option<u8>) {
     if dst == 0 {
         emit_pgxp_commit_pending(asm, pending_load);
@@ -1311,6 +1312,29 @@ fn emit_pgxp_gpr_flag_op(asm: &mut Asm, dst: u8, src_a: u8, src_b: u8, pending_l
     asm.patch_here(skip);
 }
 
+/// Guarded PGXP CPU additive/subtractive offset/recombine propagation (result value in `eax`).
+fn emit_pgxp_gpr_add_op(asm: &mut Asm, dst: u8, src_a: u8, src_b: u8, pending_load: Option<u8>) {
+    if dst == 0 {
+        emit_pgxp_commit_pending(asm, pending_load);
+        return;
+    }
+    let mask = pgxp_reg_bit(dst)
+        | pgxp_reg_bit(src_a)
+        | pgxp_reg_bit(src_b)
+        | pgxp_pending_mask(pending_load);
+    asm.test32_mi(Reg::Rbp, OFF_PGXP_MASK, mask);
+    let skip = asm.jcc_rel32(Cc::E);
+    asm.mov32_rr(Reg::R8, Reg::Rax);
+    asm.mov64_rr(Reg::Rdi, Reg::Rbp);
+    asm.mov32_ri(Reg::Rsi, u32::from(dst));
+    asm.mov32_ri(Reg::Rdx, u32::from(src_a));
+    asm.mov32_ri(Reg::Rcx, u32::from(src_b));
+    asm.mov32_ri(Reg::R9, u32::from(pending_load.unwrap_or(0)));
+    asm.mov64_ri(Reg::Rax, jit_pgxp_gpr_add_op as *const () as usize as u64);
+    asm.call_reg(Reg::Rax);
+    asm.patch_here(skip);
+}
+
 /// Guarded PGXP CPU non-LW load invalidation (`LB`/`LBU`/`LH`/`LHU`/`LWL`/`LWR`/`CFC2`).
 fn emit_pgxp_load_invalidate(asm: &mut Asm, dst: u8, pending_load: Option<u8>) {
     let mask = pgxp_reg_bit(dst) | pgxp_pending_mask(pending_load);
@@ -1327,14 +1351,16 @@ fn emit_pgxp_load_invalidate(asm: &mut Asm, dst: u8, pending_load: Option<u8>) {
     asm.patch_here(skip);
 }
 
-/// PGXP CPU `LW` tracking (loaded value in `eax`, virtual address in `OFF_SCRATCH_VADDR`).
-fn emit_pgxp_lw(asm: &mut Asm, dst: u8, pending_load: Option<u8>) {
+/// PGXP CPU `LW` / `LH` / `LHU` tracking (loaded value in `eax`, virtual address in `OFF_SCRATCH_VADDR`).
+fn emit_pgxp_load(asm: &mut Asm, dst: u8, is_half: bool, pending_load: Option<u8>) {
     asm.mov32_rr(Reg::Rcx, Reg::Rax);
     asm.mov32_rm(Reg::Rdx, Reg::Rbp, OFF_SCRATCH_VADDR);
     asm.mov64_rr(Reg::Rdi, Reg::Rbp);
     asm.mov32_ri(Reg::Rsi, u32::from(dst));
     asm.mov32_ri(Reg::R8, u32::from(pending_load.unwrap_or(0)));
-    asm.mov64_ri(Reg::Rax, jit_pgxp_lw as *const () as usize as u64);
+    let helper =
+        if is_half { jit_pgxp_lh as *const () as usize } else { jit_pgxp_lw as *const () as usize };
+    asm.mov64_ri(Reg::Rax, helper as u64);
     asm.call_reg(Reg::Rax);
 }
 
@@ -1734,7 +1760,7 @@ fn emit_insn(
                 if sh == 0 {
                     emit_pgxp_gpr_move(asm, rd, rt, pending_load);
                 } else {
-                    emit_pgxp_gpr_shift(asm, rd, rt, sh, false, pending_load);
+                    emit_pgxp_gpr_shift(asm, rd, rt, sh, 0, pending_load);
                 }
             }
             None
@@ -1754,7 +1780,7 @@ fn emit_insn(
                 if sh == 0 {
                     emit_pgxp_gpr_move(asm, rd, rt, pending_load);
                 } else {
-                    emit_pgxp_gpr_invalidate(asm, rd, pending_load);
+                    emit_pgxp_gpr_shift(asm, rd, rt, sh, 2, pending_load);
                 }
             }
             None
@@ -1774,7 +1800,7 @@ fn emit_insn(
                 if sh == 0 {
                     emit_pgxp_gpr_move(asm, rd, rt, pending_load);
                 } else {
-                    emit_pgxp_gpr_shift(asm, rd, rt, sh, true, pending_load);
+                    emit_pgxp_gpr_shift(asm, rd, rt, sh, 1, pending_load);
                 }
             }
             None
@@ -1964,10 +1990,12 @@ fn emit_insn(
                     } else if rs == 0 {
                         emit_pgxp_gpr_move(asm, rd, rt, pending_load);
                     } else {
-                        emit_pgxp_gpr_flag_op(asm, rd, rs, rt, pending_load);
+                        emit_pgxp_gpr_add_op(asm, rd, rs, rt, pending_load);
                     }
+                } else if rt == 0 {
+                    emit_pgxp_gpr_move(asm, rd, rs, pending_load);
                 } else {
-                    emit_pgxp_gpr_invalidate(asm, rd, pending_load);
+                    emit_pgxp_gpr_add_op(asm, rd, rs, rt, pending_load);
                 }
             }
             None
@@ -2003,7 +2031,14 @@ fn emit_insn(
                         } else if rs == 0 {
                             emit_pgxp_gpr_move(asm, rd, rt, pending_load);
                         } else {
-                            emit_pgxp_gpr_flag_op(asm, rd, rs, rt, pending_load);
+                            emit_pgxp_gpr_add_op(asm, rd, rs, rt, pending_load);
+                        }
+                    }
+                    op::SUBU => {
+                        if rt == 0 {
+                            emit_pgxp_gpr_move(asm, rd, rs, pending_load);
+                        } else {
+                            emit_pgxp_gpr_add_op(asm, rd, rs, rt, pending_load);
                         }
                     }
                     op::OR => {
@@ -2063,7 +2098,7 @@ fn emit_insn(
                 if d.imm() == 0 {
                     emit_pgxp_gpr_move(asm, rt, rs, pending_load);
                 } else {
-                    emit_pgxp_gpr_flag_op(asm, rt, rs, 0, pending_load);
+                    emit_pgxp_gpr_add_op(asm, rt, rs, 0, pending_load);
                 }
             }
             None
@@ -2088,7 +2123,7 @@ fn emit_insn(
                 if d.imm() == 0 {
                     emit_pgxp_gpr_move(asm, rt, rs, pending_load);
                 } else {
-                    emit_pgxp_gpr_flag_op(asm, rt, rs, 0, pending_load);
+                    emit_pgxp_gpr_add_op(asm, rt, rs, 0, pending_load);
                 }
             }
             None
@@ -2160,7 +2195,7 @@ fn emit_insn(
             if d.imm() != 0 {
                 asm.add32_ri(Reg::Rax, d.imm() as i32);
             }
-            if pgxp_cpu && matches!(width, MemWidth::Word) {
+            if pgxp_cpu && matches!(width, MemWidth::Word | MemWidth::Half) {
                 asm.mov32_mr(Reg::Rbp, OFF_SCRATCH_VADDR, Reg::Rax);
             }
             asm.test32_ri(Reg::Rax, test_mask);
@@ -2171,15 +2206,20 @@ fn emit_insn(
             *pending_cycles = 0;
             asm.and32_ri(Reg::Rax, ram_mask);
             asm.add64_ri(Reg::R14, pre_cycles + 5);
-            if pgxp_cpu && matches!(width, MemWidth::Word) {
+            if pgxp_cpu && matches!(width, MemWidth::Word | MemWidth::Half) {
+                let is_half = matches!(width, MemWidth::Half);
                 asm.mov32_rr(Reg::Rcx, Reg::Rax);
-                asm.mov32_rm_idx(Reg::Rax, Reg::R12, Reg::Rax);
+                match (width, signed) {
+                    (MemWidth::Half, true) => asm.movsx16_rm_idx(Reg::Rax, Reg::R12, Reg::Rax),
+                    (MemWidth::Half, false) => asm.movzx16_rm_idx(Reg::Rax, Reg::R12, Reg::Rax),
+                    _ => asm.mov32_rm_idx(Reg::Rax, Reg::R12, Reg::Rax),
+                }
                 emit_commit_pending(asm, pending_load, rt);
                 if rt != 0 {
                     asm.mov32_mr(Reg::Rbp, OFF_PENDING_VAL, Reg::Rax);
                 }
                 // Fast-path skip: if neither `rt` nor `pending_load` carries a PGXP GPR shadow
-                // AND `ram_valid_bitmap[ram_off >> 2] == 0`, skip `jit_pgxp_lw` completely.
+                // AND `ram_valid_bitmap[ram_off >> 2] == 0`, skip `jit_pgxp_lw`/`jit_pgxp_lh`.
                 let gpr_mask = pgxp_reg_bit(rt) | pgxp_pending_mask(pending_load);
                 let mut do_ffi: [Option<Patch32>; 2] = [None, None];
                 if gpr_mask != 0 {
@@ -2215,7 +2255,7 @@ fn emit_insn(
                     asm.patch_here(p);
                 }
                 asm.patch_here(call_ffi);
-                emit_pgxp_lw(asm, rt, pending_load);
+                emit_pgxp_load(asm, rt, is_half, pending_load);
                 asm.patch_here(skip_ffi);
             } else {
                 match (width, signed) {
@@ -2324,21 +2364,22 @@ fn emit_insn(
                 MemWidth::Half => asm.mov16_mr_idx(Reg::R12, Reg::Rax, Reg::Rdx),
                 MemWidth::Word => asm.mov32_mr_idx(Reg::R12, Reg::Rax, Reg::Rdx),
             }
-            if pgxp_cpu && matches!(width, MemWidth::Word) {
+            if pgxp_cpu && matches!(width, MemWidth::Word | MemWidth::Half) {
+                let is_half = matches!(width, MemWidth::Half);
                 let reg_bit = pgxp_reg_bit(rt);
-                let mut do_sw: [Option<Patch32>; 2] = [None, None];
+                let mut do_store: [Option<Patch32>; 2] = [None, None];
                 if reg_bit != 0 {
                     asm.test32_mi(Reg::Rbp, OFF_PGXP_MASK, reg_bit);
-                    do_sw[0] = Some(asm.jcc_rel32(Cc::Ne));
+                    do_store[0] = Some(asm.jcc_rel32(Cc::Ne));
                 }
                 asm.mov64_rm(Reg::Rsi, Reg::Rbp, OFF_PGXP_RAM_BITMAP_PTR);
                 asm.test64_rr(Reg::Rsi, Reg::Rsi);
-                do_sw[1] = Some(asm.jcc_rel32(Cc::E));
+                do_store[1] = Some(asm.jcc_rel32(Cc::E));
                 asm.mov32_rr(Reg::Rcx, Reg::Rax);
                 asm.shr32_ri(Reg::Rcx, 2);
                 asm.bt64_mdr(Reg::Rsi, 0, Reg::Rcx);
-                let skip_sw = asm.jcc_rel32(Cc::Ae); // CF == 0 -> skip FFI!
-                for p in do_sw.into_iter().flatten() {
+                let skip_store = asm.jcc_rel32(Cc::Ae); // CF == 0 -> skip FFI!
+                for p in do_store.into_iter().flatten() {
                     asm.patch_here(p);
                 }
                 asm.mov32_mr(Reg::Rbp, OFF_SCRATCH_VADDR, Reg::Rax);
@@ -2346,10 +2387,15 @@ fn emit_insn(
                 asm.mov32_rr(Reg::Rdx, Reg::Rax);
                 asm.mov64_rr(Reg::Rdi, Reg::Rbp);
                 asm.mov32_ri(Reg::Rsi, u32::from(rt));
-                asm.mov64_ri(Reg::Rax, jit_pgxp_sw as *const () as usize as u64);
+                let helper = if is_half {
+                    jit_pgxp_sh as *const () as usize
+                } else {
+                    jit_pgxp_sw as *const () as usize
+                };
+                asm.mov64_ri(Reg::Rax, helper as u64);
                 asm.call_reg(Reg::Rax);
                 asm.mov32_rm(Reg::Rax, Reg::Rbp, OFF_SCRATCH_VADDR);
-                asm.patch_here(skip_sw);
+                asm.patch_here(skip_store);
             } else if pgxp_active {
                 asm.mov64_rm(Reg::Rsi, Reg::Rbp, OFF_PGXP_RAM_BITMAP_PTR);
                 asm.test64_rr(Reg::Rsi, Reg::Rsi);
@@ -2388,6 +2434,8 @@ fn emit_insn(
                 width,
                 store_kind: if pgxp_cpu && matches!(width, MemWidth::Word) {
                     SlowStoreKind::SwCpu(rt)
+                } else if pgxp_cpu && matches!(width, MemWidth::Half) {
+                    SlowStoreKind::ShCpu(rt)
                 } else {
                     SlowStoreKind::Other
                 },
@@ -2984,6 +3032,15 @@ fn emit_cold_stubs(
                             asm.mov64_ri(Reg::Rax, jit_pgxp_sw as *const () as usize as u64);
                             asm.call_reg(Reg::Rax);
                         }
+                        SlowStoreKind::ShCpu(rt) => {
+                            asm.mov32_rr(Reg::Rcx, Reg::Rdx);
+                            asm.or32_ri(Reg::Rax, 0x1F80_0000);
+                            asm.mov32_rr(Reg::Rdx, Reg::Rax);
+                            asm.mov64_rr(Reg::Rdi, Reg::Rbp);
+                            asm.mov32_ri(Reg::Rsi, u32::from(rt));
+                            asm.mov64_ri(Reg::Rax, jit_pgxp_sh as *const () as usize as u64);
+                            asm.call_reg(Reg::Rax);
+                        }
                         SlowStoreKind::Other => {
                             asm.mov64_rr(Reg::Rdi, Reg::Rbp);
                             asm.mov32_rr(Reg::Rsi, Reg::Rax);
@@ -3012,6 +3069,11 @@ fn emit_cold_stubs(
                     SlowStoreKind::SwCpu(rt) if pgxp_cpu => {
                         asm.mov32_ri(Reg::Rcx, u32::from(rt));
                         asm.mov64_ri(Reg::Rax, jit_sw_write32_slow as *const () as usize as u64);
+                        asm.call_reg(Reg::Rax);
+                    }
+                    SlowStoreKind::ShCpu(rt) if pgxp_cpu => {
+                        asm.mov32_ri(Reg::Rcx, u32::from(rt));
+                        asm.mov64_ri(Reg::Rax, jit_sh_write16_slow as *const () as usize as u64);
                         asm.call_reg(Reg::Rax);
                     }
                     _ => {
@@ -3262,7 +3324,7 @@ extern "sysv64" fn jit_step_load_delay(ctx: *mut JitContext) -> u32 {
                         return 0;
                     }
                     let off = (vaddr & ram_mask) as usize;
-                    if pgxp_cpu && matches!(d.op(), op::LW) {
+                    if pgxp_cpu && matches!(d.op(), op::LW | op::LH | op::LHU) {
                         let widx = off >> 2;
                         // SAFETY: `pgxp_bitmap` is non-null and covers `ram_mask + 1` bytes.
                         let valid = ((*pgxp_bitmap.add(widx >> 6)) & (1u64 << (widx & 63))) != 0;
@@ -3368,7 +3430,11 @@ extern "sysv64" fn jit_step_load_delay(ctx: *mut JitContext) -> u32 {
                             ((*pgxp_bitmap.add(widx >> 6)) & (1u64 << (widx & 63))) != 0
                         };
                         if needs_inv {
-                            bus.pgxp_invalidate_ram(off);
+                            if pgxp_cpu && matches!(d.op(), op::SH) {
+                                bus.on_cpu_sh(d.rt_u8(), off as u32, u32::from(val as u16));
+                            } else {
+                                bus.pgxp_invalidate_ram(off);
+                            }
                         }
                     }
                     Some((0, 0))
@@ -3836,6 +3902,23 @@ extern "sysv64" fn jit_pgxp_gpr_sra(
     }
 }
 
+extern "sysv64" fn jit_pgxp_gpr_srl(
+    ctx: *mut JitContext,
+    dst: u32,
+    src: u32,
+    shamt: u32,
+    val: u32,
+    preg: u32,
+) {
+    // SAFETY: `ctx` and `bus_ptr` are valid for the synchronous `run_until` call.
+    unsafe {
+        let c = &mut *ctx;
+        let bus = &mut *c.bus_ptr;
+        bus.on_cpu_gpr_srl(dst as u8, src as u8, shamt as u8, val, preg as u8);
+        c.pgxp_mask = bus.pgxp_gpr_shadow_mask();
+    }
+}
+
 extern "sysv64" fn jit_pgxp_gpr_flag_op(
     ctx: *mut JitContext,
     dst: u32,
@@ -3849,6 +3932,23 @@ extern "sysv64" fn jit_pgxp_gpr_flag_op(
         let c = &mut *ctx;
         let bus = &mut *c.bus_ptr;
         bus.on_cpu_gpr_flag_op(dst as u8, src_a as u8, src_b as u8, val, preg as u8);
+        c.pgxp_mask = bus.pgxp_gpr_shadow_mask();
+    }
+}
+
+extern "sysv64" fn jit_pgxp_gpr_add_op(
+    ctx: *mut JitContext,
+    dst: u32,
+    src_a: u32,
+    src_b: u32,
+    val: u32,
+    preg: u32,
+) {
+    // SAFETY: `ctx` and `bus_ptr` are valid for the synchronous `run_until` call.
+    unsafe {
+        let c = &mut *ctx;
+        let bus = &mut *c.bus_ptr;
+        bus.on_cpu_gpr_add_op(dst as u8, src_a as u8, src_b as u8, val, preg as u8);
         c.pgxp_mask = bus.pgxp_gpr_shadow_mask();
     }
 }
@@ -3869,6 +3969,16 @@ extern "sysv64" fn jit_pgxp_lw(ctx: *mut JitContext, dst: u32, vaddr: u32, val: 
         let c = &mut *ctx;
         let bus = &mut *c.bus_ptr;
         bus.on_cpu_lw(dst as u8, virt_to_phys(vaddr), val, preg as u8);
+        c.pgxp_mask = bus.pgxp_gpr_shadow_mask();
+    }
+}
+
+extern "sysv64" fn jit_pgxp_lh(ctx: *mut JitContext, dst: u32, vaddr: u32, val: u32, preg: u32) {
+    // SAFETY: `ctx` and `bus_ptr` are valid for the synchronous `run_until` call.
+    unsafe {
+        let c = &mut *ctx;
+        let bus = &mut *c.bus_ptr;
+        bus.on_cpu_lh(dst as u8, virt_to_phys(vaddr), val, preg as u8);
         c.pgxp_mask = bus.pgxp_gpr_shadow_mask();
     }
 }
@@ -3905,6 +4015,13 @@ extern "sysv64" fn jit_pgxp_sw(ctx: *mut JitContext, src: u32, phys: u32, val: u
     }
 }
 
+extern "sysv64" fn jit_pgxp_sh(ctx: *mut JitContext, src: u32, phys: u32, val: u32) {
+    // SAFETY: `ctx` and `bus_ptr` are valid for the synchronous `run_until` call.
+    unsafe {
+        (*(*ctx).bus_ptr).on_cpu_sh(src as u8, phys, val & 0xFFFF);
+    }
+}
+
 extern "sysv64" fn jit_sw_write32_slow(ctx: *mut JitContext, vaddr: u32, val: u32, src: u32) {
     // SAFETY: `ctx`, `cpu_ptr`, `bus_ptr`, and `jit_ptr` are valid for the synchronous `run_until` call.
     unsafe {
@@ -3916,5 +4033,13 @@ extern "sysv64" fn jit_sw_write32_slow(ctx: *mut JitContext, vaddr: u32, val: u3
             jit_write32_slow(ctx, vaddr, val);
             (*(*ctx).bus_ptr).on_cpu_sw(src as u8, phys, val);
         }
+    }
+}
+
+extern "sysv64" fn jit_sh_write16_slow(ctx: *mut JitContext, vaddr: u32, val: u32, src: u32) {
+    // SAFETY: `ctx`, `cpu_ptr`, `bus_ptr`, and `jit_ptr` are valid for the synchronous `run_until` call.
+    unsafe {
+        jit_write16_slow(ctx, vaddr, val);
+        (*(*ctx).bus_ptr).on_cpu_sh(src as u8, virt_to_phys(vaddr), val & 0xFFFF);
     }
 }
