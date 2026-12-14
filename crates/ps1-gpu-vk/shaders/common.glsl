@@ -55,7 +55,7 @@ struct GpuPrim {
     uint texwin; // b0=win_mask_x, b1=win_mask_y, b2=win_off_x, b3=win_off_y
     int  aux0;   // Triangle: packed const RGB; Line: v0.x; Rect: unclipped x0
     int  aux1;   // Triangle: 0;                Line: v0.y; Rect: unclipped y0
-    int  aux2;   // Line: steps
+    int  aux2;   // Triangle/Rect: packed UV bounds (u_min|v_min<<8|u_max<<16|v_max<<24); Line: steps
     int  aux3;   // Line: step_dir (+1 or -1 on major axis)
 };
 

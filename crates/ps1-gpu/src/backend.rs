@@ -18,6 +18,51 @@ pub enum TexFilter {
     Nearest,
     /// Bilinear 2x2 texel interpolation within the active texture page/window.
     Bilinear,
+    /// Sprite-safe bilinear 2x2 filtering clamped to each primitive's UV bounds,
+    /// respecting transparent (`0x0000`) and STP (`0x8000`) texel boundaries.
+    BilinearNoEdgeBleed,
+    /// Bilinear filtering on 3D triangles while keeping 2D rectangles/sprites
+    /// (`PRIM_RECT`) strictly nearest-neighbor.
+    Bilinear3dOnly,
+    /// N64-style 3-point barycentric texel interpolation with PS1 transparency handling.
+    ThreePoint,
+    /// Edge-directed 2x/4x xBR pixel-art texture upscaler clamped inside texture bounds.
+    Xbr,
+    /// Sharp 4x4 windowed JINC2 (Bessel `J1`) resampling filter with anti-ringing.
+    Jinc2,
+}
+
+impl TexFilter {
+    /// Numeric shader `filter_mode` code (`0` = Nearest, `1` = Bilinear,
+    /// `2` = BilinearNoEdgeBleed, `3` = Bilinear3dOnly, `4` = ThreePoint,
+    /// `5` = Xbr, `6` = Jinc2).
+    #[inline]
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Nearest => 0,
+            Self::Bilinear => 1,
+            Self::BilinearNoEdgeBleed => 2,
+            Self::Bilinear3dOnly => 3,
+            Self::ThreePoint => 4,
+            Self::Xbr => 5,
+            Self::Jinc2 => 6,
+        }
+    }
+
+    /// Construct a [`TexFilter`] from its numeric shader `filter_mode` code,
+    /// falling back to [`TexFilter::Nearest`] for unknown codes.
+    #[inline]
+    pub const fn from_code(code: u32) -> Self {
+        match code {
+            1 => Self::Bilinear,
+            2 => Self::BilinearNoEdgeBleed,
+            3 => Self::Bilinear3dOnly,
+            4 => Self::ThreePoint,
+            5 => Self::Xbr,
+            6 => Self::Jinc2,
+            _ => Self::Nearest,
+        }
+    }
 }
 
 /// Presentation downsampling (SSAA) mode for upscaled hardware rendering (`scale > 1`).

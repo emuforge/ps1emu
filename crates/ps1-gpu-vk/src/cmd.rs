@@ -474,6 +474,15 @@ pub(crate) fn pack_draw_cmd_into(
             }
 
             let const_rgb_pack = (v0.r & 0xFF) | ((v0.g & 0xFF) << 8) | ((v0.b & 0xFF) << 16);
+            let uv_bounds = if textured {
+                let u_min = v0.u.min(v1.u).min(v2.u).clamp(0, 255) as u32;
+                let v_min = v0.v.min(v1.v).min(v2.v).clamp(0, 255) as u32;
+                let u_max = v0.u.max(v1.u).max(v2.u).clamp(0, 255) as u32;
+                let v_max = v0.v.max(v1.v).max(v2.v).clamp(0, 255) as u32;
+                u_min | (v_min << 8) | (u_max << 16) | (v_max << 24)
+            } else {
+                0
+            };
             let words = [
                 min_x as u32,
                 min_y as u32,
@@ -513,7 +522,7 @@ pub(crate) fn pack_draw_cmd_into(
                 texwin,
                 const_rgb_pack as u32,
                 0,
-                0,
+                uv_bounds,
                 0,
             ];
             write_prim_words(dst_prims, dst_bboxes, 0, &words);
@@ -723,6 +732,28 @@ pub(crate) fn pack_draw_cmd_into(
             let u_start = if tex_x_flip { u0 + 1 } else { u0 };
             let du = if tex_x_flip { -1i32 } else { 1i32 };
             let dv = if tex_y_flip { -1i32 } else { 1i32 };
+            let uv_bounds = if textured {
+                let (raw_u_min, raw_u_max) = if tex_x_flip {
+                    (u_start - (w - 1), u_start)
+                } else {
+                    (u_start, u_start + (w - 1))
+                };
+                let (raw_v_min, raw_v_max) =
+                    if tex_y_flip { (v0 - (h - 1), v0) } else { (v0, v0 + (h - 1)) };
+                let (u_min, u_max) = if raw_u_min >= 0 && raw_u_max <= 255 {
+                    (raw_u_min as u32, raw_u_max as u32)
+                } else {
+                    (0, 255)
+                };
+                let (v_min, v_max) = if raw_v_min >= 0 && raw_v_max <= 255 {
+                    (raw_v_min as u32, raw_v_max as u32)
+                } else {
+                    (0, 255)
+                };
+                u_min | (v_min << 8) | (u_max << 16) | (v_max << 24)
+            } else {
+                0
+            };
 
             let mut words = [0u32; GPU_PRIM_WORDS];
             words[0] = min_x as u32;
@@ -743,6 +774,7 @@ pub(crate) fn pack_draw_cmd_into(
             words[35] = texwin;
             words[36] = x0 as u32;
             words[37] = y0 as u32;
+            words[38] = uv_bounds;
             write_prim_words(dst_prims, dst_bboxes, 0, &words);
 
             let mut dst_tiles = TileMask::default();
@@ -810,5 +842,99 @@ mod tests {
         let mut clut2 = TileMask::default();
         clut2.set_rect(0, 496, 511, 511);
         assert!(!fb2.intersects(clut2));
+    }
+
+    #[test]
+    fn packed_uv_bounds_in_aux2_match_textured_triangle_and_rect() {
+        use ps1_gpu::Vertex;
+
+        let tex = TexParams {
+            page_x: 512,
+            page_y: 0,
+            clut_x: 512,
+            clut_y: 256,
+            depth: 2,
+            blend_mode: 0,
+            win_mask_x: 0xFF,
+            win_mask_y: 0xFF,
+            win_off_x: 0,
+            win_off_y: 0,
+        };
+        let mut prim_buf = [0u8; GPU_PRIM_BYTES];
+        let mut bbox_buf = [0u8; GPU_BBOX_BYTES];
+
+        // Textured triangle with U in [16..=47], V in [32..=63].
+        let tri = GpuDrawCmd::Triangle {
+            v: [
+                Vertex { x: 10, y: 10, r: 128, g: 128, b: 128, u: 16, v: 32 },
+                Vertex { x: 42, y: 10, r: 128, g: 128, b: 128, u: 47, v: 32 },
+                Vertex { x: 10, y: 42, r: 128, g: 128, b: 128, u: 16, v: 63 },
+            ],
+            gouraud: false,
+            textured: true,
+            raw_tex: true,
+            semi_trans: false,
+            dither: false,
+            semi_trans_mode: 0,
+            set_mask_bit: false,
+            check_mask_bit: false,
+            draw_area: [0, 0, 319, 239],
+            tex,
+        };
+        assert!(pack_draw_cmd_into(&tri, &mut prim_buf, &mut bbox_buf).is_some());
+        let aux2 = u32::from_ne_bytes(prim_buf[38 * 4..39 * 4].try_into().unwrap());
+        assert_eq!(aux2, 16 | (32 << 8) | (47 << 16) | (63 << 24));
+
+        // Textured rect (unflipped) at u0=20, v0=40, w=16, h=8 -> [20..=35, 40..=47].
+        let rect = GpuDrawCmd::Rect {
+            x0: 0,
+            y0: 0,
+            w: 16,
+            h: 8,
+            r: 128,
+            g: 128,
+            b: 128,
+            u0: 20,
+            v0: 40,
+            textured: true,
+            raw_tex: true,
+            semi_trans: false,
+            tex_x_flip: false,
+            tex_y_flip: false,
+            semi_trans_mode: 0,
+            set_mask_bit: false,
+            check_mask_bit: false,
+            draw_area: [0, 0, 319, 239],
+            tex,
+        };
+        assert!(pack_draw_cmd_into(&rect, &mut prim_buf, &mut bbox_buf).is_some());
+        let aux2_rect = u32::from_ne_bytes(prim_buf[38 * 4..39 * 4].try_into().unwrap());
+        assert_eq!(aux2_rect, 20 | (40 << 8) | (35 << 16) | (47 << 24));
+
+        // Wrapping rect (u0=250, w=16) falls back to full 0..=255 on U while clamping V.
+        let wrap_rect = GpuDrawCmd::Rect {
+            x0: 0,
+            y0: 0,
+            w: 16,
+            h: 8,
+            r: 128,
+            g: 128,
+            b: 128,
+            u0: 250,
+            v0: 40,
+            textured: true,
+            raw_tex: true,
+            semi_trans: false,
+            tex_x_flip: false,
+            tex_y_flip: false,
+            semi_trans_mode: 0,
+            set_mask_bit: false,
+            check_mask_bit: false,
+            draw_area: [0, 0, 319, 239],
+            tex,
+        };
+        assert!(pack_draw_cmd_into(&wrap_rect, &mut prim_buf, &mut bbox_buf).is_some());
+        let aux2_wrap = u32::from_ne_bytes(prim_buf[38 * 4..39 * 4].try_into().unwrap());
+        assert_eq!(aux2_wrap, (40 << 8) | (255 << 16) | (47 << 24));
     }
 }

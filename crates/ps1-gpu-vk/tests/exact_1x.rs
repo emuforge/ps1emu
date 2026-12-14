@@ -566,3 +566,142 @@ fn vulkan_ssaa_box_and_adaptive_downsampling_match_exact_rgb8_box_average() {
     assert_eq!(vk.present_rgba(&mut rgb24_box), (320, 240));
     assert_eq!(rgb24_box, rgb24_1x, "24-bit RGB display with Box downsampling must match 1x");
 }
+
+#[test]
+fn vulkan_advanced_texfilters_prevent_atlas_bleed_and_preserve_2d_rects() {
+    let Some((_sw, mut vk)) = open_pair() else { return };
+
+    // Upload a 32x32 15bpp texture atlas at VRAM (512, 0):
+    // - Background: bright magenta (R=31, G=0, B=31)
+    // - [8..16, 8..16]: pure green sprite (R=0, G=31, B=0)
+    // - [16..24, 8..16]: left half red (R=31), right half blue (B=31) for seam filtering check
+    let magenta: u16 = 31 | (31 << 10);
+    let green: u16 = 31 << 5;
+    let red: u16 = 31;
+    let blue: u16 = 31 << 10;
+
+    let mut atlas = [magenta; 32 * 32];
+    for v in 8..16 {
+        for u in 8..16 {
+            atlas[v * 32 + u] = green;
+        }
+        for u in 16..20 {
+            atlas[v * 32 + u] = red;
+        }
+        for u in 20..24 {
+            atlas[v * 32 + u] = blue;
+        }
+    }
+    vk.write_gp0(0xE600_0000);
+    vk.write_gp0(0xA000_0000);
+    vk.write_gp0(512);
+    vk.write_gp0((32 << 16) | 32);
+    for pair in atlas.as_chunks::<2>().0 {
+        vk.write_gp0(u32::from(pair[0]) | (u32::from(pair[1]) << 16));
+    }
+
+    // Configure 320x240 display at (0, 0) and draw area (0..319, 0..239).
+    vk.write_gp1(0x0300_0000);
+    vk.write_gp1(0x0800_0001);
+    vk.write_gp1(0x0500_0000);
+    vk.write_gp0(0xE300_0000);
+    vk.write_gp0(0xE400_0000 | (239 << 10) | 319);
+    vk.write_gp0(0xE500_0000);
+
+    // 15bpp texture page at (512, 0).
+    let tpage_15bpp = 8u32 | (2u32 << 7);
+    vk.write_gp0(0xE100_0000 | tpage_15bpp);
+    vk.write_gp0(0xE200_0000);
+
+    let draw_scene = |gpu: &mut Gpu, filter: TexFilter| -> Vec<u8> {
+        gpu.set_render_config(RenderConfig {
+            scale: 4,
+            filter,
+            anisotropy: 1,
+            fxaa: false,
+            downsample: DisplayDownsample::Off,
+        });
+        // Clear screen to black.
+        gpu.write_gp0(0x0200_0000);
+        gpu.write_gp0(0);
+        gpu.write_gp0((240 << 16) | 320);
+
+        // Rect 1: 8x8 pure green sprite (u=8..15, v=8..15) drawn raw at (16, 16) -> 4x pixels (64..96, 64..96).
+        gpu.write_gp0(0x6500_0000); // Textured raw variable-size rect
+        gpu.write_gp0((16 << 16) | 16);
+        gpu.write_gp0((8 << 8) | 8);
+        gpu.write_gp0((8 << 16) | 8);
+
+        // Rect 2: 8x8 red/blue split sprite (u=16..23, v=8..15) drawn raw at (40, 16) -> 4x (160..192, 64..96).
+        gpu.write_gp0(0x6500_0000);
+        gpu.write_gp0((16 << 16) | 40);
+        gpu.write_gp0((8 << 8) | 16);
+        gpu.write_gp0((8 << 16) | 8);
+
+        // Triangle: raw textured triangle over red/blue split (u=16..23, v=8..15) at (80..112, 16..48).
+        gpu.write_gp0(0x2500_0000); // Textured raw triangle
+        gpu.write_gp0((16 << 16) | 80);
+        gpu.write_gp0((8 << 8) | 16);
+        gpu.write_gp0((16 << 16) | 112);
+        gpu.write_gp0((tpage_15bpp << 16) | (8 << 8) | 23);
+        gpu.write_gp0((48 << 16) | 80);
+        gpu.write_gp0((15 << 8) | 16);
+
+        let mut rgba = Vec::new();
+        let (w, h) = gpu.present_rgba(&mut rgba);
+        assert_eq!((w, h), (320 * 4, 240 * 4));
+        rgba
+    };
+
+    let w = 320 * 4;
+    let px = |buf: &[u8], x: usize, y: usize| -> [u8; 3] {
+        let idx = (y * w + x) * 4;
+        [buf[idx], buf[idx + 1], buf[idx + 2]]
+    };
+
+    // Base Bilinear bleeds magenta into top-left edge (64, 64) of the green atlas sprite.
+    let img_bi = draw_scene(&mut vk, TexFilter::Bilinear);
+    assert!(px(&img_bi, 64, 64)[0] > 0, "unclamped bilinear should bleed magenta at atlas border");
+
+    // BilinearNoEdgeBleed stays 100% pure green across the entire 32x32 upscaled sprite.
+    let img_no_bleed = draw_scene(&mut vk, TexFilter::BilinearNoEdgeBleed);
+    for y in 64..96 {
+        for x in 64..96 {
+            assert_eq!(
+                px(&img_no_bleed, x, y),
+                [0, 255, 0],
+                "BilinearNoEdgeBleed leaked adjacent atlas color at ({x}, {y})"
+            );
+        }
+    }
+
+    // Bilinear3dOnly keeps the 2D rect crisp nearest (only pure red or pure blue, zero purple)
+    // while filtering the 3D triangle across the red/blue transition.
+    let img_3d = draw_scene(&mut vk, TexFilter::Bilinear3dOnly);
+    for x in 160..192 {
+        let c = px(&img_3d, x, 80);
+        assert!(
+            c == [255, 0, 0] || c == [0, 0, 255],
+            "Bilinear3dOnly must keep PRIM_RECT nearest, got {c:?} at x={x}"
+        );
+    }
+    let tri_has_blend = (320..448).any(|x| {
+        let c = px(&img_3d, x, 68);
+        c[0] > 16 && c[2] > 16
+    });
+    assert!(tri_has_blend, "Bilinear3dOnly must bilinearly filter 3D triangles");
+
+    // ThreePoint, Xbr, and Jinc2 all preserve the solid green sprite with zero atlas bleed.
+    for filter in [TexFilter::ThreePoint, TexFilter::Xbr, TexFilter::Jinc2] {
+        let img = draw_scene(&mut vk, filter);
+        for y in 64..96 {
+            for x in 64..96 {
+                assert_eq!(
+                    px(&img, x, y),
+                    [0, 255, 0],
+                    "{filter:?} leaked adjacent atlas color at ({x}, {y})"
+                );
+            }
+        }
+    }
+}

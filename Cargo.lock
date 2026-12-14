@@ -2039,6 +2039,10 @@ name = "ps1-tables"
 version = "0.1.0"
 
 [[package]]
+name = "ps1-texfilter"
+version = "0.1.0"
+
+[[package]]
 name = "ps1emu"
 version = "0.1.0"
 dependencies = [
@@ -2054,6 +2058,7 @@ dependencies = [
  "ps1-gpu-vk",
  "ps1-mdec-chroma",
  "ps1-r3000-jit",
+ "ps1-texfilter",
  "ps1emu-core",
 ]
 

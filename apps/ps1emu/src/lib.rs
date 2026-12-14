@@ -29,6 +29,8 @@ use ps1_gpu_vk::VulkanGpu;
 use ps1_mdec_chroma::ChromaSmoothing;
 #[cfg(all(target_arch = "x86_64", unix))]
 use ps1_r3000_jit::R3000Jit;
+#[cfg(all(feature = "texfilter", not(target_arch = "wasm32")))]
+use ps1_texfilter::ExtraTexFilter;
 use ps1emu_core::{
     ControllerKind, MAIN_RAM_BYTES, PowerOn, Region, System, buttons, detect_disc_region,
     disc_id_data,
@@ -123,6 +125,15 @@ static SETTINGS: &[Setting] = &[
         "tex_filter",
         "Texture filtering",
         Values::Choice(&["Nearest", "Bilinear"]),
+        0,
+        false,
+        false,
+    ),
+    #[cfg(all(feature = "texfilter", not(target_arch = "wasm32")))]
+    setting(
+        ps1_texfilter::SETTING_NAME,
+        ps1_texfilter::SETTING_LABEL,
+        Values::Choice(ps1_texfilter::CHOICES),
         0,
         false,
         false,
@@ -302,6 +313,10 @@ struct Game {
     #[cfg(not(target_arch = "wasm32"))]
     render_config: RenderConfig,
     #[cfg(not(target_arch = "wasm32"))]
+    base_tex_filter: TexFilter,
+    #[cfg(all(feature = "texfilter", not(target_arch = "wasm32")))]
+    extra_tex_filter: ExtraTexFilter,
+    #[cfg(not(target_arch = "wasm32"))]
     gpu_label: Option<String>,
     #[cfg(all(unix, not(target_arch = "wasm32")))]
     sharing_state: u8, // 0 = unknown, 1 = active zero-copy, 2 = unavailable/failed
@@ -361,6 +376,10 @@ impl Game {
             gpu_mode: -1,
             #[cfg(not(target_arch = "wasm32"))]
             render_config: RenderConfig::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            base_tex_filter: TexFilter::Nearest,
+            #[cfg(all(feature = "texfilter", not(target_arch = "wasm32")))]
+            extra_tex_filter: ExtraTexFilter::Off,
             #[cfg(not(target_arch = "wasm32"))]
             gpu_label: None,
             #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -465,6 +484,20 @@ impl Game {
                 self.system.set_cpu_runner(None);
             }
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sync_tex_filter(&mut self) {
+        #[cfg(feature = "texfilter")]
+        let filter = if self.extra_tex_filter.is_off() {
+            self.base_tex_filter
+        } else {
+            TexFilter::from_code(self.extra_tex_filter.filter_code())
+        };
+        #[cfg(not(feature = "texfilter"))]
+        let filter = self.base_tex_filter;
+        self.render_config.filter = filter;
+        self.system.set_render_config(self.render_config);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -779,9 +812,15 @@ impl Console for Game {
             }
             #[cfg(not(target_arch = "wasm32"))]
             "tex_filter" => {
-                self.render_config.filter =
+                self.base_tex_filter =
                     if value == 1 { TexFilter::Bilinear } else { TexFilter::Nearest };
-                self.system.set_render_config(self.render_config);
+                self.sync_tex_filter();
+            }
+            #[cfg(all(feature = "texfilter", not(target_arch = "wasm32")))]
+            "tex_filter_extra" => {
+                self.extra_tex_filter =
+                    ExtraTexFilter::from_index(usize::try_from(value).unwrap_or(0));
+                self.sync_tex_filter();
             }
             #[cfg(not(target_arch = "wasm32"))]
             "anisotropy" => {
@@ -1088,6 +1127,42 @@ mod tests {
         game.set(fxaa_idx, 0);
         game.set(gpu_idx, 2);
         assert!(!game.system.bus.gpu.has_backend());
+    }
+
+    #[cfg(all(feature = "texfilter", not(target_arch = "wasm32")))]
+    #[test]
+    fn native_advanced_texfilter_switches_live_and_restores_base_when_off() {
+        let mut game = Game::load_exe(&minimal_psx_exe(), &Start::for_tests(&default_values()))
+            .expect("loads");
+        let base_idx = setting_index("tex_filter").expect("tex_filter setting on native");
+        let extra_idx =
+            setting_index(ps1_texfilter::SETTING_NAME).expect("tex_filter_extra setting on native");
+        assert!(!SETTINGS[extra_idx].at_reset);
+        assert_eq!(SETTINGS[extra_idx].default, 0);
+        assert_eq!(game.render_config.filter, TexFilter::Nearest);
+
+        // With extra Off, base setting switches cleanly between Nearest and Bilinear.
+        game.set(base_idx, 1);
+        assert_eq!(game.render_config.filter, TexFilter::Bilinear);
+
+        // Enabling each advanced mode overrides base live.
+        let expected = [
+            (1, TexFilter::BilinearNoEdgeBleed),
+            (2, TexFilter::Bilinear3dOnly),
+            (3, TexFilter::ThreePoint),
+            (4, TexFilter::Xbr),
+            (5, TexFilter::Jinc2),
+        ];
+        for (choice, filter) in expected {
+            game.set(extra_idx, choice);
+            assert_eq!(game.render_config.filter, filter);
+        }
+
+        // Turning advanced filter back Off restores the active base setting (Bilinear).
+        game.set(extra_idx, 0);
+        assert_eq!(game.render_config.filter, TexFilter::Bilinear);
+        game.set(base_idx, 0);
+        assert_eq!(game.render_config.filter, TexFilter::Nearest);
     }
 
     #[cfg(all(target_arch = "x86_64", unix))]

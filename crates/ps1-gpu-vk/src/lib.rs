@@ -23,8 +23,7 @@ use core::any::Any;
 
 use ash::vk;
 use ps1_gpu::{
-    DisplayInfo, GpuBackend, GpuDrawCmd, RenderConfig, TexFilter, VRAM_HALFWORD_COUNT, VRAM_HEIGHT,
-    VRAM_WIDTH,
+    DisplayInfo, GpuBackend, GpuDrawCmd, RenderConfig, VRAM_HALFWORD_COUNT, VRAM_HEIGHT, VRAM_WIDTH,
 };
 
 use crate::cmd::{
@@ -441,10 +440,7 @@ impl VulkanGpu {
 
     fn record_queued_ops(&self, rec: &CmdRecorder<'_>, slot: &FrameSlot) {
         let scale = self.vram_hi_scale;
-        let filter_mode = match self.config.filter {
-            TexFilter::Nearest => 0u32,
-            TexFilter::Bilinear => 1u32,
-        };
+        let filter_mode = self.config.filter.code();
         let anisotropy = self.config.anisotropy.clamp(1, 16);
 
         for (i, op) in self.ops.iter().enumerate() {
