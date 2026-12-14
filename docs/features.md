@@ -21,7 +21,7 @@ that every emuforge core has, and emulates the PlayStation's hardware. **State**
 | Ten savestate slots for each game, with pictures, and starting from a state. Loading a savestate never loses memory card data | done |
 | Settings kept between runs, and changed while a game runs | done |
 | Rewind and fast forward, from forge's shared implementation, which is not there yet (a stepped core) | planned |
-| Render scale (a console that draws in 3D): 1x exact software, plus 1x/2x/4x on the Vulkan 1.1 compute backend (`Automatic` selects a hardware Vulkan GPU when present and falls back to CPU software; omitted on WebAssembly) | done |
+| Render scale (a console that draws in 3D): 1x exact software, plus 1x-9x (`1x`, `2x`, `3x (720p)`, `4x`, `5x (1080p)`, `6x (1440p)`, `8x`, `9x (4K)`) on the Vulkan 1.1 hardware graphics/compute backend (`Automatic` selects a hardware Vulkan GPU when present and falls back to CPU software; omitted on WebAssembly) | done |
 | Antialiasing (FXAA) and anisotropic filtering (2x to 16x) on the Vulkan backend | done |
 | Texture filtering of the upscaled picture: nearest, bilinear | done |
 | A widescreen setting of the console's own | not for this console: it has none. See [Extras](#extras) |

@@ -46,6 +46,9 @@ pub struct DeviceInfo {
     pub device_uuid: [u8; 16],
     /// Vulkan `VkPhysicalDeviceIDProperties::driverUUID` (for external-memory matching).
     pub driver_uuid: [u8; 16],
+    /// Maximum supported internal integer render scale (`1..=9`) based on Vulkan 2D image
+    /// and framebuffer limits (`1024 * scale` x `512 * scale`).
+    pub max_scale: u32,
 }
 
 impl DeviceInfo {
@@ -163,12 +166,17 @@ fn query_device_info(
         vk::PhysicalDeviceType::CPU => DeviceKind::Cpu,
         _ => DeviceKind::Other,
     };
+    let max_scale = (props.limits.max_image_dimension2_d / 1024)
+        .min(props.limits.max_framebuffer_width / 1024)
+        .min(props.limits.max_framebuffer_height / 512)
+        .clamp(1, 9);
     DeviceInfo {
         index,
         name,
         kind,
         device_uuid: id_props.device_uuid,
         driver_uuid: id_props.driver_uuid,
+        max_scale,
     }
 }
 

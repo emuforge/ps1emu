@@ -75,7 +75,7 @@ fn print_usage() {
     println!("    --cpu interp|jit|auto                 CPU backend (default interp)");
     println!("    --gpu cpu|vulkan|auto                 GPU backend (default cpu)");
     println!(
-        "    --scale 1|2|4                         Render scale when using Vulkan (default 1)"
+        "    --scale 1..9                          Render scale when using Vulkan (default 1)"
     );
     println!(
         "    --filter nearest|bilinear             Texture filter at scale > 1 (default nearest)"
@@ -176,18 +176,16 @@ fn run_exe(args: &[String]) -> ExitCode {
             "--scale" => {
                 i += 1;
                 if i >= args.len() {
-                    eprintln!("--scale requires 1|2|4");
+                    eprintln!("--scale requires an integer 1..=9");
                     return ExitCode::FAILURE;
                 }
-                render_cfg.scale = match args[i].as_str() {
-                    "1" => 1,
-                    "2" => 2,
-                    "4" => 4,
-                    other => {
-                        eprintln!("invalid --scale '{other}' (expected 1, 2, or 4)");
+                match args[i].parse::<u32>() {
+                    Ok(s @ 1..=9) => render_cfg.scale = s,
+                    _ => {
+                        eprintln!("invalid --scale '{}' (expected 1..=9)", args[i]);
                         return ExitCode::FAILURE;
                     }
-                };
+                }
             }
             "--filter" => {
                 i += 1;
@@ -604,18 +602,16 @@ fn boot_disc(args: &[String]) -> ExitCode {
             "--scale" => {
                 i += 1;
                 if i >= args.len() {
-                    eprintln!("--scale requires 1|2|4");
+                    eprintln!("--scale requires an integer 1..=9");
                     return ExitCode::FAILURE;
                 }
-                render_cfg.scale = match args[i].as_str() {
-                    "1" => 1,
-                    "2" => 2,
-                    "4" => 4,
-                    other => {
-                        eprintln!("invalid --scale '{other}' (expected 1, 2, or 4)");
+                match args[i].parse::<u32>() {
+                    Ok(s @ 1..=9) => render_cfg.scale = s,
+                    _ => {
+                        eprintln!("invalid --scale '{}' (expected 1..=9)", args[i]);
                         return ExitCode::FAILURE;
                     }
-                };
+                }
             }
             "--filter" => {
                 i += 1;

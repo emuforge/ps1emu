@@ -560,6 +560,12 @@ impl VulkanGpu {
         &self.vk.info
     }
 
+    /// Maximum supported internal integer render scale (`1..=9`) for this Vulkan device.
+    #[inline]
+    pub fn max_scale(&self) -> u32 {
+        self.vk.info.max_scale
+    }
+
     /// Returns `true` when upscaled / TrueColor rendering uses the hardware graphics pipeline.
     #[inline]
     fn use_hw_raster(&self) -> bool {
@@ -777,11 +783,7 @@ impl VulkanGpu {
     }
 
     fn ensure_vram_hi(&mut self, scale: u32, need_hi: bool) {
-        let scale = match scale {
-            4 => 4,
-            2 => 2,
-            _ => 1,
-        };
+        let scale = scale.clamp(1, self.max_scale());
         if scale == self.vram_hi_scale && need_hi == self.vram_hi_active {
             return;
         }
@@ -2033,11 +2035,7 @@ impl GpuBackend for VulkanGpu {
     }
 
     fn set_config(&mut self, config: RenderConfig) {
-        let clamped_scale = match config.scale {
-            4 => 4,
-            2 => 2,
-            _ => 1,
-        };
+        let clamped_scale = config.scale.clamp(1, self.max_scale());
         let clamped_aniso = match config.anisotropy {
             16 => 16,
             8 => 8,
@@ -2061,6 +2059,7 @@ impl GpuBackend for VulkanGpu {
         };
         let need_hi = clamped_scale > 1 || config.color_precision == ColorPrecision::TrueColor24Bit;
         self.ensure_vram_hi(clamped_scale, need_hi);
+        self.config.scale = self.vram_hi_scale;
         self.ensure_depth_hi_buffer();
         if depth_toggled_on && self.use_hw_raster() {
             self.flush_queued_ops_sync();

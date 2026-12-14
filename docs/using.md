@@ -89,7 +89,7 @@ optional extras default to Off (or stock hardware behavior) with zero overhead w
 |---|---|---|---|
 | CPU | `Automatic`, `JIT`, `Interpreter` | Immediately | Native x86-64 Unix only; `Automatic` uses the cycle-exact `ps1-r3000-jit` (including with `PGXP = Memory` and `PGXP = Memory + CPU`) |
 | GPU | `Automatic`, `GPU (Vulkan)`, `CPU (Software)` | Immediately | Native builds only; `Automatic` prefers Vulkan 1.1 and falls back to exact 1x CPU software |
-| Render scale | `1x`, `2x`, `4x` | Immediately | Native Vulkan only; `1x` matches the software GPU bit-for-bit |
+| Render scale | `1x`, `2x`, `3x (720p)`, `4x`, `5x (1080p)`, `6x (1440p)`, `8x`, `9x (4K)` | Immediately | Native Vulkan only; automatically clamped to the active GPU's 2D image/framebuffer limit; `1x` matches the software GPU bit-for-bit |
 | Texture filtering | `Nearest`, `Bilinear` | Immediately | Native Vulkan at `2x`/`4x` |
 | Advanced texture filter | `Off`, `Bilinear (No Edge Bleed)`, `Bilinear (3D Only)`, `3-Point`, `xBR`, `JINC2` | Immediately | Native Vulkan extra (`ps1-texfilter`); overrides base Texture filtering when not `Off` |
 | Anisotropic filtering | `Off`, `2x`, `4x`, `8x`, `16x` | Immediately | Native Vulkan at `2x`/`4x` |

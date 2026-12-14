@@ -1377,3 +1377,83 @@ fn vulkan_4x_hw_semi_trans_mask_bit_and_hires_rtt_work() {
         "4x hires 15bpp render-to-texture must sample rendered cyan"
     );
 }
+
+#[test]
+fn odd_integer_scales_3x_5x_9x_have_no_cracks_and_exact_ssaa_downsample() {
+    let Ok(vk_backend) = VulkanGpu::new(None) else {
+        eprintln!("skipping odd_integer_scales test: no Vulkan device");
+        return;
+    };
+    let max_scale = vk_backend.max_scale();
+    let mut vk = Gpu::new();
+    vk.set_backend(Some(Box::new(vk_backend)));
+    vk.write_gp1(0x0300_0000);
+    vk.write_gp1(0x0800_0001); // 320x240
+    vk.write_gp1(0x0500_0000);
+    vk.write_gp0(0xE300_0000);
+    vk.write_gp0(0xE400_0000 | (239 << 10) | 319);
+    vk.write_gp0(0xE500_0000);
+
+    // Test odd scales 3x (720p), 5x (1080p), and 9x (4K, when device max_scale >= 9).
+    let scales: Vec<u32> = [3u32, 5, 6, 9].into_iter().filter(|&s| s <= max_scale).collect();
+    assert!(scales.contains(&3) && scales.contains(&5), "desktop GPU should support at least 5x");
+
+    for scale in scales {
+        vk.set_render_config(RenderConfig {
+            scale,
+            filter: TexFilter::Bilinear,
+            anisotropy: 4,
+            ..RenderConfig::default()
+        });
+
+        // Clear framebuffer to dark blue (0, 0, 64) so any crack along the shared diagonal shows up.
+        vk.write_gp0(0x6040_0000);
+        vk.write_gp0(0);
+        vk.write_gp0((240 << 16) | 320);
+
+        // Draw a bright yellow quad as two adjacent triangles sharing the diagonal (20,20)-(220,180).
+        // Triangle 1: (20,20), (220,20), (220,180)
+        vk.write_gp0(0x2000_FFFF);
+        vk.write_gp0((20 << 16) | 20);
+        vk.write_gp0((20 << 16) | 220);
+        vk.write_gp0((180 << 16) | 220);
+        // Triangle 2: (20,20), (220,180), (20,180)
+        vk.write_gp0(0x2000_FFFF);
+        vk.write_gp0((20 << 16) | 20);
+        vk.write_gp0((180 << 16) | 220);
+        vk.write_gp0((180 << 16) | 20);
+
+        let mut rgba = Vec::new();
+        let (w, h) = vk.present_rgba(&mut rgba);
+        assert_eq!((w, h), (320 * scale as usize, 240 * scale as usize));
+
+        // Every single pixel strictly inside the quad [21..219] x [21..179] must be yellow
+        // (no background blue crack pixels anywhere along the shared diagonal!).
+        let s = scale as usize;
+        let mut crack_pixels = 0usize;
+        for y in (21 * s)..(179 * s) {
+            for x in (21 * s)..(219 * s) {
+                let i = (y * w + x) * 4;
+                if rgba[i] < 240 || rgba[i + 1] < 240 || rgba[i + 2] > 16 {
+                    crack_pixels += 1;
+                }
+            }
+        }
+        assert_eq!(crack_pixels, 0, "found {crack_pixels} seam/crack pixels at {scale}x scale");
+
+        // Verify SSAA box downsampling at odd scales produces clean 1x output (320x240).
+        vk.set_render_config(RenderConfig {
+            scale,
+            downsample: DisplayDownsample::Box,
+            ..RenderConfig::default()
+        });
+        let (dw, dh) = vk.present_rgba(&mut rgba);
+        assert_eq!((dw, dh), (320, 240));
+        let ci = (100 * dw + 120) * 4;
+        assert!(
+            rgba[ci] > 240 && rgba[ci + 1] > 240 && rgba[ci + 2] < 16,
+            "SSAA box downsample at {scale}x must stay bright yellow, got {:?}",
+            &rgba[ci..ci + 4]
+        );
+    }
+}

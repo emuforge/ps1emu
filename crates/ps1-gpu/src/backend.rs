@@ -128,7 +128,7 @@ pub enum ColorPrecision {
 /// Runtime rendering configuration for an attached [`GpuBackend`] or software rasterizer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RenderConfig {
-    /// Internal resolution multiplier (`1`, `2`, or `4`).
+    /// Internal resolution multiplier (`1..=9`, clamped to the active GPU's maximum supported scale).
     pub scale: u32,
     /// Texture filtering mode applied when `scale > 1`.
     pub filter: TexFilter,

@@ -130,7 +130,23 @@ static SETTINGS: &[Setting] = &[
         false,
     ),
     #[cfg(not(target_arch = "wasm32"))]
-    setting("render_scale", "Render scale", Values::Choice(&["1x", "2x", "4x"]), 0, false, false),
+    setting(
+        "render_scale",
+        "Render scale",
+        Values::Choice(&[
+            "1x",
+            "2x",
+            "3x (720p)",
+            "4x",
+            "5x (1080p)",
+            "6x (1440p)",
+            "8x",
+            "9x (4K)",
+        ]),
+        0,
+        false,
+        false,
+    ),
     #[cfg(not(target_arch = "wasm32"))]
     setting(
         "tex_filter",
@@ -955,7 +971,12 @@ impl Console for Game {
             "render_scale" => {
                 self.render_config.scale = match value {
                     1 => 2,
-                    2 => 4,
+                    2 => 3,
+                    3 => 4,
+                    4 => 5,
+                    5 => 6,
+                    6 => 8,
+                    7 => 9,
                     _ => 1,
                 };
                 self.system.set_render_config(self.render_config);
@@ -1325,7 +1346,13 @@ mod tests {
             assert_eq!(screen_off.pixels_put(), Some((256 * expected_scale, 240 * expected_scale)));
         }
 
-        // Live switch back to 1x and CPU.
+        // Live switch through odd 3x (720p) scale too, then back to 1x and CPU.
+        game.set(scale_idx, 2); // 3x (720p)
+        let expected_3x = if game.system.bus.gpu.has_backend() { 3 } else { 1 };
+        let mut screen_3x = Screen::in_memory(&mut mem, &mut scratch);
+        game.present(&mut screen_3x).expect("present 3x");
+        assert_eq!(screen_3x.pixels_put(), Some((256 * expected_3x, 240 * expected_3x)));
+
         game.set(scale_idx, 0);
         game.set(fxaa_idx, 0);
         game.set(gpu_idx, 2);
