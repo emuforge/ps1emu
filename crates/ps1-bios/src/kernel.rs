@@ -2528,7 +2528,9 @@ impl KernelState {
         if lower.starts_with("bu00:") || lower.starts_with("bu10:") {
             let port = usize::from(lower.starts_with("bu10:"));
             let spec = if host.memcard_present(port) { EV_SPEC_IOE } else { EV_SPEC_TIMEOUT };
-            self.queue_card_event(EV_CLASS_HW_CARD, spec);
+            // `firstfile` is synchronous: deliver HwCARD immediately so the card is idle
+            // (not marked busy in `pending_card_events`) if `_card_info` is called right after.
+            self.deliver_event(host, EV_CLASS_HW_CARD, spec);
         }
         self.dir_entries = enumerate_files(host, &pattern);
         self.dir_cursor = 0;

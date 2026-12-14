@@ -473,22 +473,33 @@ mod tests {
     }
 
     /// A file name that the caller keeps in the scratchpad is read from there: a search of
-    /// the memory card for such a name starts a card operation, so `_card_info` straight
-    /// after it reports that the card is busy.
+    /// the memory card for such a name recognizes `bu00:` and delivers `HwCARD` (`EvSpIOE`).
     #[test]
     fn file_name_in_the_scratchpad_is_read_from_the_scratchpad() {
         let mut bios = Bios::new();
         let mut host = MockHost::new();
+        host.mc_present[0] = true;
         bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // Open and enable a NoCallback HwCARD IOE event (0xF000_0011, 0x0004).
+        host.regs[4] = 0xF000_0011;
+        host.regs[5] = 0x0004;
+        host.regs[6] = 0x2000;
+        host.regs[7] = 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x08));
+        let hw_ev = host.regs[2];
+        host.regs[4] = hw_ev;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x0C));
+
         let name = b"bu00:*\0";
         host.scratchpad[0x248..0x248 + name.len()].copy_from_slice(name);
         host.regs[4] = 0x1F80_0248;
         host.regs[5] = 0x1F80_0268;
         assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x42));
         assert_eq!(host.regs[2], 0);
-        host.regs[4] = 0;
-        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0xAB));
-        assert_eq!(host.regs[2], 0);
+        host.regs[4] = hw_ev;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x0B));
+        assert_eq!(host.regs[2], 1);
     }
 
     /// A name without a leading backslash is looked up in the directory `chdir` set; a
@@ -850,6 +861,44 @@ mod tests {
         host.pc = rom::EXC_HANDLER_PC;
         assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_ENTER));
         assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_NEXT));
+        host.regs[4] = 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0xAB));
+        assert_eq!(host.regs[2], 1);
+    }
+
+    #[test]
+    fn firstfile_on_memcard_does_not_leave_card_info_busy() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        host.mc_present[0] = true;
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // Open and enable a NoCallback HwCARD IOE event (0xF000_0011, 0x0004).
+        host.regs[4] = 0xF000_0011;
+        host.regs[5] = 0x0004;
+        host.regs[6] = 0x2000;
+        host.regs[7] = 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x08));
+        let hw_ev = host.regs[2];
+        host.regs[4] = hw_ev;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x0C));
+
+        // Call B(42h) firstfile("bu00:BASLUS-00421*", direntry) on an empty card.
+        let pat_addr = 0x8002_0000u32;
+        let dir_addr = 0x8002_0100u32;
+        let pat = b"bu00:BASLUS-00421*\0";
+        host.ram[(pat_addr & 0x1F_FFFF) as usize..][..pat.len()].copy_from_slice(pat);
+        host.regs[4] = pat_addr;
+        host.regs[5] = dir_addr;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x42));
+        assert_eq!(host.regs[2], 0);
+
+        // Synchronous firstfile delivered HwCARD immediately without leaving a pending async op,
+        // so TestEvent sees it now and an immediate _card_info(0) before the next VBlank returns 1.
+        host.regs[4] = hw_ev;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x0B));
+        assert_eq!(host.regs[2], 1);
+
         host.regs[4] = 0;
         assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0xAB));
         assert_eq!(host.regs[2], 1);
