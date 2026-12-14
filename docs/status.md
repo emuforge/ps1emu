@@ -10,7 +10,7 @@ on ps1emu belongs in its compatibility database on emuforge.org, and never here.
 | MIPS R3000A CPU, COP0, I-cache | `crates/ps1-r3000` | Implemented; passes all 55,000 `SingleStepTests/r3000` cases and unit tests |
 | Geometry Transformation Engine (COP2) | `crates/ps1-gte` | Implemented; passes 1150/1150 `ps1-tests/gte/test-all` tests |
 | Bus, RAM, IRQ, Timers, DMA, SIO0 | `crates/ps1emu-core` | Implemented; passes 15/15 `ps1-tests/dma/otc-test`, Digital/DualShock + 128 KiB Memory Card SIO0, DMA4/SPU mid-frame IRQ9 catch-up, and PS-X EXE sideloading |
-| GPU (exact 1x software rasterizer) | `crates/ps1-gpu` | Implemented; 100% pixel-exact on 7 `ps1-tests/gpu` suites, 10/10 `gp0-e1`, 5/5 `mask-bit`; supports `GP1(07h)` vertical display range and 480i VBlank field toggling |
+| GPU (exact 1x software + Vulkan 1.1 compute) | `crates/ps1-gpu`, `crates/ps1-gpu-vk` | Implemented; exact 1x software rasterizer (100% pixel-exact on 7 `ps1-tests/gpu` suites, 10/10 `gp0-e1`, 5/5 `mask-bit`), plus pluggable Vulkan 1.1 compute backend (`ps1-gpu-vk`) with 1x bit-exact mode, 2x/4x upscaling, nearest/bilinear texture filtering, 2x-16x anisotropic filtering, FXAA, and Unix zero-copy `Screen::share` presentation |
 | SPU (24 voices, ADPCM, reverb) | `crates/ps1-spu` | Implemented; passes 9/9 `ps1-tests/spu/memory-transfer` tests, `ps1-tables` Gaussian interpolation, noise, pitch modulation, reverb, CD/XA mixing, and mid-frame IRQ9 |
 | MDEC (macroblock decoder) | `crates/ps1-mdec` | Implemented; 99.99% exact on `ps1-tests/mdec/{4bit,8bit}`, 100% within 1 LSB on `frame-15bit-dma` |
 | CD-ROM (CXD1815Q) | `crates/ps1-cdrom` | Implemented on `forge-disc` and `ps1-tables`; Mode 2 Form 1/2 data, XA-ADPCM, CD-DA with AutoPause/Report, `INT1` sector pairing, Subchannel Q CRC latching (`.sbi` sidecars and embedded CHD `RW`/`RW_RAW`), and `.chd`/`.cue`/`.zip`/`.disk1` loading |
@@ -22,7 +22,7 @@ on ps1emu belongs in its compatibility database on emuforge.org, and never here.
 
 | App | Crate | State |
 |---|---|---|
-| Standalone desktop app | `apps/ps1emu` | Implemented on `forge-app`: window/fullscreen, menu overlay, DualShock/Digital controls with `ps1emu-controller.svg`, 10 savestate slots, two 128 KiB memory card slots, default-built extras (autofire, overscan, NTSC blend) |
+| Standalone desktop app | `apps/ps1emu` | Implemented on `forge-app`: window/fullscreen, menu overlay, live Vulkan/CPU GPU backend & render scale (1x/2x/4x, texture filtering, anisotropic filtering, FXAA) on native builds, DualShock/Digital controls with `ps1emu-controller.svg`, 10 savestate slots, two 128 KiB memory card slots, default-built extras (autofire, overscan, NTSC blend) |
 | Libretro & C API core | `apps/ps1emu-libretro` | Implemented on `forge-libretro` and `forge-c` |
 | Compatibility lab | `apps/ps1emu-lab` | Implemented on `forge-sweep` |
 | WebAssembly build | `apps/ps1emu-wasm` | Implemented on `forge-wasm`: standalone `wasm32-unknown-unknown` core with zero host imports |
@@ -36,7 +36,7 @@ and what is missing here. Take a row out when a test shows that it is kept.
 | | Missing |
 |---|---|
 | 6 | Rewind and fast forward (shared in forge) |
-| 7 | Hardware render scale (2x/4x), antialiasing, anisotropic filtering, and optional PGXP / true-color extras (planned after the exact 1x software release) |
+| 7 | Optional PGXP and true-color extras (planned on top of the Vulkan backend) |
 | 8 | Multi-disc `.m3u` live disc swap (shared work in `forge-disc` and `forge-app`) |
 | 9 | Automated speed-standard benchmark wiring |
 | 10 | Complete crate attribution audit before first tagged release |

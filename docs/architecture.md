@@ -10,7 +10,8 @@ Every hardware subsystem lives in its own pure-Rust `#![forbid(unsafe_code)]` cr
 |---|---|
 | `crates/ps1-r3000` | MIPS R3000A CPU interpreter, COP0 (system control and exceptions), 4 KiB instruction cache, 1 KiB scratchpad, load/branch delay slots, and the `Bus` trait |
 | `crates/ps1-gte` | Geometry Transformation Engine (COP2): 32 data registers, 32 control registers, all 23 commands, 44-bit MAC saturation, IR clamping, FLAG bits, and UNR division |
-| `crates/ps1-gpu` | PlayStation GPU: 1 MiB VRAM, GP0/GP1 command path, GPUSTAT, exact 1x software rasterizer, 15-bit and 24-bit display readout, and scanline timing |
+| `crates/ps1-gpu` | PlayStation GPU: 1 MiB VRAM, GP0/GP1 command path, GPUSTAT, exact 1x software rasterizer, 15-bit and 24-bit display readout, scanline timing, and the zero-cost pluggable `GpuBackend` trait |
+| `crates/ps1-gpu-vk` | Native Vulkan 1.1 compute-shader GPU backend (`ash`, compiled only on non-WASM targets): 1x bit-exact mode, 2x/4x upscaling, nearest/bilinear/anisotropic texture filtering, FXAA, and Unix zero-copy `Screen::share` buffer sharing |
 | `crates/ps1-spu` | Sound Processing Unit: 512 KiB SPU RAM, 24 ADPCM voices, 4-point Gaussian interpolation, ADSR envelopes, pitch modulation, noise, reverb, and CD/XA mixing |
 | `crates/ps1-cdrom` | CXD1815Q CD-ROM controller state machine, Mode 2 Form 1/2 sectors, XA-ADPCM, CD-DA audio, and position/subchannel reporting |
 | `crates/ps1-mdec` | Macroblock Decoder: RLE decode, dequantization, 2D IDCT, and YCbCr to RGB15/RGB24 conversion |

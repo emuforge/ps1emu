@@ -10,6 +10,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use ps1_cdrom::{Cdrom, Disc, SECTOR};
+use ps1_gpu::{GpuBackend, RenderConfig, TexFilter};
+use ps1_gpu_vk::VulkanGpu;
 use ps1emu_core::{MAIN_RAM_BYTES, Region, System};
 
 fn main() -> ExitCode {
@@ -30,6 +32,15 @@ fn main() -> ExitCode {
                 sys.bus.spu.ram().len() / 1024,
                 sys.cpu.pc,
             );
+            match ps1_gpu_vk::enumerate_devices() {
+                Ok(devs) if !devs.is_empty() => {
+                    for d in devs {
+                        println!("  vulkan[{}]: {:?} - {}", d.index, d.kind, d.name);
+                    }
+                }
+                Ok(_) => println!("  vulkan: none"),
+                Err(e) => println!("  vulkan: unavailable ({e})"),
+            }
             ExitCode::SUCCESS
         }
         "run-exe" => run_exe(&args[1..]),
@@ -61,6 +72,15 @@ fn print_usage() {
         "  boot-disc [disc] [options]              Boot a disc from reset (built-in BIOS by default)"
     );
     println!("    --frames N                            Number of frames to run (default 300)");
+    println!("    --gpu cpu|vulkan|auto                 GPU backend (default cpu)");
+    println!(
+        "    --scale 1|2|4                         Render scale when using Vulkan (default 1)"
+    );
+    println!(
+        "    --filter nearest|bilinear             Texture filter at scale > 1 (default nearest)"
+    );
+    println!("    --anisotropy 1|2|4|8|16               Anisotropic filtering level (default 1)");
+    println!("    --fxaa                                Enable FXAA post-process on Vulkan output");
     println!("    --state <file.state>                  Load a savestate before stepping");
     println!(
         "    --press <start:dur:btn1+btn2>         Schedule button hold (repeatable; e.g. 60:10:cross)"
@@ -116,6 +136,8 @@ fn run_exe(args: &[String]) -> ExitCode {
     let mut frames: u32 = 120;
     let mut dump_vram: Option<&str> = None;
     let mut dump_screen: Option<&str> = None;
+    let mut gpu_mode = "cpu";
+    let mut render_cfg = RenderConfig::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -133,6 +155,64 @@ fn run_exe(args: &[String]) -> ExitCode {
                     }
                 }
             }
+            "--gpu" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--gpu requires cpu|vulkan|auto");
+                    return ExitCode::FAILURE;
+                }
+                gpu_mode = args[i].as_str();
+            }
+            "--scale" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--scale requires 1|2|4");
+                    return ExitCode::FAILURE;
+                }
+                render_cfg.scale = match args[i].as_str() {
+                    "1" => 1,
+                    "2" => 2,
+                    "4" => 4,
+                    other => {
+                        eprintln!("invalid --scale '{other}' (expected 1, 2, or 4)");
+                        return ExitCode::FAILURE;
+                    }
+                };
+            }
+            "--filter" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--filter requires nearest|bilinear");
+                    return ExitCode::FAILURE;
+                }
+                render_cfg.filter = match args[i].as_str() {
+                    "nearest" => TexFilter::Nearest,
+                    "bilinear" => TexFilter::Bilinear,
+                    other => {
+                        eprintln!("invalid --filter '{other}' (expected nearest or bilinear)");
+                        return ExitCode::FAILURE;
+                    }
+                };
+            }
+            "--anisotropy" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--anisotropy requires 1|2|4|8|16");
+                    return ExitCode::FAILURE;
+                }
+                render_cfg.anisotropy = match args[i].as_str() {
+                    "1" => 1,
+                    "2" => 2,
+                    "4" => 4,
+                    "8" => 8,
+                    "16" => 16,
+                    other => {
+                        eprintln!("invalid --anisotropy '{other}' (expected 1, 2, 4, 8, or 16)");
+                        return ExitCode::FAILURE;
+                    }
+                };
+            }
+            "--fxaa" => render_cfg.fxaa = true,
             "--dump-vram" => {
                 i += 1;
                 if i >= args.len() {
@@ -172,6 +252,44 @@ fn run_exe(args: &[String]) -> ExitCode {
     };
 
     let mut sys = System::new(Region::Ntsc, Default::default());
+
+    if gpu_mode != "cpu" {
+        let allow_cpu_vk = gpu_mode == "vulkan";
+        let picked = ps1_gpu_vk::enumerate_devices().ok().and_then(|devs| {
+            devs.into_iter()
+                .filter(|d| allow_cpu_vk || !d.is_cpu())
+                .max_by_key(|d| d.auto_priority())
+                .map(|d| d.index)
+        });
+        match picked.map(|idx| VulkanGpu::new(Some(idx))) {
+            Some(Ok(mut vk)) => {
+                eprintln!(
+                    "gpu: Vulkan ({}) scale={}x filter={:?} aniso={}x fxaa={}",
+                    vk.device_info().name,
+                    render_cfg.scale,
+                    render_cfg.filter,
+                    render_cfg.anisotropy,
+                    render_cfg.fxaa,
+                );
+                vk.set_config(render_cfg);
+                sys.set_gpu_backend(Some(Box::new(vk)));
+            }
+            Some(Err(e)) => {
+                if gpu_mode == "vulkan" {
+                    eprintln!("failed to initialize Vulkan GPU: {e}");
+                    return ExitCode::FAILURE;
+                }
+                eprintln!("gpu: Vulkan unavailable ({e}), falling back to CPU software");
+            }
+            None => {
+                if gpu_mode == "vulkan" {
+                    eprintln!("no Vulkan compute device found");
+                    return ExitCode::FAILURE;
+                }
+                eprintln!("gpu: no hardware Vulkan GPU found, falling back to CPU software");
+            }
+        }
+    }
     let hdr = match sys.load_psx_exe(&data) {
         Ok(h) => h,
         Err(e) => {
@@ -195,6 +313,7 @@ fn run_exe(args: &[String]) -> ExitCode {
     }
 
     if let Some(out_path) = dump_vram {
+        sys.bus.gpu.sync_vram();
         let vram = sys.bus.gpu.vram();
         let mut rgb = Vec::with_capacity(vram.len() * 3);
         for &px in vram {
@@ -213,7 +332,7 @@ fn run_exe(args: &[String]) -> ExitCode {
 
     if let Some(out_path) = dump_screen {
         let mut rgb = Vec::new();
-        let (w, h) = sys.bus.gpu.read_display_rgb24(&mut rgb);
+        let (w, h) = sys.present_rgb24(&mut rgb);
         if let Err(e) = write_ppm(out_path, w, h, &rgb) {
             eprintln!("failed to write screen PPM '{out_path}': {e}");
             return ExitCode::FAILURE;
@@ -408,6 +527,8 @@ fn boot_disc(args: &[String]) -> ExitCode {
     let mut dump_vram: Option<&str> = None;
     let mut dump_screen: Option<&str> = None;
     let mut dump_wav: Option<&str> = None;
+    let mut gpu_mode = "cpu";
+    let mut render_cfg = RenderConfig::default();
     let mut trace_bios = false;
     let mut trace_hw = false;
     let mut trace_frames = false;
@@ -433,6 +554,64 @@ fn boot_disc(args: &[String]) -> ExitCode {
                     }
                 }
             }
+            "--gpu" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--gpu requires cpu|vulkan|auto");
+                    return ExitCode::FAILURE;
+                }
+                gpu_mode = args[i].as_str();
+            }
+            "--scale" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--scale requires 1|2|4");
+                    return ExitCode::FAILURE;
+                }
+                render_cfg.scale = match args[i].as_str() {
+                    "1" => 1,
+                    "2" => 2,
+                    "4" => 4,
+                    other => {
+                        eprintln!("invalid --scale '{other}' (expected 1, 2, or 4)");
+                        return ExitCode::FAILURE;
+                    }
+                };
+            }
+            "--filter" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--filter requires nearest|bilinear");
+                    return ExitCode::FAILURE;
+                }
+                render_cfg.filter = match args[i].as_str() {
+                    "nearest" => TexFilter::Nearest,
+                    "bilinear" => TexFilter::Bilinear,
+                    other => {
+                        eprintln!("invalid --filter '{other}' (expected nearest or bilinear)");
+                        return ExitCode::FAILURE;
+                    }
+                };
+            }
+            "--anisotropy" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--anisotropy requires 1|2|4|8|16");
+                    return ExitCode::FAILURE;
+                }
+                render_cfg.anisotropy = match args[i].as_str() {
+                    "1" => 1,
+                    "2" => 2,
+                    "4" => 4,
+                    "8" => 8,
+                    "16" => 16,
+                    other => {
+                        eprintln!("invalid --anisotropy '{other}' (expected 1, 2, 4, 8, or 16)");
+                        return ExitCode::FAILURE;
+                    }
+                };
+            }
+            "--fxaa" => render_cfg.fxaa = true,
             "--state" => {
                 i += 1;
                 if i >= args.len() {
@@ -510,6 +689,44 @@ fn boot_disc(args: &[String]) -> ExitCode {
 
     let mut sys = System::new(Region::Ntsc, Default::default());
 
+    if gpu_mode != "cpu" {
+        let allow_cpu_vk = gpu_mode == "vulkan";
+        let picked = ps1_gpu_vk::enumerate_devices().ok().and_then(|devs| {
+            devs.into_iter()
+                .filter(|d| allow_cpu_vk || !d.is_cpu())
+                .max_by_key(|d| d.auto_priority())
+                .map(|d| d.index)
+        });
+        match picked.map(|idx| VulkanGpu::new(Some(idx))) {
+            Some(Ok(mut vk)) => {
+                eprintln!(
+                    "gpu: Vulkan ({}) scale={}x filter={:?} aniso={}x fxaa={}",
+                    vk.device_info().name,
+                    render_cfg.scale,
+                    render_cfg.filter,
+                    render_cfg.anisotropy,
+                    render_cfg.fxaa,
+                );
+                vk.set_config(render_cfg);
+                sys.set_gpu_backend(Some(Box::new(vk)));
+            }
+            Some(Err(e)) => {
+                if gpu_mode == "vulkan" {
+                    eprintln!("failed to initialize Vulkan GPU: {e}");
+                    return ExitCode::FAILURE;
+                }
+                eprintln!("gpu: Vulkan unavailable ({e}), falling back to CPU software");
+            }
+            None => {
+                if gpu_mode == "vulkan" {
+                    eprintln!("no Vulkan compute device found");
+                    return ExitCode::FAILURE;
+                }
+                eprintln!("gpu: no hardware Vulkan GPU found, falling back to CPU software");
+            }
+        }
+    }
+
     if let Some(path_str) = disc_path {
         let disc = match open_disc_any(Path::new(path_str)) {
             Ok(d) => d,
@@ -568,7 +785,9 @@ fn boot_disc(args: &[String]) -> ExitCode {
 
     let mut wav_samples: Vec<i16> = Vec::new();
     let mut trace_rgb: Vec<u8> = Vec::new();
+    let mut present_rgba: Vec<u8> = Vec::new();
     let mut prev_hash = 0u64;
+    let has_vk = sys.bus.gpu.has_backend();
     let mut stdout = std::io::stdout().lock();
     let start = std::time::Instant::now();
     for frame in 0..frames {
@@ -581,12 +800,15 @@ fn boot_disc(args: &[String]) -> ExitCode {
         sys.set_controller_state(0, !pressed, [0x80; 4]);
         let ft0 = std::time::Instant::now();
         sys.step_frame();
+        if has_vk && !trace_frames {
+            let _ = sys.present_rgba(&mut present_rgba);
+        }
         let f_ms = ft0.elapsed().as_secs_f64() * 1000.0;
         if dump_wav.is_some() {
             wav_samples.extend_from_slice(sys.audio());
         }
         if trace_frames {
-            let (fw, fh) = sys.bus.gpu.read_display_rgb24(&mut trace_rgb);
+            let (fw, fh) = sys.present_rgb24(&mut trace_rgb);
             let h = fnv1a_64(&trace_rgb);
             let chg = if h != prev_hash { "*" } else { " " };
             prev_hash = h;
@@ -640,8 +862,9 @@ fn boot_disc(args: &[String]) -> ExitCode {
     }
 
     let mut screen_rgb = Vec::new();
-    let (w, h) = sys.bus.gpu.read_display_rgb24(&mut screen_rgb);
+    let (w, h) = sys.present_rgb24(&mut screen_rgb);
     let non_black = screen_rgb.as_chunks::<3>().0.iter().filter(|p| **p != [0, 0, 0]).count();
+    sys.bus.gpu.sync_vram();
     let vram_non_zero = sys.bus.gpu.vram().iter().filter(|&&px| px != 0).count();
     let fps = f64::from(frames) / elapsed.as_secs_f64().max(1e-9);
     eprintln!(
@@ -716,6 +939,7 @@ fn boot_disc(args: &[String]) -> ExitCode {
     }
 
     if let Some(out_path) = dump_vram {
+        sys.bus.gpu.sync_vram();
         let vram = sys.bus.gpu.vram();
         let mut rgb = Vec::with_capacity(vram.len() * 3);
         for &px in vram {

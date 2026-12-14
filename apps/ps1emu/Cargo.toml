@@ -30,3 +30,7 @@ forge-extra-ntsc = { workspace = true, optional = true }
 forge-extra-overscan = { workspace = true, optional = true }
 ps1-cdrom = { path = "../../crates/ps1-cdrom" }
 ps1emu-core = { path = "../../crates/ps1emu-core" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ps1-gpu = { path = "../../crates/ps1-gpu" }
+ps1-gpu-vk = { path = "../../crates/ps1-gpu-vk" }

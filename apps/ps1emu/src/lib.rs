@@ -3,6 +3,8 @@
 #![deny(unsafe_code)]
 
 use forge_app::screen::Screen;
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+use forge_app::screen::{SharedBuffer, SharedPicture};
 use forge_app::standalone::{
     Axis, Button, Console, Core, Emulator, Input, Memory, Opens, PLAYERS, Setting, Start, Values,
 };
@@ -13,6 +15,10 @@ use forge_extra_ntsc::{NtscFilter, NtscMode};
 #[cfg(feature = "overscan")]
 use forge_extra_overscan::OverscanPreset;
 use ps1_cdrom::CdRegion;
+#[cfg(not(target_arch = "wasm32"))]
+use ps1_gpu::{GpuBackend, RenderConfig, TexFilter};
+#[cfg(not(target_arch = "wasm32"))]
+use ps1_gpu_vk::VulkanGpu;
 use ps1emu_core::{
     ControllerKind, MAIN_RAM_BYTES, PowerOn, Region, System, buttons, detect_disc_region,
     disc_id_data,
@@ -89,6 +95,37 @@ const fn setting(
 
 /// Flat settings list ordered from common player options to video and controller options.
 static SETTINGS: &[Setting] = &[
+    #[cfg(not(target_arch = "wasm32"))]
+    setting(
+        "gpu",
+        "GPU",
+        Values::Choice(&["Automatic", "GPU (Vulkan)", "CPU (Software)"]),
+        0,
+        false,
+        false,
+    ),
+    #[cfg(not(target_arch = "wasm32"))]
+    setting("render_scale", "Render scale", Values::Choice(&["1x", "2x", "4x"]), 0, false, false),
+    #[cfg(not(target_arch = "wasm32"))]
+    setting(
+        "tex_filter",
+        "Texture filtering",
+        Values::Choice(&["Nearest", "Bilinear"]),
+        0,
+        false,
+        false,
+    ),
+    #[cfg(not(target_arch = "wasm32"))]
+    setting(
+        "anisotropy",
+        "Anisotropic filtering",
+        Values::Choice(&["Off", "2x", "4x", "8x", "16x"]),
+        0,
+        false,
+        false,
+    ),
+    #[cfg(not(target_arch = "wasm32"))]
+    setting("fxaa", "Anti-aliasing (FXAA)", Values::Toggle, 0, false, false),
     setting(
         "region",
         "Region",
@@ -219,6 +256,14 @@ struct Game {
     analog_override: i32,
     rumble_enabled: bool,
     frame_buf: Vec<u8>,
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu_mode: i32,
+    #[cfg(not(target_arch = "wasm32"))]
+    render_config: RenderConfig,
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu_label: Option<String>,
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    sharing_failed: bool,
     #[cfg(feature = "overscan")]
     overscan: OverscanPreset,
     #[cfg(feature = "ntsc")]
@@ -265,6 +310,14 @@ impl Game {
             // Pre-allocate for the maximum PlayStation display resolution (640x512 RGBA8)
             // so interlaced PAL/NTSC mode switches never reallocate during frame presentation.
             frame_buf: Vec::with_capacity(640 * 512 * 4),
+            #[cfg(not(target_arch = "wasm32"))]
+            gpu_mode: -1,
+            #[cfg(not(target_arch = "wasm32"))]
+            render_config: RenderConfig::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            gpu_label: None,
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            sharing_failed: false,
             #[cfg(feature = "overscan")]
             overscan: OverscanPreset::Off,
             #[cfg(feature = "ntsc")]
@@ -337,6 +390,42 @@ impl Game {
         }
         false
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn apply_gpu_mode(&mut self, mode: i32) {
+        if mode == self.gpu_mode {
+            return;
+        }
+        self.gpu_mode = mode;
+        #[cfg(unix)]
+        {
+            self.sharing_failed = false;
+        }
+        if mode == 2 {
+            self.system.set_gpu_backend(None);
+            self.gpu_label = None;
+            return;
+        }
+        // Automatic (0): prefer a hardware (non-CPU) Vulkan GPU; fall back to exact CPU software
+        // when only a software Vulkan driver (llvmpipe) or no Vulkan loader is present.
+        // GPU (Vulkan) (1): open the highest-priority Vulkan compute device available.
+        let picked = ps1_gpu_vk::enumerate_devices().ok().and_then(|devs| {
+            let iter = devs.into_iter().filter(|d| mode == 1 || !d.is_cpu());
+            iter.max_by_key(|d| d.auto_priority()).map(|d| d.index)
+        });
+        match picked.and_then(|idx| VulkanGpu::new(Some(idx)).ok()) {
+            Some(mut vk) => {
+                let name = vk.device_info().name.clone();
+                vk.set_config(self.render_config);
+                self.system.set_gpu_backend(Some(Box::new(vk)));
+                self.gpu_label = Some(name);
+            }
+            None => {
+                self.system.set_gpu_backend(None);
+                self.gpu_label = None;
+            }
+        }
+    }
 }
 
 impl Console for Game {
@@ -350,6 +439,10 @@ impl Console for Game {
             Region::Pal => "PAL 50 Hz",
         };
         let media = if self.is_disc { "CD-ROM" } else { "PS-X EXE" };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ref gpu) = self.gpu_label {
+            return ("System", format!("PlayStation ({region}, {media}, Vulkan: {gpu})"));
+        }
         ("System", format!("PlayStation ({region}, {media})"))
     }
 
@@ -420,13 +513,67 @@ impl Console for Game {
 
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
         if !self.video_postprocess_active() {
-            let (w, h) = self.system.display_resolution();
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            if !self.sharing_failed
+                && let Some(sharing) = screen.sharing()
+            {
+                let info = self.system.bus.gpu.display_info();
+                if let Some(backend) = self.system.bus.gpu.backend_mut()
+                    && let Some(vk) = backend.as_any_mut().downcast_mut::<VulkanGpu>()
+                    && vk.supports_sharing()
+                    && sharing.accepts(vk.device_info().device_uuid, vk.device_info().driver_uuid)
+                {
+                    match vk.present_shared(info) {
+                        Ok(present) => {
+                            let mut ok = true;
+                            if !present.new_buffers.is_empty() {
+                                let exported: Vec<SharedBuffer> = present
+                                    .new_buffers
+                                    .into_iter()
+                                    .map(|b| SharedBuffer {
+                                        id: b.id,
+                                        memory: b.memory,
+                                        allocation: b.allocation,
+                                        size: b.size,
+                                        dedicated: b.dedicated,
+                                        ready: b.ready,
+                                        released: b.released,
+                                    })
+                                    .collect();
+                                if screen.share(exported).is_err() {
+                                    ok = false;
+                                }
+                            }
+                            if ok
+                                && screen
+                                    .shared(SharedPicture {
+                                        id: present.frame.id,
+                                        size: present.frame.size,
+                                        offset: present.frame.offset,
+                                        stride: present.frame.stride,
+                                    })
+                                    .is_ok()
+                            {
+                                return Ok(());
+                            }
+                            vk.disable_sharing();
+                            self.sharing_failed = true;
+                        }
+                        Err(_) => {
+                            vk.disable_sharing();
+                            self.sharing_failed = true;
+                        }
+                    }
+                }
+            }
+
+            let (w, h) = self.system.output_resolution();
             let dst = screen.pixels(w as u32, h as u32);
-            self.system.read_display_rgba_into(dst);
+            self.system.present_rgba_into(dst);
             return Ok(());
         }
 
-        let (w, h) = self.system.read_display_rgba(&mut self.frame_buf);
+        let (w, h) = self.system.present_rgba(&mut self.frame_buf);
 
         #[cfg(feature = "ntsc")]
         if !self.ntsc_mode.is_off() {
@@ -478,6 +625,41 @@ impl Console for Game {
             return;
         };
         match info.name {
+            #[cfg(not(target_arch = "wasm32"))]
+            "gpu" => {
+                self.apply_gpu_mode(value);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            "render_scale" => {
+                self.render_config.scale = match value {
+                    1 => 2,
+                    2 => 4,
+                    _ => 1,
+                };
+                self.system.set_render_config(self.render_config);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            "tex_filter" => {
+                self.render_config.filter =
+                    if value == 1 { TexFilter::Bilinear } else { TexFilter::Nearest };
+                self.system.set_render_config(self.render_config);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            "anisotropy" => {
+                self.render_config.anisotropy = match value {
+                    1 => 2,
+                    2 => 4,
+                    3 => 8,
+                    4 => 16,
+                    _ => 1,
+                };
+                self.system.set_render_config(self.render_config);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            "fxaa" => {
+                self.render_config.fxaa = value != 0;
+                self.system.set_render_config(self.render_config);
+            }
             "port_1" => {
                 self.port_kinds[0] = port1_kind(value);
                 self.system.set_controller_kind(0, self.port_kinds[0]);
@@ -680,5 +862,42 @@ mod tests {
         assert!(axis_y_to_ps1(23_170) <= 0x0A);
         assert!(axis_x_to_ps1(23_170) >= 0xF5);
         assert!(axis_y_to_ps1(-23_170) >= 0xF5);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_gpu_and_render_scale_settings_switch_live() {
+        let mut game = Game::load_exe(&minimal_psx_exe(), &Start::for_tests(&default_values()))
+            .expect("loads");
+        let gpu_idx = setting_index("gpu").expect("gpu setting on native");
+        let scale_idx = setting_index("render_scale").expect("render_scale setting on native");
+        let filter_idx = setting_index("tex_filter").expect("tex_filter setting on native");
+        let aniso_idx = setting_index("anisotropy").expect("anisotropy setting on native");
+        let fxaa_idx = setting_index("fxaa").expect("fxaa setting on native");
+
+        // Switch live to CPU (Software) and verify 1x presentation.
+        game.set(gpu_idx, 2);
+        assert!(!game.system.bus.gpu.has_backend());
+        let (mut mem, mut scratch) = (Vec::new(), Vec::new());
+        let mut screen = Screen::in_memory(&mut mem, &mut scratch);
+        game.present(&mut screen).expect("present cpu");
+        assert_eq!(screen.pixels_put(), Some((256, 240)));
+
+        // Switch live back to Automatic (Vulkan if hardware GPU available) and test 2x/4x scale.
+        game.set(gpu_idx, 0);
+        game.set(scale_idx, 1); // 2x
+        game.set(filter_idx, 1); // Bilinear
+        game.set(aniso_idx, 2); // 4x AF
+        game.set(fxaa_idx, 1); // FXAA On
+        let expected_scale = if game.system.bus.gpu.has_backend() { 2 } else { 1 };
+        let mut screen2 = Screen::in_memory(&mut mem, &mut scratch);
+        game.present(&mut screen2).expect("present 2x");
+        assert_eq!(screen2.pixels_put(), Some((256 * expected_scale, 240 * expected_scale)));
+
+        // Live switch back to 1x and CPU.
+        game.set(scale_idx, 0);
+        game.set(fxaa_idx, 0);
+        game.set(gpu_idx, 2);
+        assert!(!game.system.bus.gpu.has_backend());
     }
 }

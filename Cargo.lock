@@ -2019,6 +2019,8 @@ dependencies = [
  "forge-extra-ntsc",
  "forge-extra-overscan",
  "ps1-cdrom",
+ "ps1-gpu",
+ "ps1-gpu-vk",
  "ps1emu-core",
 ]
 
@@ -2044,6 +2046,8 @@ dependencies = [
  "forge-state",
  "ps1-bios",
  "ps1-cdrom",
+ "ps1-gpu",
+ "ps1-gpu-vk",
  "ps1emu-core",
 ]
 

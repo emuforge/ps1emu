@@ -21,9 +21,9 @@ that every emuforge core has, and emulates the PlayStation's hardware. **State**
 | Ten savestate slots for each game, with pictures, and starting from a state. Loading a savestate never loses memory card data | done |
 | Settings kept between runs, and changed while a game runs | done |
 | Rewind and fast forward, from forge's shared implementation, which is not there yet (a stepped core) | planned |
-| Render scale (a console that draws in 3D): 1x, exact, in the software renderer | done (**the only one in the first release**) |
-| Render scale 2x and 4x, antialiasing (FXAA) and anisotropic filtering | later, after the first release and its playtests. [Status](status.md) lists them as commandments not kept yet |
-| Texture filtering of the upscaled picture: nearest, bilinear | later, with render scale |
+| Render scale (a console that draws in 3D): 1x exact software, plus 1x/2x/4x on the Vulkan 1.1 compute backend (`Automatic` selects a hardware Vulkan GPU when present and falls back to CPU software; omitted on WebAssembly) | done |
+| Antialiasing (FXAA) and anisotropic filtering (2x to 16x) on the Vulkan backend | done |
+| Texture filtering of the upscaled picture: nearest, bilinear | done |
 | A widescreen setting of the console's own | not for this console: it has none. See [Extras](#extras) |
 | Rumble, with a setting to turn it off | planned: the analog controller's motors. It stops while the menu is open |
 | The drive's own speed: authentic, or fast loading | done (authentic speed); fast-loading option planned |
