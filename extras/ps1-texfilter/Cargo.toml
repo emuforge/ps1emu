@@ -1,0 +1,15 @@
+[package]
+name = "ps1-texfilter"
+description = "Optional sprite-safe and advanced PlayStation texture filtering extra for ps1emu."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

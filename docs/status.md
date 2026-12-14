@@ -10,19 +10,19 @@ on ps1emu belongs in its compatibility database on emuforge.org, and never here.
 | MIPS R3000A CPU, COP0, I-cache (+ native x86_64 JIT) | `crates/ps1-r3000`, `crates/ps1-r3000-jit` | Implemented; interpreter passes all 55,000 `SingleStepTests/r3000` cases and unit tests; cycle-exact native x86_64 Unix dynamic recompiler (`ps1-r3000-jit` on `forge-jit-memory`) verified bit-exact against the interpreter on unit parity tests and real games |
 | Geometry Transformation Engine (COP2) | `crates/ps1-gte` | Implemented; passes 1150/1150 `ps1-tests/gte/test-all` tests |
 | Bus, RAM, IRQ, Timers, DMA, SIO0 | `crates/ps1emu-core` | Implemented; passes 15/15 `ps1-tests/dma/otc-test`, Digital/DualShock + 128 KiB Memory Card SIO0, DMA4/SPU mid-frame IRQ9 catch-up, and PS-X EXE sideloading |
-| GPU (exact 1x software + Vulkan 1.1 compute) | `crates/ps1-gpu`, `crates/ps1-gpu-vk` | Implemented; exact 1x software rasterizer (100% pixel-exact on 7 `ps1-tests/gpu` suites, 10/10 `gp0-e1`, 5/5 `mask-bit`), plus pluggable Vulkan 1.1 compute backend (`ps1-gpu-vk`) with 1x bit-exact mode, 2x/4x upscaling, nearest/bilinear texture filtering, 2x-16x anisotropic filtering, FXAA, and Unix zero-copy `Screen::share` presentation |
+| GPU (exact 1x software + Vulkan 1.1 compute) | `crates/ps1-gpu`, `crates/ps1-gpu-vk` | Implemented; exact 1x software rasterizer (100% pixel-exact on 7 `ps1-tests/gpu` suites, 10/10 `gp0-e1`, 5/5 `mask-bit`), plus pluggable Vulkan 1.1 compute backend (`ps1-gpu-vk`, including MoltenVK support on macOS/iOS) with 1x bit-exact mode, 2x/4x upscaling, nearest/bilinear/sprite-safe/3-point/xBR/JINC2 and 2x-16x anisotropic filtering, 24-bit True Color, PGXP sub-pixel geometry with perspective correction, Box/Adaptive 1x SSAA downsampling, FXAA, and Unix zero-copy `Screen::share` presentation |
 | SPU (24 voices, ADPCM, reverb) | `crates/ps1-spu` | Implemented; passes 9/9 `ps1-tests/spu/memory-transfer` tests, `ps1-tables` Gaussian interpolation, noise, pitch modulation, reverb, CD/XA mixing, and mid-frame IRQ9 |
 | MDEC (macroblock decoder) | `crates/ps1-mdec` | Implemented; 99.99% exact on `ps1-tests/mdec/{4bit,8bit}`, 100% within 1 LSB on `frame-15bit-dma` |
 | CD-ROM (CXD1815Q) | `crates/ps1-cdrom` | Implemented on `forge-disc` and `ps1-tables`; Mode 2 Form 1/2 data, XA-ADPCM, CD-DA with AutoPause/Report, `INT1` sector pairing, Subchannel Q CRC latching (`.sbi` sidecars and embedded CHD `RW`/`RW_RAW`), and `.chd`/`.cue`/`.zip`/`.disk1` loading |
 | Hardware data tables | `crates/ps1-tables` | Implemented; `GAUSS`, `REVERB_FIR`, and `XA_ZIGZAG` data tables per the 2026-12-13 owner decision |
 | Built-in BIOS (`ps1-bios`) | `crates/ps1-bios` | Implemented; original 512 KiB ROM + RAM kernel (`A0`/`B0`/`C0`, Priority-0 `SysIntRP`, `SYSCALL`, `HookEntryInt`, relocated CBT, `DCB` hooks, Threads, Events, ISO-9660 `cdrom:`, full `bu00:`/`bu10:` memory card filesystem, 15x15 `Krom2RawAdd` font, PAD/CARD drivers) |
-| Savestates (`forge-state`) | `crates/ps1emu-core` | Implemented; full bit-exact hardware and BIOS kernel state serialization without overwriting memory cards |
+| Savestates (`forge-state`) | `crates/ps1emu-core` | Implemented; full bit-exact `PS10` v3 hardware and BIOS kernel state serialization with backward-compatible v1/v2 loading and automatic `.before-state-*` memory card backups on load ([Savestates](savestates.md)) |
 
-## The apps
+## The app
 
 | App | Crate | State |
 |---|---|---|
-| Standalone desktop app | `apps/ps1emu` | Implemented on `forge-app`: window/fullscreen, menu overlay, live CPU execution mode (Automatic/JIT/Interpreter on x86_64 Unix) and Vulkan/CPU GPU backend & render scale (1x/2x/4x, texture filtering, anisotropic filtering, FXAA) on native builds, DualShock/Digital controls with `ps1emu-controller.svg`, 10 savestate slots, two 128 KiB memory card slots, default-built extras (autofire, overscan, NTSC blend) |
+| Standalone desktop app | `apps/ps1emu` | Implemented on `forge-app`: window/fullscreen, menu overlay, live CPU execution mode (Automatic/JIT/Interpreter on x86_64 Unix) and Vulkan/CPU GPU backend & render scale (1x/2x/4x, texture filtering, anisotropic filtering, FXAA) on native builds, DualShock/Digital controls with `ps1emu-controller.svg`, 10 savestate slots, two 128 KiB memory card slots, default-built extras (`autofire`, `overscan`, `ntsc`, `ps1-pgxp`, `ps1-truecolor`, `ps1-mdec-chroma`, `ps1-deinterlace`, `ps1-ram8m`, `ps1-texfilter`, `ps1-downsample`) |
 | Libretro & C API core | `apps/ps1emu-libretro` | Implemented on `forge-libretro` and `forge-c` |
 | Compatibility lab | `apps/ps1emu-lab` | Implemented on `forge-sweep` |
 | WebAssembly build | `apps/ps1emu-wasm` | Implemented on `forge-wasm`: standalone `wasm32-unknown-unknown` core with zero host imports |
@@ -35,11 +35,9 @@ and what is missing here. Take a row out when a test shows that it is kept.
 
 | | Missing |
 |---|---|
-| 6 | Rewind and fast forward (shared in forge) |
-| 7 | Optional PGXP and true-color extras (planned on top of the Vulkan backend) |
+| 6 | Rewind (shared in `forge-app`; fast forward is implemented) |
 | 8 | Multi-disc `.m3u` live disc swap (shared work in `forge-disc` and `forge-app`) |
 | 9 | Automated speed-standard benchmark wiring |
-| 10 | Complete crate attribution audit before first tagged release |
 
 ## Known gaps and guesses
 
@@ -47,5 +45,5 @@ and what is missing here. Take a row out when a test shows that it is kept.
   interpolation table, the reverb's resampling filter and the XA resampler (`crates/ps1-tables`). psx-spx
   says the XA ones are only nearly exact. See [the sound unit](hw/spu.md) and [the CD-ROM drive](hw/cdrom.md).
 - **CPU timing ([CPU](hw/cpu.md)):** Simplified cache-miss/uncached wait-states (no full DRAM wait-state or write-queue stall model yet); COP0 debug breakpoint trapping (`DCIC`) not yet wired; COP2 store delay is immediate.
-- **480i deinterlacing:** Currently displays raw interlaced fields; configurable bob/weave deinterlacing is planned.
+- **480i deinterlacing:** Implemented via the default-built `extras/ps1-deinterlace` extra (Off, Bob, Weave, Motion-Adaptive, and Force Progressive).
 - **Peripherals:** Digital Pad and DualShock Analog Controller (including rumble hookup) are implemented; PlayStation Mouse, light gun, and Multitap are planned.

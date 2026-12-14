@@ -43,9 +43,9 @@ pub trait BiosHost {
     /// Flush and enable the CPU instruction cache.
     fn flush_icache(&mut self);
 
-    /// Immutable view of 2 MiB Main RAM.
+    /// Immutable view of Main RAM (2 MiB stock or 8 MiB expanded).
     fn ram(&self) -> &[u8];
-    /// Mutable view of 2 MiB Main RAM.
+    /// Mutable view of Main RAM (2 MiB stock or 8 MiB expanded).
     fn ram_mut(&mut self) -> &mut [u8];
     /// Notify any native CPU JIT that bytes `[start..start + len]` in Main RAM were overwritten.
     #[inline]
@@ -63,7 +63,9 @@ pub trait BiosHost {
         if (0x1F80_0000..0x1F80_0400).contains(&phys) {
             self.scratchpad()[(phys & 0x3FF) as usize]
         } else {
-            self.ram()[(phys & 0x001F_FFFF) as usize]
+            let ram = self.ram();
+            let mask = (ram.len() - 1) as u32;
+            ram[(phys & mask) as usize]
         }
     }
 
@@ -75,8 +77,10 @@ pub trait BiosHost {
         if (0x1F80_0000..0x1F80_0400).contains(&phys) {
             self.scratchpad_mut()[(phys & 0x3FF) as usize] = val;
         } else {
-            let idx = (phys & 0x001F_FFFF) as usize;
-            self.ram_mut()[idx] = val;
+            let ram = self.ram_mut();
+            let mask = (ram.len() - 1) as u32;
+            let idx = (phys & mask) as usize;
+            ram[idx] = val;
             self.mark_ram_dirty(idx, 1);
         }
     }
@@ -89,8 +93,10 @@ pub trait BiosHost {
             let idx = (phys & 0x3FC) as usize;
             u32::from_le_bytes(self.scratchpad()[idx..idx + 4].try_into().unwrap())
         } else {
-            let idx = (phys & 0x001F_FFFC) as usize;
-            u32::from_le_bytes(self.ram()[idx..idx + 4].try_into().unwrap())
+            let ram = self.ram();
+            let mask = ((ram.len() - 1) as u32) & !3;
+            let idx = (phys & mask) as usize;
+            u32::from_le_bytes(ram[idx..idx + 4].try_into().unwrap())
         }
     }
 
@@ -102,8 +108,10 @@ pub trait BiosHost {
             let idx = (phys & 0x3FC) as usize;
             self.scratchpad_mut()[idx..idx + 4].copy_from_slice(&val.to_le_bytes());
         } else {
-            let idx = (phys & 0x001F_FFFC) as usize;
-            self.ram_mut()[idx..idx + 4].copy_from_slice(&val.to_le_bytes());
+            let ram = self.ram_mut();
+            let mask = ((ram.len() - 1) as u32) & !3;
+            let idx = (phys & mask) as usize;
+            ram[idx..idx + 4].copy_from_slice(&val.to_le_bytes());
             self.mark_ram_dirty(idx, 4);
         }
     }
@@ -888,6 +896,47 @@ mod tests {
         assert_eq!(boot(b"PS-X EXE"), (0x8001_0000, 0x1234_5678));
         assert_eq!(boot(b"SCE EXE\0"), (0x8001_0000, 0x1234_5678));
         assert_eq!(boot(b"NOT EXE\0"), (rom::IDLE_LOOP_PC, 0));
+    }
+
+    #[test]
+    fn realloc_keeps_the_address_of_a_block_that_shrinks() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+        let mut call = |host: &mut MockHost, func: u32, a0: u32, a1: u32| {
+            host.regs[4] = a0;
+            host.regs[5] = a1;
+            assert!(bios.handle_trap(host, rom::TRAP_A0_BASE + func));
+            host.regs[2]
+        };
+        // InitHeap(0x8010_0000, 0x4000)
+        call(&mut host, 0x39, 0x8010_0000, 0x4000);
+
+        // A block that shrinks stays where it is, and the next block follows its new end.
+        let a = call(&mut host, 0x33, 0x2000, 0);
+        host.ram[0x10_0004..0x10_0104].fill(0xA5);
+        assert_eq!(call(&mut host, 0x38, a, 0x100), a);
+        assert!(host.ram[0x10_0004..0x10_0104].iter().all(|&b| b == 0xA5));
+        let b = call(&mut host, 0x33, 0x1000, 0);
+        assert_eq!(b, a + 0x100 + 4);
+
+        // A size of 0 frees the block: the same request gets it again.
+        call(&mut host, 0x38, b, 0);
+        assert_eq!(call(&mut host, 0x33, 0x1000, 0), b);
+
+        // A block that cannot grow where it is moves, and takes its bytes with it.
+        let c = call(&mut host, 0x38, a, 0x200);
+        assert_ne!(c, a);
+        assert_ne!(c, 0);
+        let at = (c & 0x1F_FFFF) as usize;
+        assert!(host.ram[at..at + 0x100].iter().all(|&b| b == 0xA5));
+
+        // One that fits nowhere returns 0 and leaves the old block in use.
+        assert_eq!(call(&mut host, 0x38, c, 0x8000), 0);
+        assert_ne!(call(&mut host, 0x33, 0x200, 0), c);
+
+        // Without an old block it is malloc.
+        assert_ne!(call(&mut host, 0x38, 0, 0x10), 0);
     }
 
     #[test]

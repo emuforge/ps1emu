@@ -10,17 +10,29 @@
 pub mod bus;
 pub mod dma;
 pub mod exe;
+pub mod pgxp;
 pub mod sio;
 pub mod timers;
 
 pub use bus::BusState;
 pub use exe::PsxExeHeader;
+pub use pgxp::PgxpBusHook;
+pub use ps1_mdec::YuvToRgbHook;
 pub use sio::{Controller, ControllerKind, MEMCARD_BYTES, MemoryCard, Sio0, buttons};
 
 use ps1_r3000::{Bus, Cpu};
 
-/// Main RAM size in bytes (2 MiB).
+/// Stock retail PlayStation Main RAM size in bytes (2 MiB).
 pub const MAIN_RAM_BYTES: usize = 2 * 1024 * 1024;
+
+/// Expanded PlayStation Main RAM size in bytes (8 MiB, DTL-H2000 devkit / homebrew).
+pub const EXPANDED_RAM_BYTES: usize = 8 * 1024 * 1024;
+
+/// Physical address wrap mask for stock 2 MiB Main RAM (`0x001F_FFFF`).
+pub const STOCK_RAM_MASK: u32 = 0x001F_FFFF;
+
+/// Physical address wrap mask for expanded 8 MiB Main RAM (`0x007F_FFFF`).
+pub const EXPANDED_RAM_MASK: u32 = 0x007F_FFFF;
 
 /// Scratchpad (data-cache SRAM) size in bytes (1 KiB at `0x1F80_0000..0x1F80_03FF`).
 pub const SCRATCHPAD_BYTES: usize = 1024;
@@ -139,9 +151,43 @@ impl Default for System {
 }
 
 impl System {
-    /// Allocate and reset a PlayStation console instance.
+    /// Allocate and reset a PlayStation console instance with stock 2 MiB Main RAM.
     pub fn new(region: Region, power_on: PowerOn) -> Self {
-        Self { cpu: Cpu::new(), bus: BusState::new(region, power_on), cpu_runner: None }
+        Self::new_with_ram(region, power_on, MAIN_RAM_BYTES)
+    }
+
+    /// Allocate and reset a PlayStation console instance with the requested Main RAM size
+    /// (`MAIN_RAM_BYTES` for stock 2 MiB or `EXPANDED_RAM_BYTES` for expanded 8 MiB).
+    pub fn new_with_ram(region: Region, power_on: PowerOn, ram_bytes: usize) -> Self {
+        Self {
+            cpu: Cpu::new(),
+            bus: BusState::new_with_ram(region, power_on, ram_bytes),
+            cpu_runner: None,
+        }
+    }
+
+    /// Reconfigure Main RAM capacity (`MAIN_RAM_BYTES` for stock 2 MiB or `EXPANDED_RAM_BYTES`
+    /// for expanded 8 MiB), refilling Main RAM with `power_on.ram_fill` and invalidating any
+    /// attached JIT code cache.
+    pub fn set_ram_bytes(&mut self, ram_bytes: usize) {
+        self.bus.set_ram_bytes(ram_bytes);
+        if let Some(runner) = self.cpu_runner.as_mut() {
+            runner.invalidate_all();
+        }
+    }
+
+    /// Configured Main RAM capacity in bytes (`2 MiB` stock or `8 MiB` expanded).
+    #[must_use]
+    #[inline]
+    pub fn ram_bytes(&self) -> usize {
+        self.bus.ram_bytes()
+    }
+
+    /// Active physical address wrap mask for Main RAM (`0x001F_FFFF` or `0x007F_FFFF`).
+    #[must_use]
+    #[inline]
+    pub const fn ram_mask(&self) -> u32 {
+        self.bus.ram_mask()
     }
 
     /// Attach or detach a native [`CpuRunner`] (such as `ps1-r3000-jit`).
@@ -166,6 +212,29 @@ impl System {
         self.cpu_runner.as_deref().and_then(CpuRunner::debug_summary)
     }
 
+    /// Attach or detach a PGXP bus hook (such as `ps1_pgxp::PgxpState`).
+    ///
+    /// When `None` (the default), all CPU, JIT, GTE, bus, and GPU hot paths run with zero
+    /// overhead. Attaching or detaching invalidates compiled JIT blocks so `SWC2`/`LWC2`
+    /// and store instrumentation stay coherent.
+    pub fn set_pgxp(&mut self, hook: Option<Box<dyn PgxpBusHook>>) {
+        if hook.as_deref().is_some_and(PgxpBusHook::needs_cpu_tracking) {
+            self.cpu.icache.sync_decoded_if_dirty();
+        }
+        self.bus.set_pgxp(hook);
+        self.bus.mark_jit_flush_all();
+        if let Some(runner) = self.cpu_runner.as_mut() {
+            runner.invalidate_all();
+        }
+    }
+
+    /// Returns `true` when an external PGXP hook is attached.
+    #[must_use]
+    #[inline]
+    pub fn has_pgxp(&self) -> bool {
+        self.bus.has_pgxp()
+    }
+
     /// Reset all subsystems back to power-on state without reallocating buffers.
     pub fn reset(&mut self) {
         self.cpu.reset();
@@ -185,7 +254,9 @@ impl System {
     pub fn run_cycles(&mut self, cycles: u64) {
         let target = self.cpu.cycles.saturating_add(cycles);
         while self.cpu.cycles < target {
-            if let Some(runner) = self.cpu_runner.as_mut() {
+            if let Some(runner) = self.cpu_runner.as_mut()
+                && !self.bus.pgxp_needs_cpu()
+            {
                 runner.run_until(&mut self.cpu, &mut self.bus, target);
             } else {
                 self.cpu.run_until(&mut self.bus, target);
@@ -206,7 +277,9 @@ impl System {
             + 10_000;
         let deadline = self.cpu.cycles.saturating_add(max_cycles);
         while self.bus.frame_count == start_frame && self.cpu.cycles < deadline {
-            if let Some(runner) = self.cpu_runner.as_mut() {
+            if let Some(runner) = self.cpu_runner.as_mut()
+                && !self.bus.pgxp_needs_cpu()
+            {
                 runner.run_until(&mut self.cpu, &mut self.bus, deadline);
             } else {
                 self.cpu.run_until(&mut self.bus, deadline);
@@ -278,6 +351,26 @@ impl System {
         self.bus.gpu.output_resolution()
     }
 
+    /// Snapshot of GP1 display state (resolution, interlace, field parity) for presentation.
+    #[must_use]
+    #[inline]
+    pub const fn display_info(&self) -> ps1_gpu::DisplayInfo {
+        self.bus.gpu.display_info()
+    }
+
+    /// Enable or disable forced progressive presentation on the GPU (default `false`).
+    #[inline]
+    pub fn set_force_progressive(&mut self, force: bool) {
+        self.bus.gpu.set_force_progressive(force);
+    }
+
+    /// Returns `true` when forced progressive presentation is enabled on the GPU.
+    #[must_use]
+    #[inline]
+    pub const fn force_progressive(&self) -> bool {
+        self.bus.gpu.force_progressive()
+    }
+
     /// Attach or detach a hardware [`ps1_gpu::GpuBackend`] (e.g. Vulkan).
     pub fn set_gpu_backend(&mut self, backend: Option<Box<dyn ps1_gpu::GpuBackend>>) {
         self.bus.gpu.set_backend(backend);
@@ -292,6 +385,19 @@ impl System {
     #[must_use]
     pub fn render_config(&self) -> ps1_gpu::RenderConfig {
         self.bus.gpu.render_config()
+    }
+
+    /// Attach or detach a custom MDEC YCbCr-to-RGB conversion hook (such as bilinear
+    /// chroma upsampling). When `None`, MDEC runs its exact hardware 2x2 nearest path.
+    pub fn set_mdec_yuv_hook(&mut self, hook: Option<YuvToRgbHook>) {
+        self.bus.mdec.set_yuv_hook(hook);
+    }
+
+    /// Returns `true` when a custom MDEC YCbCr-to-RGB conversion hook is attached.
+    #[must_use]
+    #[inline]
+    pub fn has_mdec_yuv_hook(&self) -> bool {
+        self.bus.mdec.has_yuv_hook()
     }
 
     /// Render the active display region into `out` as `RGBA8888`, using the attached hardware
@@ -329,17 +435,18 @@ impl System {
         self.bus.gpu.read_display_rgb24(out)
     }
 
-    /// Immutable view of 2 MiB Main RAM.
+    /// Immutable view of Main RAM (2 MiB stock or 8 MiB expanded).
     #[must_use]
     pub fn ram(&self) -> &[u8] {
-        self.bus.ram.as_slice()
+        &self.bus.ram
     }
 
-    /// Mutable view of 2 MiB Main RAM (for cheats, achievements, and memory tools).
+    /// Mutable view of Main RAM (for cheats, achievements, and memory tools).
     #[must_use]
     pub fn ram_mut(&mut self) -> &mut [u8] {
         self.bus.mark_jit_flush_all();
-        self.bus.ram.as_mut_slice()
+        self.bus.reset_pgxp();
+        &mut self.bus.ram
     }
 
     /// Set the controller hardware type connected to `port` (`0` or `1`).
@@ -434,6 +541,7 @@ impl System {
             return Err(format!("failed to load ps1emu savestate: {err}"));
         }
         self.bus.audio_samples.clear();
+        self.bus.reset_pgxp();
         self.bus.mark_jit_flush_all();
         if let Some(runner) = self.cpu_runner.as_mut() {
             runner.invalidate_all();
@@ -444,13 +552,19 @@ impl System {
 
 impl forge_state::Stateful for System {
     fn state(&mut self, io: &mut forge_state::StateIo) {
-        io.section(*b"PS10", 2, |io, version| {
+        io.section(*b"PS10", 3, |io, version| {
             io.io(&mut self.cpu);
             io.io(&mut self.bus);
             if version >= 2 {
                 self.bus.cdrom.state_subq(io);
             } else {
                 self.bus.cdrom.reset_subq_latch();
+            }
+            if version >= 3 {
+                self.bus.state_expanded_ram(io);
+            } else if io.loading() {
+                // Legacy v1 and v2 savestates always contain stock 2 MiB Main RAM.
+                self.bus.set_ram_bytes_preserve_low(MAIN_RAM_BYTES);
             }
         });
     }
@@ -758,5 +872,259 @@ mod tests {
         let mut probe_subq = forge_state::StateIo::save();
         restored_v2.bus.cdrom.state_subq(&mut probe_subq);
         assert_eq!(probe_subq.into_bytes(), vec![0u8; 9]);
+    }
+
+    #[test]
+    fn mdec_yuv_hook_toggles_live_without_breaking_savestate_determinism() {
+        fn noop_hook(
+            _cr: &[i32; 64],
+            _cb: &[i32; 64],
+            _y: &[i32; 64],
+            _xx: usize,
+            _yy: usize,
+            _signed: bool,
+            _rgb: &mut [[u8; 3]; 256],
+        ) {
+        }
+
+        let mut a = System::default();
+        let mut b = System::default();
+        a.cpu.set_pc(ps1_bios::rom::IDLE_LOOP_PC);
+        b.cpu.set_pc(ps1_bios::rom::IDLE_LOOP_PC);
+
+        assert!(!a.has_mdec_yuv_hook());
+        a.set_mdec_yuv_hook(Some(noop_hook));
+        assert!(a.has_mdec_yuv_hook());
+
+        // Reset preserves the live MDEC hook setting.
+        a.reset();
+        a.cpu.set_pc(ps1_bios::rom::IDLE_LOOP_PC);
+        assert!(a.has_mdec_yuv_hook());
+
+        // Detaching returns to exact stock determinism and identical savestates.
+        a.set_mdec_yuv_hook(None);
+        assert!(!a.has_mdec_yuv_hook());
+        a.step_frame();
+        b.step_frame();
+        assert_eq!(a.save_state(), b.save_state());
+    }
+
+    #[test]
+    fn stock_2mib_mode_mirrors_upper_6mib_to_base_2mib() {
+        let mut sys = System::default();
+        assert_eq!(sys.ram_bytes(), MAIN_RAM_BYTES);
+        assert_eq!(sys.ram_mask(), STOCK_RAM_MASK);
+        assert_eq!(sys.bus.read32(0x1F80_1060), 0x0000_0B88);
+
+        // Write at base 0x0000_0100 and confirm all four 2 MiB mirrors observe it.
+        sys.bus.write32(0x0000_0100, 0x1234_5678);
+        assert_eq!(sys.bus.read32(0x0020_0100), 0x1234_5678);
+        assert_eq!(sys.bus.read32(0x0040_0100), 0x1234_5678);
+        assert_eq!(sys.bus.read32(0x0060_0100), 0x1234_5678);
+
+        // Writing through a mirror mutates base 2 MiB identically (8/16/32-bit).
+        sys.bus.write32(0x0020_0100, 0xCAFE_BABE);
+        assert_eq!(sys.bus.read32(0x0000_0100), 0xCAFE_BABE);
+        sys.bus.write16(0x0040_0102, 0xBEEF);
+        assert_eq!(sys.bus.read16(0x0000_0102), 0xBEEF);
+        sys.bus.write8(0x0060_0100, 0x42);
+        assert_eq!(sys.bus.read8(0x0000_0100), 0x42);
+
+        // CPU instructions via KSEG0 mirror addresses (`0x8020_0000`) alias `0x8000_0000`.
+        sys.cpu.cop0.sr = 0x4000_0401;
+        sys.cpu.icache.control = 0x0001_E988;
+        let prog: &[u32] = &[
+            0x3C01_8000, // lui   $1, 0x8000
+            0x3C02_8020, // lui   $2, 0x8020
+            0x3C03_DEAD, // lui   $3, 0xDEAD
+            0x3463_BEEF, // ori   $3, $3, 0xBEEF
+            0xAC43_0200, // sw    $3, 0x0200($2) (writes 0x8020_0200 -> mirrors 0x8000_0200)
+            0x8C24_0200, // lw    $4, 0x0200($1) (reads 0x8000_0200)
+            0x1000_FFFF, // beq   $0, $0, -1
+            0x0000_0000, // nop
+        ];
+        for (i, &w) in prog.iter().enumerate() {
+            sys.bus.write32(0x0001_0000 + (i as u32) * 4, w);
+        }
+        sys.cpu.set_pc(0x8001_0000);
+        sys.run_cycles(128);
+        assert_eq!(sys.cpu.regs[4], 0xDEAD_BEEF);
+    }
+
+    #[test]
+    fn expanded_8mib_mode_provides_distinct_linear_ram_across_full_8mib() {
+        let mut sys = System::new_with_ram(Region::Ntsc, PowerOn::default(), EXPANDED_RAM_BYTES);
+        assert_eq!(sys.ram_bytes(), EXPANDED_RAM_BYTES);
+        assert_eq!(sys.ram_mask(), EXPANDED_RAM_MASK);
+        assert_eq!(sys.ram().len(), EXPANDED_RAM_BYTES);
+        assert_eq!(sys.bus.read32(0x1F80_1060), 0x0000_0888);
+
+        // Distinct values across all four 2 MiB banks up to 0x007F_FFFC.
+        sys.bus.write32(0x0000_0000, 0x1111_0000);
+        sys.bus.write32(0x0020_0000, 0x2222_0001);
+        sys.bus.write32(0x0040_0000, 0x4444_0002);
+        sys.bus.write32(0x007F_FFFC, 0x7777_0003);
+
+        assert_eq!(sys.bus.read32(0x0000_0000), 0x1111_0000);
+        assert_eq!(sys.bus.read32(0x0020_0000), 0x2222_0001);
+        assert_eq!(sys.bus.read32(0x0040_0000), 0x4444_0002);
+        assert_eq!(sys.bus.read32(0x007F_FFFC), 0x7777_0003);
+        assert_eq!(sys.bus.ram_read32(0x0020_0000), 0x2222_0001);
+        assert_eq!(sys.bus.fetch32(0x007F_FFFC), 0x7777_0003);
+        assert_eq!(sys.bus.fetch_line4(0x007F_FFF0)[3], 0x7777_0003);
+
+        // CPU accesses via KSEG0 (`0x8000_0000`, `0x8020_0000`, `0x8040_0000`, `0x807F_FFFC`)
+        // stay completely distinct.
+        let prog: &[u32] = &[
+            0x3C01_8000, // lui   $1, 0x8000
+            0x3C02_8020, // lui   $2, 0x8020
+            0x3C03_8040, // lui   $3, 0x8040
+            0x3C04_8080, // lui   $4, 0x8080 (0x8080_0000 - 4 = 0x807F_FFFC)
+            0x2405_1111, // addiu $5, $0, 0x1111
+            0x2406_2222, // addiu $6, $0, 0x2222
+            0x2407_4444, // addiu $7, $0, 0x4444
+            0x2408_7777, // addiu $8, $0, 0x7777
+            0xAC25_0400, // sw    $5, 0x0400($1) -> 0x8000_0400
+            0xAC46_0400, // sw    $6, 0x0400($2) -> 0x8020_0400
+            0xAC67_0400, // sw    $7, 0x0400($3) -> 0x8040_0400
+            0xAC88_FFFC, // sw    $8, -4($4)     -> 0x807F_FFFC
+            0x8C29_0400, // lw    $9,  0x0400($1)
+            0x8C4A_0400, // lw    $10, 0x0400($2)
+            0x8C6B_0400, // lw    $11, 0x0400($3)
+            0x8C8C_FFFC, // lw    $12, -4($4)
+            0x1000_FFFF, // beq   $0, $0, -1
+            0x0000_0000, // nop
+        ];
+        for (i, &w) in prog.iter().enumerate() {
+            sys.bus.write32(0x0001_0000 + (i as u32) * 4, w);
+        }
+        sys.cpu.cop0.sr = 0x4000_0401;
+        sys.cpu.icache.control = 0x0001_E988;
+        sys.cpu.set_pc(0x8001_0000);
+        sys.run_cycles(256);
+
+        assert_eq!(sys.cpu.regs[9], 0x1111);
+        assert_eq!(sys.cpu.regs[10], 0x2222);
+        assert_eq!(sys.cpu.regs[11], 0x4444);
+        assert_eq!(sys.cpu.regs[12], 0x7777);
+
+        // PS-X EXE sideloading into upper 6 MiB (`0x8040_0000`) succeeds in 8 MiB mode.
+        let mut exe = vec![0u8; 2048 + 16];
+        exe[0..8].copy_from_slice(b"PS-X EXE");
+        exe[0x10..0x14].copy_from_slice(&0x8040_0000u32.to_le_bytes());
+        exe[0x18..0x1C].copy_from_slice(&0x8040_0000u32.to_le_bytes());
+        exe[0x1C..0x20].copy_from_slice(&16u32.to_le_bytes());
+        exe[2048..2052].copy_from_slice(&0x2402_5A5Au32.to_le_bytes()); // addiu $v0, $0, 0x5A5A
+        exe[2052..2056].copy_from_slice(&0x1000_FFFFu32.to_le_bytes()); // beq $0, $0, -1
+        sys.load_psx_exe(&exe).expect("8 MiB EXE loads");
+        sys.run_cycles(64);
+        assert_eq!(sys.cpu.regs[2], 0x5A5A);
+    }
+
+    #[test]
+    fn dma_transfers_operate_in_upper_6mib_when_expanded() {
+        let mut sys = System::new_with_ram(Region::Ntsc, PowerOn::default(), EXPANDED_RAM_BYTES);
+        sys.cpu.set_pc(ps1_bios::rom::IDLE_LOOP_PC);
+
+        // 1. DMA6 OTC reverse linked list in upper RAM (`0x0040_100C -> 0x0040_1000`).
+        sys.bus.write32(0x0000_100C, 0xAAAA_BBBB); // sentinel in low 2 MiB
+        sys.bus.write32(0x1F80_10F0, 0x0800_0000); // enable DMA6
+        sys.bus.write32(0x1F80_10E0, 0x0040_100C); // D6_MADR in bank 2
+        sys.bus.write32(0x1F80_10E4, 4); // 4 words
+        sys.bus.write32(0x1F80_10E8, 0x1100_0002); // start + trigger
+
+        assert_eq!(sys.bus.read32(0x0040_100C), 0x0040_1008);
+        assert_eq!(sys.bus.read32(0x0040_1008), 0x0040_1004);
+        assert_eq!(sys.bus.read32(0x0040_1004), 0x0040_1000);
+        assert_eq!(sys.bus.read32(0x0040_1000), 0x00FF_FFFF);
+        assert_eq!(sys.bus.read32(0x0000_100C), 0xAAAA_BBBB, "low 2 MiB untouched");
+
+        // 2. DMA4 SPU roundtrip from upper RAM (`0x0050_2000`) -> SPU RAM -> upper RAM (`0x0070_3000`).
+        for i in 0u32..4 {
+            sys.bus.write32(0x0050_2000 + i * 4, 0xBEEF_0000 | i);
+        }
+        sys.bus.write32(0x1F80_10F0, 0x0808_0800); // enable DMA2, DMA4, DMA6
+        sys.bus.write16(0x1F80_1DA6, 0x0200);
+        sys.bus.write16(0x1F80_1DAA, 0xC020);
+        sys.bus.write32(0x1F80_10C0, 0x0050_2000);
+        sys.bus.write32(0x1F80_10C4, 0x0001_0004);
+        sys.bus.write32(0x1F80_10C8, 0x0100_0201);
+        sys.run_cycles(128);
+
+        sys.bus.write16(0x1F80_1DA6, 0x0200);
+        sys.bus.write16(0x1F80_1DAA, 0xC030);
+        sys.bus.write32(0x1F80_10C0, 0x0070_3000);
+        sys.bus.write32(0x1F80_10C4, 0x0001_0004);
+        sys.bus.write32(0x1F80_10C8, 0x0100_0200);
+        sys.run_cycles(128);
+
+        for i in 0u32..4 {
+            assert_eq!(sys.bus.read32(0x0070_3000 + i * 4), 0xBEEF_0000 | i);
+            assert_eq!(sys.bus.read32(0x0010_3000 + i * 4), 0);
+        }
+
+        // 3. DMA2 GPU linked list placed in upper RAM (`0x0060_0000`) filling VRAM rect.
+        sys.bus.write32(0x0060_0000, (3 << 24) | 0x00FF_FFFF); // 3 words, end of list
+        sys.bus.write32(0x0060_0004, 0x0200_00FF); // GP0 FillRect red
+        sys.bus.write32(0x0060_0008, (8 << 16) | 16); // x=16, y=8
+        sys.bus.write32(0x0060_000C, (4 << 16) | 16); // w=16, h=4
+        sys.bus.write32(0x1F80_10A0, 0x0060_0000); // D2_MADR
+        sys.bus.write32(0x1F80_10A8, 0x0100_0401); // Linked-list RAM -> GPU start
+        assert_eq!(sys.bus.read32(0x1F80_10A8) & (1 << 24), 0);
+        assert_eq!(sys.bus.gpu.vram()[8 * 1024 + 16], 0x001F);
+    }
+
+    #[test]
+    fn savestate_v3_roundtrips_both_2mib_and_8mib_and_loads_legacy_v2() {
+        // Build a legacy PS10 v2 payload (without trailing v3 expanded RAM block).
+        let mut legacy_src = System::default();
+        legacy_src.bus.write32(0x0000_5000, 0x1357_2468);
+        let mut v2_io = forge_state::StateIo::save();
+        v2_io.section(*b"PS10", 2, |io, _| {
+            io.io(&mut legacy_src.cpu);
+            io.io(&mut legacy_src.bus);
+            legacy_src.bus.cdrom.state_subq(io);
+        });
+        let v2_bytes = v2_io.into_bytes();
+
+        // Loading legacy v2 into an 8 MiB system restores stock 2 MiB cleanly.
+        let mut from_v2 =
+            System::new_with_ram(Region::Ntsc, PowerOn::default(), EXPANDED_RAM_BYTES);
+        from_v2.load_state(&v2_bytes).expect("legacy v2 loads into 8 MiB system");
+        assert_eq!(from_v2.ram_bytes(), MAIN_RAM_BYTES);
+        assert_eq!(from_v2.ram_mask(), STOCK_RAM_MASK);
+        assert_eq!(from_v2.bus.read32(0x0000_5000), 0x1357_2468);
+        assert_eq!(from_v2.bus.read32(0x0020_5000), 0x1357_2468);
+
+        // Save an 8 MiB state with sentinels in every 2 MiB bank.
+        let mut sys8 = System::new_with_ram(Region::Ntsc, PowerOn::default(), EXPANDED_RAM_BYTES);
+        sys8.cpu.set_pc(ps1_bios::rom::IDLE_LOOP_PC);
+        sys8.bus.write32(0x0000_4000, 0xAAAA_0000);
+        sys8.bus.write32(0x0020_4000, 0xBBBB_0001);
+        sys8.bus.write32(0x0040_4000, 0xCCCC_0002);
+        sys8.bus.write32(0x007F_FFFC, 0xDDDD_0003);
+        sys8.step_frame();
+        let state8 = sys8.save_state();
+
+        // Load 8 MiB savestate into a stock 2 MiB system -> expands and restores bit-exactly.
+        let mut restored = System::default();
+        restored.load_state(&state8).expect("8 MiB savestate loads into 2 MiB system");
+        assert_eq!(restored.ram_bytes(), EXPANDED_RAM_BYTES);
+        assert_eq!(restored.ram_mask(), EXPANDED_RAM_MASK);
+        assert_eq!(restored.bus.read32(0x0000_4000), 0xAAAA_0000);
+        assert_eq!(restored.bus.read32(0x0020_4000), 0xBBBB_0001);
+        assert_eq!(restored.bus.read32(0x0040_4000), 0xCCCC_0002);
+        assert_eq!(restored.bus.read32(0x007F_FFFC), 0xDDDD_0003);
+        assert_eq!(restored.ram(), sys8.ram());
+        assert_eq!(restored.save_state(), state8);
+
+        // Load a stock 2 MiB v3 state into that 8 MiB system -> shrinks back to stock 2 MiB.
+        let mut sys2 = System::default();
+        sys2.bus.write32(0x0000_4000, 0x9999_8888);
+        let state2 = sys2.save_state();
+        restored.load_state(&state2).expect("2 MiB v3 savestate loads into 8 MiB system");
+        assert_eq!(restored.ram_bytes(), MAIN_RAM_BYTES);
+        assert_eq!(restored.ram_mask(), STOCK_RAM_MASK);
+        assert_eq!(restored.bus.read32(0x0020_4000), 0x9999_8888);
     }
 }

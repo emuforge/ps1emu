@@ -55,6 +55,13 @@ pub enum Exception {
 /// Implementations are passed generically (`&mut impl Bus`) so hot RAM/scratchpad
 /// paths inline directly into the CPU execution loop with no virtual dispatch.
 pub trait Bus {
+    /// Bitmask applied to Main RAM physical addresses (`0x001F_FFFF` for stock 2 MiB,
+    /// `0x007F_FFFF` for expanded 8 MiB).
+    #[inline(always)]
+    fn ram_mask(&self) -> u32 {
+        0x001F_FFFF
+    }
+
     /// Fetch a 32-bit instruction word from physical address `phys_addr` (4-byte aligned).
     fn fetch32(&mut self, phys_addr: u32) -> u32 {
         self.read32(phys_addr)
@@ -212,6 +219,65 @@ pub trait Bus {
     fn on_bios_trap(&mut self, _cpu: &mut Cpu, _code: u32) -> bool {
         false
     }
+
+    /// Returns `true` when an attached extra requests per-instruction CPU GPR tracking
+    /// (e.g., PGXP `Memory + CPU` mode).
+    ///
+    /// When `false` (the default), the CPU executes the monomorphized fast loop with zero
+    /// tracking code emitted.
+    #[inline(always)]
+    fn cpu_shadow_tracking_enabled(&self) -> bool {
+        false
+    }
+
+    /// Notify the bus after `MTC2` wrote `value` to COP2 data register `gte_reg` (when CPU
+    /// GPR shadow tracking is off).
+    #[inline(always)]
+    fn on_cop2_mtc2(&mut self, _gte_reg: u8, _value: u32) {}
+
+    /// Notify the bus that `SWC2` is storing COP2 data register `gte_reg` (`value`) to
+    /// physical address `phys_addr`.
+    #[inline(always)]
+    fn on_cop2_swc2(&mut self, _gte_reg: u8, _phys_addr: u32, _value: u32) {}
+
+    /// Notify the bus that `LWC2` loaded `value` from physical address `phys_addr` into
+    /// COP2 data register `gte_reg`.
+    #[inline(always)]
+    fn on_cop2_lwc2(&mut self, _gte_reg: u8, _phys_addr: u32, _value: u32) {}
+
+    /// Commit any pending load-delay shadow to GPR `pending_reg` (called only when
+    /// [`Bus::cpu_shadow_tracking_enabled`] is `true`).
+    #[inline(always)]
+    fn on_cpu_commit_load_delay(&mut self, _pending_reg: u8) {}
+
+    /// Propagate a verbatim GPR copy `dst <- src` (such as `ADDU`/`OR`/`MOVE`), committing
+    /// any pending load-delay shadow on `pending_reg` in exact MIPS pipeline order.
+    #[inline(always)]
+    fn on_cpu_gpr_move(&mut self, _dst: u8, _src: u8, _val: u32, _pending_reg: u8) {}
+
+    /// Invalidate GPR shadow `dst` after a non-copy register write, committing `pending_reg`.
+    #[inline(always)]
+    fn on_cpu_gpr_invalidate(&mut self, _dst: u8, _pending_reg: u8) {}
+
+    /// Schedule a load-delay shadow into `dst` from COP2 data register `gte_reg` (`MFC2`).
+    #[inline(always)]
+    fn on_cpu_mfc2(&mut self, _dst: u8, _gte_reg: u8, _val: u32, _pending_reg: u8) {}
+
+    /// Copy GPR shadow `src` into COP2 data register `gte_reg` (`MTC2`, before load-delay commit).
+    #[inline(always)]
+    fn on_cpu_mtc2(&mut self, _src: u8, _gte_reg: u8, _val: u32) {}
+
+    /// Schedule a load-delay shadow into `dst` from physical address `phys_addr` (`LW`).
+    #[inline(always)]
+    fn on_cpu_lw(&mut self, _dst: u8, _phys_addr: u32, _val: u32, _pending_reg: u8) {}
+
+    /// Schedule an invalid load-delay shadow into `dst` (`LB`/`LH`/`LWL`/`LWR`/`MFC0`/`CFC2`).
+    #[inline(always)]
+    fn on_cpu_load_invalidate(&mut self, _dst: u8, _pending_reg: u8) {}
+
+    /// Propagate GPR shadow `src` to physical address `phys_addr` (`SW`, before load-delay commit).
+    #[inline(always)]
+    fn on_cpu_sw(&mut self, _src: u8, _phys_addr: u32, _val: u32) {}
 }
 
 /// MIPS R3000A processor state.

@@ -8,9 +8,14 @@
 pub mod backend;
 mod raster;
 
-pub use backend::{DisplayInfo, GpuBackend, GpuDrawCmd, RenderConfig, TexFilter};
+pub use backend::{
+    ColorPrecision, DisplayDownsample, DisplayInfo, GpuBackend, GpuDrawCmd, PgxpVert, RenderConfig,
+    TexFilter,
+};
 pub use raster::{TexParams, Vertex, div_by_area_exact, edge_bias_i32, edge_i32};
-use raster::{sign_extend_11, unpack_rgb};
+use raster::{
+    sign_extend_11, tc24_apply_mask, tc24_mask_set, tc24_to_rgb24, tc24_to_rgba, unpack_rgb,
+};
 
 /// VRAM width in 16-bit pixels.
 pub const VRAM_WIDTH: usize = 1024;
@@ -154,6 +159,10 @@ pub struct Gpu {
     // Scanline/field status for GPUSTAT bit 31 and bit 13.
     odd_line: bool,
     interlace_field: bool,
+    // Non-serialized progressive scanline parity (`!in_vblank && (scanline & 1) != 0`)
+    // and host force-progressive override (extra plug point; default false).
+    progressive_odd_line: bool,
+    force_progressive: bool,
 
     // Optional hardware rasterization backend (not serialized; zero cost when None).
     backend: Option<Box<dyn GpuBackend>>,
@@ -161,6 +170,18 @@ pub struct Gpu {
     upload_buf: Vec<u8>,
     /// `true` when the backend has queued commands not yet synced into `self.vram`.
     vram_dirty: bool,
+    /// Runtime rendering configuration (shared by software and hardware paths).
+    pub(crate) render_config: RenderConfig,
+    /// Optional 24-bit shadow VRAM allocated ONLY when software `TrueColor24Bit` is active.
+    ///
+    /// Bit 31 == `0`: legacy RGB555 (`bits 0..14 = RGB555`, `bit 15 = mask_bit`).
+    /// Bit 31 == `1`: True Color RGB888 (`bits 0..7 = R8`, `bits 8..15 = G8`,
+    /// `bits 16..23 = B8`, `bit 24 = mask_bit`).
+    pub(crate) tc_vram: Option<Box<[u32; VRAM_HALFWORD_COUNT]>>,
+    /// Optional per-word PGXP vertex sideband collected alongside `cmd_buf` (not serialized).
+    cmd_pgxp: [PgxpVert; 16],
+    /// `true` when the active GP0 packet received at least one valid PGXP vertex.
+    cmd_has_pgxp: bool,
 }
 
 impl Clone for Gpu {
@@ -214,9 +235,15 @@ impl Clone for Gpu {
             reverse_flag: self.reverse_flag,
             odd_line: self.odd_line,
             interlace_field: self.interlace_field,
+            progressive_odd_line: self.progressive_odd_line,
+            force_progressive: self.force_progressive,
             backend: None,
             upload_buf: Vec::new(),
             vram_dirty: false,
+            render_config: self.render_config,
+            tc_vram: self.tc_vram.clone(),
+            cmd_pgxp: [PgxpVert::default(); 16],
+            cmd_has_pgxp: false,
         }
     }
 }
@@ -336,8 +363,11 @@ impl forge_state::Stateful for Gpu {
         if io.loading() {
             self.upload_buf.clear();
             self.vram_dirty = false;
+            self.cmd_has_pgxp = false;
             if let Some(backend) = self.backend.as_mut() {
                 backend.upload_full_vram(&self.vram);
+            } else {
+                self.sync_tc_vram_from_1x();
             }
         }
     }
@@ -404,12 +434,47 @@ impl Gpu {
             reverse_flag: false,
             odd_line: false,
             interlace_field: true,
+            progressive_odd_line: false,
+            force_progressive: false,
             backend: None,
             upload_buf: Vec::new(),
             vram_dirty: false,
+            render_config: RenderConfig::default(),
+            tc_vram: None,
+            cmd_pgxp: [PgxpVert::default(); 16],
+            cmd_has_pgxp: false,
         };
         gpu.soft_reset();
         gpu
+    }
+
+    /// Allocate or release the software 24-bit shadow buffer according to active backend and config.
+    fn update_tc_vram_allocation(&mut self) {
+        let need_tc = self.backend.is_none()
+            && self.render_config.color_precision == ColorPrecision::TrueColor24Bit;
+        if need_tc {
+            if self.tc_vram.is_none() {
+                let mut buf: Box<[u32; VRAM_HALFWORD_COUNT]> = vec![0u32; VRAM_HALFWORD_COUNT]
+                    .into_boxed_slice()
+                    .try_into()
+                    .expect("exact VRAM size");
+                for (dst, &src) in buf.iter_mut().zip(self.vram.iter()) {
+                    *dst = u32::from(src);
+                }
+                self.tc_vram = Some(buf);
+            }
+        } else {
+            self.tc_vram = None;
+        }
+    }
+
+    /// Re-populate the software 24-bit shadow buffer from canonical 1x `self.vram` when allocated.
+    fn sync_tc_vram_from_1x(&mut self) {
+        if let Some(tc) = self.tc_vram.as_deref_mut() {
+            for (dst, &src) in tc.iter_mut().zip(self.vram.iter()) {
+                *dst = u32::from(src);
+            }
+        }
     }
 
     /// Attach or detach a hardware [`GpuBackend`].
@@ -423,8 +488,10 @@ impl Gpu {
         self.upload_buf.clear();
         self.vram_dirty = false;
         if let Some(b) = self.backend.as_mut() {
+            self.render_config = b.config();
             b.upload_full_vram(&self.vram);
         }
+        self.update_tc_vram_allocation();
     }
 
     /// Returns `true` when an external hardware backend is attached.
@@ -442,16 +509,47 @@ impl Gpu {
         }
     }
 
-    /// Update runtime rendering configuration on the attached backend (no-op on software).
+    /// Update runtime rendering configuration on the attached backend and software rasterizer.
     pub fn set_render_config(&mut self, config: RenderConfig) {
+        self.render_config = config;
         if let Some(b) = self.backend.as_mut() {
             b.set_config(config);
         }
+        self.update_tc_vram_allocation();
     }
 
-    /// Current runtime rendering configuration (default 1x nearest when software).
+    /// Current runtime rendering configuration.
     pub fn render_config(&self) -> RenderConfig {
-        self.backend.as_ref().map_or_else(RenderConfig::default, |b| b.config())
+        self.backend.as_ref().map_or(self.render_config, |b| b.config())
+    }
+
+    /// Enable or disable forced progressive presentation (extra plug point; default `false`).
+    ///
+    /// When `true`, interlaced field alternation is suppressed at the GPU status and display
+    /// readout boundary while preserving full 480-line display height, so 480i games render and
+    /// present progressive frames cleanly without field bounce. Setting back to `false` restores
+    /// stock hardware state immediately.
+    #[inline]
+    pub fn set_force_progressive(&mut self, force: bool) {
+        self.force_progressive = force;
+    }
+
+    /// Returns `true` when forced progressive presentation is enabled.
+    #[inline]
+    #[must_use]
+    pub const fn force_progressive(&self) -> bool {
+        self.force_progressive
+    }
+
+    /// Effective display top-left Y origin in 1x VRAM scanlines, even-aligning 480i field
+    /// offsets when forced progressive presentation is active.
+    #[inline]
+    const fn effective_display_vram_y(&self) -> u16 {
+        if self.force_progressive && self.interlace && self.vres_480 {
+            self.display_vram_y & !1
+        } else {
+            self.display_vram_y
+        }
     }
 
     /// Snapshot of GP1 display state for presentation.
@@ -462,12 +560,12 @@ impl Gpu {
             disabled: self.display_disabled,
             rgb24: self.rgb24_display,
             vram_x: self.display_vram_x,
-            vram_y: self.display_vram_y,
+            vram_y: self.effective_display_vram_y(),
             width,
             height,
-            interlace: self.interlace,
+            interlace: self.interlace && !self.force_progressive,
             vres_480: self.vres_480,
-            interlace_field: self.interlace_field,
+            interlace_field: if self.force_progressive { true } else { self.interlace_field },
         }
     }
 
@@ -546,12 +644,15 @@ impl Gpu {
         self.gpuread = 0;
         self.odd_line = false;
         self.interlace_field = true;
+        self.progressive_odd_line = false;
         self.allow_tex_disable = false;
         self.upload_buf.clear();
         self.vram_dirty = false;
         self.soft_reset();
         if let Some(backend) = self.backend.as_mut() {
             backend.upload_full_vram(&self.vram);
+        } else if let Some(tc) = self.tc_vram.as_deref_mut() {
+            tc.fill(0);
         }
     }
 
@@ -562,6 +663,7 @@ impl Gpu {
         self.irq_edge = false;
         self.cmd_len = 0;
         self.cmd_expected = 0;
+        self.cmd_has_pgxp = false;
         self.mode = Gp0Mode::Command;
         self.vram_read.active = false;
         self.tpage_x = 0;
@@ -602,6 +704,7 @@ impl Gpu {
         self.reverse_flag = false;
         self.odd_line = false;
         self.interlace_field = true;
+        self.progressive_odd_line = false;
     }
 
     /// Update GPU odd/even scanline status for `GPUSTAT` bit 31 and interlace field bit 13.
@@ -614,14 +717,13 @@ impl Gpu {
                 self.interlace_field = true;
             }
         }
+        self.progressive_odd_line = !in_vblank && (scanline & 1) != 0;
         if self.vres_480 && self.interlace {
             // In 480i interlaced mode, GPUSTAT.31 tracks the active field parity
             // (0 = even, 1 = odd), toggling cleanly at VBlank start.
             self.odd_line = self.interlace_field;
-        } else if in_vblank {
-            self.odd_line = false;
         } else {
-            self.odd_line = (scanline & 1) != 0;
+            self.odd_line = self.progressive_odd_line;
         }
     }
 
@@ -742,7 +844,12 @@ impl Gpu {
                     let mask = if self.set_mask_bit { 0x8000 } else { 0 };
                     let check_mask = self.check_mask_bit;
 
-                    if !check_mask && d_x + w <= VRAM_WIDTH && (w & 1) == 0 && (cx & 1) == 0 {
+                    if !check_mask
+                        && d_x + w <= VRAM_WIDTH
+                        && (w & 1) == 0
+                        && (cx & 1) == 0
+                        && self.tc_vram.is_none()
+                    {
                         // Fast bulk scanline copy: even width/cursor, no X wrap, no mask check.
                         let mut done = false;
                         while i < words.len() {
@@ -811,6 +918,46 @@ impl Gpu {
         }
     }
 
+    /// Write a 32-bit command or data word to `GP0` (`0x1F80_1810`) accompanied by an
+    /// optional PGXP high-precision vertex (before GPU drawing offset is applied).
+    ///
+    /// Used when an external PGXP extra is active; normal GP0 writes continue through
+    /// [`Gpu::write_gp0`] and [`Gpu::write_gp0_bytes`] with zero PGXP overhead.
+    pub fn write_gp0_pgxp(&mut self, word: u32, pgxp: Option<PgxpVert>) {
+        if !matches!(self.mode, Gp0Mode::Command) {
+            self.write_gp0(word);
+            return;
+        }
+        if self.cmd_len == 0 {
+            self.cmd_has_pgxp = false;
+            self.start_gp0_command(word);
+            if self.cmd_len > 0 {
+                self.cmd_pgxp[0] = PgxpVert::default();
+            }
+        } else {
+            let slot = self.cmd_len;
+            self.cmd_buf[slot] = word;
+            if let Some(v) = pgxp
+                && v.valid
+            {
+                if !self.cmd_has_pgxp {
+                    self.cmd_pgxp[..slot].fill(PgxpVert::default());
+                    self.cmd_has_pgxp = true;
+                }
+                self.cmd_pgxp[slot] = v;
+            } else if self.cmd_has_pgxp {
+                self.cmd_pgxp[slot] = PgxpVert::default();
+            }
+            self.cmd_len += 1;
+            if self.cmd_len >= self.cmd_expected {
+                self.cmd_len = 0;
+                self.cmd_expected = 0;
+                self.execute_gp0_packet();
+                self.cmd_has_pgxp = false;
+            }
+        }
+    }
+
     /// Write a 32-bit command or data word to `GP0` (`0x1F80_1810`).
     pub fn write_gp0(&mut self, word: u32) {
         match &mut self.mode {
@@ -851,7 +998,11 @@ impl Gpu {
                 let mask = if self.set_mask_bit { 0x8000 } else { 0 };
                 let check_mask = self.check_mask_bit;
                 // Fast path: two halfwords fit on the same scanline without X wrapping or mask check.
-                if !check_mask && cx + 2 <= w && d_x + cx + 2 <= VRAM_WIDTH {
+                if !check_mask
+                    && cx + 2 <= w
+                    && d_x + cx + 2 <= VRAM_WIDTH
+                    && self.tc_vram.is_none()
+                {
                     let row = ((d_y + cy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH + d_x + cx;
                     self.vram[row] = (word as u16) | mask;
                     self.vram[row + 1] = ((word >> 16) as u16) | mask;
@@ -873,7 +1024,11 @@ impl Gpu {
                     let vy = (d_y + cy) & (VRAM_HEIGHT - 1);
                     let idx = vy * VRAM_WIDTH + vx;
                     if !check_mask || (self.vram[idx] & 0x8000) == 0 {
-                        self.vram[idx] = half | mask;
+                        let out = half | mask;
+                        self.vram[idx] = out;
+                        if let Some(tc) = self.tc_vram.as_deref_mut() {
+                            tc[idx] = u32::from(out);
+                        }
                     }
                     cx += 1;
                     if cx >= w {
@@ -949,14 +1104,21 @@ impl Gpu {
             }
             Gp0Mode::Command => {
                 if self.cmd_len == 0 {
+                    if self.cmd_has_pgxp {
+                        self.cmd_has_pgxp = false;
+                    }
                     self.start_gp0_command(word);
                 } else {
+                    if self.cmd_has_pgxp {
+                        self.cmd_pgxp[self.cmd_len] = PgxpVert::default();
+                    }
                     self.cmd_buf[self.cmd_len] = word;
                     self.cmd_len += 1;
                     if self.cmd_len >= self.cmd_expected {
                         self.cmd_len = 0;
                         self.cmd_expected = 0;
                         self.execute_gp0_packet();
+                        self.cmd_has_pgxp = false;
                     }
                 }
             }
@@ -1108,6 +1270,13 @@ impl Gpu {
                         let row = ((y0 + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
                         self.vram[row + x0..row + x0 + w].fill(fill);
                     }
+                    if let Some(tc) = self.tc_vram.as_deref_mut() {
+                        let fill32 = u32::from(fill);
+                        for dy in 0..h {
+                            let row = ((y0 + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                            tc[row + x0..row + x0 + w].fill(fill32);
+                        }
+                    }
                 } else {
                     let first = VRAM_WIDTH - x0;
                     let second = w - first;
@@ -1115,6 +1284,14 @@ impl Gpu {
                         let row = ((y0 + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
                         self.vram[row + x0..row + VRAM_WIDTH].fill(fill);
                         self.vram[row..row + second].fill(fill);
+                    }
+                    if let Some(tc) = self.tc_vram.as_deref_mut() {
+                        let fill32 = u32::from(fill);
+                        for dy in 0..h {
+                            let row = ((y0 + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                            tc[row + x0..row + VRAM_WIDTH].fill(fill32);
+                            tc[row..row + second].fill(fill32);
+                        }
                     }
                 }
             }
@@ -1128,6 +1305,8 @@ impl Gpu {
                 let count = if quad { 4 } else { 3 };
 
                 let mut verts = [Vertex::default(); 4];
+                let mut pgxp_verts = [PgxpVert::default(); 4];
+                let has_pgxp = self.cmd_has_pgxp;
                 let mut clut = 0u16;
                 let mut tpage = 0u16;
                 let mut idx = 0usize;
@@ -1145,10 +1324,20 @@ impl Gpu {
                         base_rgb
                     };
 
+                    let xy_slot = idx;
                     let xy = self.cmd_buf[idx];
                     idx += 1;
                     let x = sign_extend_11(xy) + self.draw_offset_x;
                     let y = sign_extend_11(xy >> 16) + self.draw_offset_y;
+
+                    if has_pgxp {
+                        let mut pv = self.cmd_pgxp[xy_slot];
+                        if pv.valid {
+                            pv.x += self.draw_offset_x as f32;
+                            pv.y += self.draw_offset_y as f32;
+                            pgxp_verts[i] = pv;
+                        }
+                    }
 
                     let (u, v) = if textured {
                         let uv_word = self.cmd_buf[idx];
@@ -1180,6 +1369,15 @@ impl Gpu {
                         self.draw_area_x2,
                         self.draw_area_y2,
                     ];
+                    let tri0_pgxp = if has_pgxp
+                        && pgxp_verts[0].valid
+                        && pgxp_verts[1].valid
+                        && pgxp_verts[2].valid
+                    {
+                        Some([pgxp_verts[0], pgxp_verts[1], pgxp_verts[2]])
+                    } else {
+                        None
+                    };
                     backend.push_cmd(GpuDrawCmd::Triangle {
                         v: [verts[0], verts[1], verts[2]],
                         gouraud,
@@ -1192,8 +1390,18 @@ impl Gpu {
                         check_mask_bit: self.check_mask_bit,
                         draw_area,
                         tex,
+                        pgxp: tri0_pgxp,
                     });
                     if quad {
+                        let tri1_pgxp = if has_pgxp
+                            && pgxp_verts[1].valid
+                            && pgxp_verts[2].valid
+                            && pgxp_verts[3].valid
+                        {
+                            Some([pgxp_verts[1], pgxp_verts[2], pgxp_verts[3]])
+                        } else {
+                            None
+                        };
                         backend.push_cmd(GpuDrawCmd::Triangle {
                             v: [verts[1], verts[2], verts[3]],
                             gouraud,
@@ -1206,6 +1414,7 @@ impl Gpu {
                             check_mask_bit: self.check_mask_bit,
                             draw_area,
                             tex,
+                            pgxp: tri1_pgxp,
                         });
                     }
                     self.vram_dirty = true;
@@ -1367,8 +1576,30 @@ impl Gpu {
                     return;
                 }
                 let mask = if self.set_mask_bit { 0x8000 } else { 0 };
+                let force_mask = self.set_mask_bit;
                 let check_mask = self.check_mask_bit;
                 let no_x_wrap = src_x + w <= VRAM_WIDTH && dst_x + w <= VRAM_WIDTH;
+                if let Some(tc) = self.tc_vram.as_deref_mut() {
+                    for dy in 0..h {
+                        let sy = ((src_y + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                        let ty = ((dst_y + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                        for dx in 0..w {
+                            let sx = (src_x + dx) & (VRAM_WIDTH - 1);
+                            let tx = (dst_x + dx) & (VRAM_WIDTH - 1);
+                            let src_idx = sy + sx;
+                            let dst_idx = ty + tx;
+                            let px15 = self.vram[src_idx];
+                            if !check_mask || (self.vram[dst_idx] & 0x8000) == 0 {
+                                self.vram[dst_idx] = px15 | mask;
+                            }
+                            let px_tc = tc[src_idx];
+                            if !check_mask || !tc24_mask_set(tc[dst_idx]) {
+                                tc[dst_idx] = tc24_apply_mask(px_tc, force_mask);
+                            }
+                        }
+                    }
+                    return;
+                }
                 for dy in 0..h {
                     let sy = ((src_y + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
                     let ty = ((dst_y + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
@@ -1449,6 +1680,7 @@ impl Gpu {
                 self.flush_partial_upload();
                 self.cmd_len = 0;
                 self.cmd_expected = 0;
+                self.cmd_has_pgxp = false;
                 self.mode = Gp0Mode::Command;
                 self.vram_read.active = false;
             }
@@ -1552,6 +1784,12 @@ impl Gpu {
             _ => ready_vram_to_cpu,
         };
 
+        let (interlace, interlace_field, odd_line) = if self.force_progressive {
+            (false, true, self.progressive_odd_line)
+        } else {
+            (self.interlace, self.interlace_field, self.odd_line)
+        };
+
         let mut s = 0u32;
         s |= u32::from(self.tpage_x & 0xF);
         s |= u32::from(self.tpage_y & 1) << 4;
@@ -1561,7 +1799,7 @@ impl Gpu {
         s |= u32::from(self.draw_to_display) << 10;
         s |= u32::from(self.set_mask_bit) << 11;
         s |= u32::from(self.check_mask_bit) << 12;
-        s |= u32::from(self.interlace_field) << 13;
+        s |= u32::from(interlace_field) << 13;
         s |= u32::from(self.reverse_flag) << 14;
         s |= u32::from(self.tpage_y2) << 15;
         s |= u32::from(self.hres2) << 16;
@@ -1569,7 +1807,7 @@ impl Gpu {
         s |= u32::from(self.vres_480) << 19;
         s |= u32::from(self.pal_mode) << 20;
         s |= u32::from(self.rgb24_display) << 21;
-        s |= u32::from(self.interlace) << 22;
+        s |= u32::from(interlace) << 22;
         s |= u32::from(self.display_disabled) << 23;
         s |= u32::from(self.irq_flag) << 24;
         s |= u32::from(dreq) << 25;
@@ -1577,7 +1815,7 @@ impl Gpu {
         s |= u32::from(ready_vram_to_cpu) << 27;
         s |= u32::from(ready_dma_block) << 28;
         s |= u32::from(self.dma_direction & 3) << 29;
-        s |= u32::from(self.odd_line) << 31;
+        s |= u32::from(odd_line) << 31;
         s
     }
 
@@ -1592,7 +1830,7 @@ impl Gpu {
         }
 
         let base_x = usize::from(self.display_vram_x);
-        let base_y = usize::from(self.display_vram_y);
+        let base_y = usize::from(self.effective_display_vram_y());
 
         if self.rgb24_display {
             if (width & 1) == 0 && base_x * 2 + width * 3 <= VRAM_WIDTH * 2 {
@@ -1629,6 +1867,15 @@ impl Gpu {
                         out[d + 1] = g;
                         out[d + 2] = b;
                     }
+                }
+            }
+        } else if let Some(tc) = self.tc_vram.as_deref() {
+            let dst_pixels = out.as_chunks_mut::<3>().0;
+            for y in 0..height {
+                let row = ((base_y + y) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                let dst = &mut dst_pixels[y * width..(y + 1) * width];
+                for (x, out_px) in dst.iter_mut().enumerate() {
+                    *out_px = tc24_to_rgb24(tc[row + ((base_x + x) & (VRAM_WIDTH - 1))]);
                 }
             }
         } else {
@@ -1732,7 +1979,7 @@ impl Gpu {
         }
 
         let base_x = usize::from(self.display_vram_x);
-        let base_y = usize::from(self.display_vram_y);
+        let base_y = usize::from(self.effective_display_vram_y());
 
         if self.rgb24_display {
             if (width & 1) == 0 && base_x * 2 + width * 3 <= VRAM_WIDTH * 2 {
@@ -1772,6 +2019,15 @@ impl Gpu {
                         out[d + 2] = b;
                         out[d + 3] = 255;
                     }
+                }
+            }
+        } else if let Some(tc) = self.tc_vram.as_deref() {
+            let dst_pixels = out.as_chunks_mut::<4>().0;
+            for y in 0..height {
+                let row = ((base_y + y) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                let dst = &mut dst_pixels[y * width..(y + 1) * width];
+                for (x, out_px) in dst.iter_mut().enumerate() {
+                    *out_px = tc24_to_rgba(tc[row + ((base_x + x) & (VRAM_WIDTH - 1))]);
                 }
             }
         } else {
@@ -1908,6 +2164,81 @@ mod tests {
 
         gpu.set_scanline_status(240, true, true);
         assert_eq!(gpu.read_gpustat() >> 31, 0, "following vblank start flips back to even");
+    }
+
+    #[test]
+    fn force_progressive_overrides_interlace_field_and_restores_stock_behavior() {
+        let mut gpu = Gpu::new();
+        assert!(!gpu.force_progressive());
+
+        // Enable 640x480i display starting at odd VRAM Y=1 with distinct scanlines 0 and 1.
+        gpu.write_gp1(0x0300_0000); // display enabled
+        gpu.write_gp1(0x0800_0027); // 640x480i
+        gpu.write_gp1(0x0500_0000 | (1 << 10)); // display_vram_x = 0, display_vram_y = 1
+        gpu.vram[0] = 0x001F; // row 0: pure red
+        gpu.vram[VRAM_WIDTH] = 0x03E0; // row 1: pure green
+
+        // Stock 480i state after VBlank flips to odd field.
+        gpu.set_scanline_status(240, true, true);
+        let stock_info = gpu.display_info();
+        assert!(stock_info.is_interlaced_480i());
+        assert!(stock_info.interlace_field);
+        assert_eq!(stock_info.height, 480);
+        assert_eq!(stock_info.vram_y, 1);
+        let stock_stat = gpu.read_gpustat();
+        assert_ne!(stock_stat & (1 << 22), 0);
+        assert_ne!(stock_stat & (1 << 13), 0);
+        assert_eq!(stock_stat >> 31, 1);
+
+        let mut rgba = Vec::new();
+        gpu.read_display_rgba(&mut rgba);
+        assert_eq!(&rgba[0..4], &[0, 255, 0, 255], "stock reads odd row 1 (green)");
+
+        // Enable Force Progressive: suppresses interlace flags, aligns odd vram_y to 0, keeps 480p.
+        gpu.set_force_progressive(true);
+        assert!(gpu.force_progressive());
+        let prog_info = gpu.display_info();
+        assert!(!prog_info.interlace);
+        assert!(!prog_info.is_interlaced_480i());
+        assert!(prog_info.vres_480);
+        assert!(prog_info.interlace_field);
+        assert_eq!(prog_info.height, 480);
+        assert_eq!(prog_info.vram_y, 0);
+
+        let prog_stat = gpu.read_gpustat();
+        assert_eq!(prog_stat & (1 << 22), 0, "GPUSTAT.22 reports non-interlaced");
+        assert_ne!(prog_stat & (1 << 13), 0, "GPUSTAT.13 stays steady 1");
+        assert_eq!(prog_stat >> 31, 0, "GPUSTAT.31 is 0 during vblank in progressive mode");
+
+        // Active scanlines track scanline parity instead of locking to field parity.
+        gpu.set_scanline_status(11, false, false);
+        assert_eq!(gpu.read_gpustat() >> 31, 1);
+        gpu.set_scanline_status(12, false, false);
+        assert_eq!(gpu.read_gpustat() >> 31, 0);
+
+        // VBlank flips internal hardware field back to even, while progressive stays steady.
+        gpu.set_scanline_status(240, true, true);
+        assert_ne!(gpu.read_gpustat() & (1 << 13), 0);
+        assert_eq!(gpu.read_gpustat() >> 31, 0);
+
+        gpu.read_display_rgba(&mut rgba);
+        assert_eq!(&rgba[0..4], &[255, 0, 0, 255], "force progressive aligns to even row 0 (red)");
+
+        // Turning Force Progressive off immediately restores stock interlaced state (now even).
+        gpu.set_force_progressive(false);
+        let restored = gpu.display_info();
+        assert!(restored.is_interlaced_480i());
+        assert!(!restored.interlace_field, "internal hardware field toggled cleanly to even");
+        assert_eq!(restored.vram_y, 1);
+        let restored_stat = gpu.read_gpustat();
+        assert_ne!(restored_stat & (1 << 22), 0);
+        assert_eq!(restored_stat & (1 << 13), 0);
+        assert_eq!(restored_stat >> 31, 0);
+
+        // Next VBlank flips stock field back to odd.
+        gpu.set_scanline_status(240, true, true);
+        assert_eq!(gpu.read_gpustat() >> 31, 1);
+        assert!(gpu.display_info().interlace_field);
     }
 
     fn ref_read_display_rgb24(gpu: &Gpu, out: &mut Vec<u8>) -> (usize, usize) {
@@ -2291,5 +2622,172 @@ mod tests {
         // Detaching backend preserves synced VRAM.
         gpu.set_backend(None);
         assert_eq!(gpu.vram.as_slice(), sw.vram.as_slice());
+    }
+
+    #[test]
+    fn gpu_output_resolution_respects_display_downsample_modes() {
+        let mut gpu = Gpu::new();
+        gpu.set_backend(Some(Box::new(ShadowBackend::new())));
+
+        // 320x240 progressive.
+        gpu.write_gp1(0x0800_0001);
+        gpu.set_render_config(RenderConfig {
+            scale: 4,
+            downsample: DisplayDownsample::Off,
+            ..RenderConfig::default()
+        });
+        assert_eq!(gpu.output_resolution(), (1280, 960));
+
+        gpu.set_render_config(RenderConfig {
+            scale: 4,
+            downsample: DisplayDownsample::Box,
+            ..RenderConfig::default()
+        });
+        assert_eq!(gpu.output_resolution(), (320, 240));
+
+        gpu.set_render_config(RenderConfig {
+            scale: 4,
+            downsample: DisplayDownsample::Adaptive,
+            ..RenderConfig::default()
+        });
+        assert_eq!(gpu.output_resolution(), (320, 240));
+
+        // Switch to 640x480 interlaced: Adaptive preserves full 2x/4x scale while Box keeps 1x.
+        gpu.write_gp1(0x0800_0027);
+        assert_eq!(gpu.output_resolution(), (2560, 1920));
+
+        gpu.set_render_config(RenderConfig {
+            scale: 4,
+            downsample: DisplayDownsample::Box,
+            ..RenderConfig::default()
+        });
+        assert_eq!(gpu.output_resolution(), (640, 480));
+    }
+
+    fn setup_display_and_area(gpu: &mut Gpu) {
+        gpu.write_gp1(0x0300_0000); // display enable
+        gpu.write_gp1(0x0800_0001); // 320x240 15-bit
+        gpu.write_gp1(0x0500_0000); // display origin (0, 0)
+        gpu.write_gp0(0xE300_0000); // draw area top-left (0, 0)
+        gpu.write_gp0(0xE400_0000 | (239 << 10) | 319); // draw area bottom-right (319, 239)
+        gpu.write_gp0(0xE500_0000); // draw offset (0, 0)
+        gpu.write_gp0(0xE100_0200); // DTD = 1 (dithering enabled)
+    }
+
+    #[test]
+    fn no_dither_15bit_removes_bayer_pattern_on_gouraud_triangles() {
+        let mut native = Gpu::new();
+        let mut no_dither = Gpu::new();
+        setup_display_and_area(&mut native);
+        setup_display_and_area(&mut no_dither);
+
+        assert!(native.tc_vram.is_none());
+        no_dither.set_render_config(RenderConfig {
+            color_precision: ColorPrecision::NoDither15Bit,
+            ..RenderConfig::default()
+        });
+        assert!(no_dither.tc_vram.is_none());
+
+        // Constant Gouraud quad with RGB = (127, 127, 127) and DTD=1:
+        // Bayer offsets (-4..+3) push 127 across the 128 boundary (5-bit 15 vs 16).
+        let quad = [
+            0x387F_7F7Fu32,
+            (10 << 16) | 10,
+            0x007F_7F7F,
+            (10 << 16) | 42,
+            0x007F_7F7F,
+            (42 << 16) | 10,
+            0x007F_7F7F,
+            (42 << 16) | 42,
+        ];
+        for &w in &quad {
+            native.write_gp0(w);
+            no_dither.write_gp0(w);
+        }
+
+        let mut native_vals = std::collections::BTreeSet::new();
+        let mut nodither_vals = std::collections::BTreeSet::new();
+        for y in 12..28 {
+            for x in 12..28 {
+                native_vals.insert(native.vram[y * VRAM_WIDTH + x]);
+                nodither_vals.insert(no_dither.vram[y * VRAM_WIDTH + x]);
+            }
+        }
+        assert!(native_vals.len() >= 2, "native 15-bit should dither across 5-bit boundary");
+        assert_eq!(nodither_vals.len(), 1, "NoDither15Bit should produce a uniform 15-bit fill");
+        assert_eq!(*nodither_vals.iter().next().unwrap(), (15u16) | (15u16 << 5) | (15u16 << 10));
+    }
+
+    #[test]
+    fn truecolor_24bit_renders_smooth_gouraud_24bit_blend_and_clean_15bit_readback() {
+        let mut gpu = Gpu::new();
+        setup_display_and_area(&mut gpu);
+        assert!(gpu.tc_vram.is_none(), "shadow buffer must not allocate when Off");
+
+        gpu.set_render_config(RenderConfig {
+            color_precision: ColorPrecision::TrueColor24Bit,
+            ..RenderConfig::default()
+        });
+        assert!(gpu.tc_vram.is_some());
+
+        // 1. Horizontal Gouraud quad ramping R from 0 to 255 over 256 pixels.
+        let grad_quad = [
+            0x3800_0000u32, // v0: (0,0,0)
+            (10 << 16) | 10,
+            0x0000_00FF, // v1: (255,0,0)
+            (10 << 16) | 266,
+            0x0000_0000, // v2: (0,0,0)
+            (40 << 16) | 10,
+            0x0000_00FF, // v3: (255,0,0)
+            (40 << 16) | 266,
+        ];
+        for &w in &grad_quad {
+            gpu.write_gp0(w);
+        }
+
+        let mut rgba = Vec::new();
+        let (w, h) = gpu.present_rgba(&mut rgba);
+        assert_eq!((w, h), (320, 240));
+        let mut distinct_r = std::collections::BTreeSet::new();
+        for x in 10..266 {
+            let off = (20 * w + x) * 4;
+            distinct_r.insert(rgba[off]);
+            assert_eq!(rgba[off + 3], 255);
+        }
+        assert!(
+            distinct_r.len() > 200,
+            "expected smooth 8-bit Gouraud gradient (>200 levels), got {}",
+            distinct_r.len()
+        );
+
+        // 2. 24-bit semi-transparency blend (mode 0: 0.5*B + 0.5*F) with non-5-bit-aligned RGB.
+        // Draw opaque background (100, 140, 200) at (20, 80) 16x16.
+        gpu.write_gp0(0x60C8_8C64);
+        gpu.write_gp0((80 << 16) | 20);
+        gpu.write_gp0((16 << 16) | 16);
+        // Draw semi-transparent foreground (50, 20, 40) over it (E1 mode 0).
+        gpu.write_gp0(0xE100_0000);
+        gpu.write_gp0(0x6228_1432);
+        gpu.write_gp0((80 << 16) | 20);
+        gpu.write_gp0((16 << 16) | 16);
+
+        gpu.present_rgba(&mut rgba);
+        let blend_off = (84 * w + 24) * 4;
+        assert_eq!(
+            &rgba[blend_off..blend_off + 4],
+            &[75, 80, 120, 255],
+            "expected exact 24-bit semi-transparent average"
+        );
+
+        // 3. Canonical 15-bit VRAM readback via GP0(C0h) matches downsampled RGB555.
+        let expected_15 = ((75u16 >> 3) | ((80u16 >> 3) << 5) | ((120u16 >> 3) << 10)) as u32;
+        gpu.write_gp0(0xC000_0000);
+        gpu.write_gp0((84 << 16) | 24);
+        gpu.write_gp0((1 << 16) | 2);
+        assert_eq!(gpu.read_gpuread(), expected_15 | (expected_15 << 16));
+
+        // 4. Switching back to Native15Bit releases the shadow buffer.
+        gpu.set_render_config(RenderConfig::default());
+        assert!(gpu.tc_vram.is_none());
     }
 }

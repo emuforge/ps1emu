@@ -35,6 +35,22 @@ enum ActiveCmd {
     SetScaleTable,
 }
 
+/// Optional color-conversion hook invoked for each 8x8 luma sub-block of a 16x16 colored
+/// MDEC macroblock (`(xx, yy)` in `{(0, 0), (8, 0), (0, 8), (8, 8)}`).
+///
+/// Arguments: `(cr_blk, cb_blk, y_blk, xx, yy, output_signed, rgb_buf)`.
+///
+/// When `None`, [`Mdec`] runs its exact hardware 2x2 nearest chroma replication path.
+pub type YuvToRgbHook = fn(
+    cr_blk: &[i32; 64],
+    cb_blk: &[i32; 64],
+    y_blk: &[i32; 64],
+    xx: usize,
+    yy: usize,
+    output_signed: bool,
+    rgb_buf: &mut [[u8; 3]; 256],
+);
+
 /// PlayStation MDEC state (`0x1F80_1820` command/data, `0x1F80_1824` control/status).
 #[derive(Clone, Debug)]
 pub struct Mdec {
@@ -73,6 +89,9 @@ pub struct Mdec {
     scale_symmetric: bool,
     scale_row0_uniform: bool,
     rle_nz_mask: u64,
+
+    // Optional frontend YCbCr-to-RGB hook (not serialized; preserved across `reset()`).
+    yuv_hook: Option<YuvToRgbHook>,
 }
 
 impl forge_state::Stateful for ActiveCmd {
@@ -179,7 +198,24 @@ impl Mdec {
             scale_symmetric: false,
             scale_row0_uniform: false,
             rle_nz_mask: 0,
+            yuv_hook: None,
         }
+    }
+
+    /// Attach or detach an optional YCbCr-to-RGB conversion hook for colored macroblocks.
+    ///
+    /// When `None` (the default), [`Mdec`] executes its exact hardware 2x2 nearest chroma
+    /// replication path with zero overhead. The hook is preserved across [`Mdec::reset`]
+    /// and is not serialized in savestates.
+    pub fn set_yuv_hook(&mut self, hook: Option<YuvToRgbHook>) {
+        self.yuv_hook = hook;
+    }
+
+    /// Returns `true` when a custom YCbCr-to-RGB conversion hook is attached.
+    #[must_use]
+    #[inline]
+    pub fn has_yuv_hook(&self) -> bool {
+        self.yuv_hook.is_some()
     }
 
     fn update_scale_flags(&mut self) {
@@ -657,6 +693,10 @@ impl Mdec {
     }
 
     fn yuv_to_rgb(&mut self, y_blk: &[i32; 64], xx: usize, yy: usize) {
+        if let Some(hook) = self.yuv_hook {
+            hook(&self.cr_blk, &self.cb_blk, y_blk, xx, yy, self.output_signed, &mut self.rgb_buf);
+            return;
+        }
         let xor = if self.output_signed { 0u8 } else { 0x80u8 };
         let cy_base = (yy >> 1).min(4);
         let cx_base = (xx >> 1).min(4);
@@ -1394,5 +1434,112 @@ mod tests {
             assert_eq!(opt_queued.read_data(), ref_queued.read_data());
         }
         assert_eq!(save_bytes(&mut opt_queued), save_bytes(&mut ref_queued));
+    }
+
+    #[test]
+    fn mdec_yuv_hook_intercepts_colored_macroblocks_and_preserves_savestate_layout() {
+        fn test_hook(
+            _cr_blk: &[i32; 64],
+            _cb_blk: &[i32; 64],
+            _y_blk: &[i32; 64],
+            xx: usize,
+            yy: usize,
+            output_signed: bool,
+            rgb_buf: &mut [[u8; 3]; 256],
+        ) {
+            let tag = if output_signed { 0x40u8 } else { 0xC0u8 };
+            let q = ((yy >> 3) * 2 + (xx >> 3)) as u8;
+            for y in 0..8 {
+                for x in 0..8 {
+                    rgb_buf[(yy + y) * 16 + (xx + x)] = [tag + q, (xx + x) as u8, (yy + y) as u8];
+                }
+            }
+        }
+
+        let mut stock = Mdec::new();
+        let mut hooked = Mdec::new();
+        assert!(!hooked.has_yuv_hook());
+        hooked.set_yuv_hook(Some(test_hook));
+        assert!(hooked.has_yuv_hook());
+
+        // Hardware reset (`MDEC1` bit 31) must preserve the attached hook.
+        hooked.write_control(0x8000_0000);
+        assert!(hooked.has_yuv_hook());
+
+        // Upload flat quant tables (Y + UV) and DC-only scale table.
+        for m in [&mut stock, &mut hooked] {
+            m.write_command(0x4000_0001);
+            for _ in 0..32 {
+                m.write_command(0x0101_0101);
+            }
+            m.write_command(0x6000_0000);
+            for i in 0..32 {
+                m.write_command(if i < 4 { 0x5A82_5A82 } else { 0 });
+            }
+        }
+
+        // Savestate bytes before decoding must be identical regardless of the attached hook.
+        let s_stock = save_bytes(&mut stock);
+        let s_hooked = save_bytes(&mut hooked);
+        assert_eq!(s_stock, s_hooked);
+
+        // Loading a savestate must also preserve the live hook setting.
+        load_bytes(&mut hooked, &s_stock);
+        assert!(hooked.has_yuv_hook());
+
+        // Decode one 24-bit unsigned colored macroblock (6 DC-only blocks: Cr, Cb, Y1..Y4).
+        let decode_24bit_unsigned = 0x3000_0006u32; // op=1, depth=2, unsigned, 6 param words
+        for m in [&mut stock, &mut hooked] {
+            m.write_command(decode_24bit_unsigned);
+            for _ in 0..6 {
+                m.write_command(0xFE00_0400); // q=1, dc=0 + EOB
+            }
+        }
+
+        let mut stock_words = Vec::new();
+        while stock.has_output() {
+            stock_words.push(stock.read_data());
+        }
+        let mut hooked_words = Vec::new();
+        while hooked.has_output() {
+            hooked_words.push(hooked.read_data());
+        }
+        assert_eq!(stock_words.len(), 192);
+        assert_eq!(hooked_words.len(), 192);
+        assert_ne!(hooked_words, stock_words);
+
+        // Unpack hooked RGB bytes and confirm all 4 quadrants received the expected (xx, yy) tag.
+        let mut bytes = Vec::with_capacity(768);
+        for w in &hooked_words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        assert_eq!(&bytes[0..3], &[0xC0, 0, 0]); // Y1 (0, 0)
+        assert_eq!(&bytes[8 * 3..8 * 3 + 3], &[0xC1, 8, 0]); // Y2 (8, 0)
+        assert_eq!(&bytes[(8 * 16) * 3..(8 * 16) * 3 + 3], &[0xC2, 0, 8]); // Y3 (0, 8)
+        assert_eq!(&bytes[(8 * 16 + 8) * 3..(8 * 16 + 8) * 3 + 3], &[0xC3, 8, 8]); // Y4 (8, 8)
+
+        // Signed 24-bit decode passes `output_signed = true` to the hook.
+        hooked.write_command(0x3400_0006); // op=1, depth=2, signed, 6 param words
+        for _ in 0..6 {
+            hooked.write_command(0xFE00_0400);
+        }
+        let first_signed = hooked.read_data().to_le_bytes();
+        assert_eq!(first_signed[0], 0x40);
+        while hooked.has_output() {
+            let _ = hooked.read_data();
+        }
+
+        // Detaching the hook restores bit-exact stock output.
+        hooked.set_yuv_hook(None);
+        assert!(!hooked.has_yuv_hook());
+        hooked.write_command(decode_24bit_unsigned);
+        for _ in 0..6 {
+            hooked.write_command(0xFE00_0400);
+        }
+        let mut restored_words = Vec::new();
+        while hooked.has_output() {
+            restored_words.push(hooked.read_data());
+        }
+        assert_eq!(restored_words, stock_words);
     }
 }

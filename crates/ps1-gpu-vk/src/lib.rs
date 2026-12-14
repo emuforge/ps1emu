@@ -23,12 +23,13 @@ use core::any::Any;
 
 use ash::vk;
 use ps1_gpu::{
-    DisplayInfo, GpuBackend, GpuDrawCmd, RenderConfig, TexFilter, VRAM_HALFWORD_COUNT, VRAM_HEIGHT,
-    VRAM_WIDTH,
+    ColorPrecision, DisplayInfo, GpuBackend, GpuDrawCmd, RenderConfig, VRAM_HALFWORD_COUNT,
+    VRAM_HEIGHT, VRAM_WIDTH,
 };
 
 use crate::cmd::{
-    GPU_BBOX_BYTES, GPU_PRIM_BYTES, TileMask, pack_draw_cmd_into, vram_rects_overlap,
+    GPU_BBOX_BYTES, GPU_PGXP_BYTES, GPU_PRIM_BYTES, TileMask, pack_draw_cmd_into,
+    vram_rects_overlap,
 };
 #[cfg(unix)]
 use crate::share::SharedRing;
@@ -77,12 +78,17 @@ enum QueuedOp {
     },
 }
 
+/// IEEE-754 bit pattern of `f32::MAX` used to clear `depth_hi` via `vkCmdFillBuffer`.
+const DEPTH_CLEAR_BITS: u32 = 0x7F7F_FFFF;
+
 /// Per-frame GPU command/staging slot allowing frame `N+1` CPU recording while frame `N` executes.
 struct FrameSlot {
     cmd_buf: vk::CommandBuffer,
     fence: vk::Fence,
     prim_buf: Buffer,
     bbox_buf: Buffer,
+    pgxp_buf: Buffer,
+    pgxp_allocated: bool,
     upload_buf: Buffer,
     ds_raster_1x: vk::DescriptorSet,
     ds_raster_hi: vk::DescriptorSet,
@@ -107,6 +113,9 @@ pub struct VulkanGpu {
     vram_1x: Buffer,
     vram_hi: Buffer,
     vram_hi_scale: u32,
+    vram_hi_active: bool,
+    depth_hi: Buffer,
+    depth_hi_scale: u32,
     hires_mask: Buffer,
 
     // Host-visible staging/readback buffers.
@@ -152,8 +161,8 @@ impl VulkanGpu {
             | vk::BufferUsageFlags::TRANSFER_DST;
         let storage_ro = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
 
-        let pipe_raster_1x = vk.create_compute_pipeline(shaders::RASTER_1X, 3, 16)?;
-        let pipe_raster_hi = vk.create_compute_pipeline(shaders::RASTER_HI, 5, 28)?;
+        let pipe_raster_1x = vk.create_compute_pipeline(shaders::RASTER_1X, 3, 20)?;
+        let pipe_raster_hi = vk.create_compute_pipeline(shaders::RASTER_HI, 7, 36)?;
         let pipe_vram_ops = vk.create_compute_pipeline(shaders::VRAM_OPS, 4, 40)?;
         let pipe_downsample = vk.create_compute_pipeline(shaders::DOWNSAMPLE, 3, 4)?;
         let pipe_display = vk.create_compute_pipeline(shaders::DISPLAY, 3, 28)?;
@@ -161,6 +170,7 @@ impl VulkanGpu {
 
         let vram_1x = vk.create_buffer(VRAM_1X_BYTES, storage_rw, BufferMem::DeviceLocal)?;
         let vram_hi = vk.create_buffer(256, storage_rw, BufferMem::DeviceLocal)?;
+        let depth_hi = vk.create_buffer(64, storage_rw, BufferMem::DeviceLocal)?;
         let hires_mask = vk.create_buffer(HIRES_MASK_BYTES, storage_rw, BufferMem::DeviceLocal)?;
 
         let vram_staging = vk.create_buffer(
@@ -186,6 +196,8 @@ impl VulkanGpu {
                 storage_ro,
                 BufferMem::HostUpload,
             )?;
+            let pgxp_buf =
+                vk.create_buffer(GPU_PGXP_BYTES as u64, storage_ro, BufferMem::HostUpload)?;
             let upload_buf = vk.create_buffer(
                 (INITIAL_UPLOAD_HALFS * 2) as u64,
                 storage_ro,
@@ -197,7 +209,7 @@ impl VulkanGpu {
             )?;
             let ds_raster_hi = vk.alloc_and_update_descriptor_set(
                 &pipe_raster_hi,
-                &[&vram_1x, &vram_hi, &prim_buf, &hires_mask, &bbox_buf],
+                &[&vram_1x, &vram_hi, &prim_buf, &hires_mask, &bbox_buf, &pgxp_buf, &depth_hi],
             )?;
             let ds_vram_ops = vk.alloc_and_update_descriptor_set(
                 &pipe_vram_ops,
@@ -208,6 +220,8 @@ impl VulkanGpu {
                 fence,
                 prim_buf,
                 bbox_buf,
+                pgxp_buf,
+                pgxp_allocated: false,
                 upload_buf,
                 ds_raster_1x,
                 ds_raster_hi,
@@ -239,6 +253,9 @@ impl VulkanGpu {
             vram_1x,
             vram_hi,
             vram_hi_scale: 1,
+            vram_hi_active: false,
+            depth_hi,
+            depth_hi_scale: 0,
             hires_mask,
             vram_staging,
             display_out,
@@ -303,23 +320,23 @@ impl VulkanGpu {
         }
     }
 
-    fn ensure_vram_hi_scale(&mut self, scale: u32) {
+    fn ensure_vram_hi(&mut self, scale: u32, need_hi: bool) {
         let scale = match scale {
             4 => 4,
             2 => 2,
             _ => 1,
         };
-        if scale == self.vram_hi_scale {
+        if scale == self.vram_hi_scale && need_hi == self.vram_hi_active {
             return;
         }
         self.flush_queued_ops_sync();
         self.wait_all_in_flight();
-        if self.vram_hi_scale > 1 && self.hires_dirty {
+        if self.vram_hi_active && self.hires_dirty {
             self.run_downsample();
         }
 
         self.vk.wait_idle();
-        let new_bytes = if scale > 1 {
+        let new_bytes = if need_hi {
             (VRAM_WIDTH * scale as usize * VRAM_HEIGHT * scale as usize * 4) as u64
         } else {
             256
@@ -331,11 +348,73 @@ impl VulkanGpu {
             let old = core::mem::replace(&mut self.vram_hi, new_buf);
             self.vk.destroy_buffer(old);
             self.vram_hi_scale = scale;
+            self.vram_hi_active = need_hi;
             self.rebind_vram_hi_sets();
-            if scale > 1 {
+            if need_hi {
                 self.replicate_1x_to_hi();
             }
             self.hires_dirty = false;
+        }
+    }
+
+    fn ensure_depth_hi_buffer(&mut self) {
+        let target_scale = if self.config.pgxp_depth_buffer && self.vram_hi_scale > 1 {
+            self.vram_hi_scale
+        } else {
+            0
+        };
+        if target_scale == self.depth_hi_scale {
+            return;
+        }
+        self.flush_queued_ops_sync();
+        self.wait_all_in_flight();
+        self.vk.wait_idle();
+        let new_bytes = if target_scale > 1 {
+            (VRAM_WIDTH * target_scale as usize * VRAM_HEIGHT * target_scale as usize * 4) as u64
+        } else {
+            64
+        };
+        let storage_rw = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
+        if let Ok(new_buf) = self.vk.create_buffer(new_bytes, storage_rw, BufferMem::DeviceLocal) {
+            let old = core::mem::replace(&mut self.depth_hi, new_buf);
+            self.vk.destroy_buffer(old);
+            self.depth_hi_scale = target_scale;
+            self.rebind_vram_hi_sets();
+            if target_scale > 1 {
+                let sz = self.depth_hi.size;
+                let _ = self.vk.submit_sync(None, None, |rec| {
+                    rec.fill_buffer(&self.depth_hi, 0, sz, DEPTH_CLEAR_BITS);
+                });
+            }
+        }
+    }
+
+    fn ensure_cur_pgxp_buf(&mut self) {
+        if self.frames[self.cur_frame].pgxp_allocated {
+            return;
+        }
+        self.ensure_cur_slot_ready();
+        let storage_ro = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
+        let bytes = (self.prim_cap * GPU_PGXP_BYTES) as u64;
+        if let Ok(new_buf) = self.vk.create_buffer(bytes, storage_ro, BufferMem::HostUpload) {
+            let slot = &mut self.frames[self.cur_frame];
+            let old = core::mem::replace(&mut slot.pgxp_buf, new_buf);
+            self.vk.destroy_buffer(old);
+            slot.pgxp_allocated = true;
+            self.vk.update_descriptor_set(
+                slot.ds_raster_hi,
+                &[
+                    &self.vram_1x,
+                    &self.vram_hi,
+                    &slot.prim_buf,
+                    &self.hires_mask,
+                    &slot.bbox_buf,
+                    &slot.pgxp_buf,
+                    &self.depth_hi,
+                ],
+            );
         }
     }
 
@@ -343,7 +422,15 @@ impl VulkanGpu {
         for slot in &self.frames {
             self.vk.update_descriptor_set(
                 slot.ds_raster_hi,
-                &[&self.vram_1x, &self.vram_hi, &slot.prim_buf, &self.hires_mask, &slot.bbox_buf],
+                &[
+                    &self.vram_1x,
+                    &self.vram_hi,
+                    &slot.prim_buf,
+                    &self.hires_mask,
+                    &slot.bbox_buf,
+                    &slot.pgxp_buf,
+                    &self.depth_hi,
+                ],
             );
             self.vk.update_descriptor_set(
                 slot.ds_vram_ops,
@@ -402,7 +489,7 @@ impl VulkanGpu {
     fn replicate_1x_to_hi(&self) {
         let scale = self.vram_hi_scale;
         let ds_ops = self.frames[self.cur_frame].ds_vram_ops;
-        let push = [3u32, 0, 0, 0, 0, 0, 0, 0, scale, 0];
+        let push = [3u32, 0, 0, 0, 0, 0, 0, 4u32, scale, 0];
         let _ = self.vk.submit_sync(None, None, |rec| {
             rec.dispatch(
                 &self.pipe_vram_ops,
@@ -416,7 +503,7 @@ impl VulkanGpu {
     }
 
     fn run_downsample(&mut self) {
-        if self.vram_hi_scale <= 1 || !self.hires_dirty {
+        if !self.vram_hi_active || !self.hires_dirty {
             return;
         }
         let push = [self.vram_hi_scale];
@@ -441,11 +528,12 @@ impl VulkanGpu {
 
     fn record_queued_ops(&self, rec: &CmdRecorder<'_>, slot: &FrameSlot) {
         let scale = self.vram_hi_scale;
-        let filter_mode = match self.config.filter {
-            TexFilter::Nearest => 0u32,
-            TexFilter::Bilinear => 1u32,
-        };
+        let use_hi = self.vram_hi_active;
+        let hi_flag = u32::from(use_hi) << 2;
+        let filter_mode = self.config.filter.code();
         let anisotropy = self.config.anisotropy.clamp(1, 16);
+        let color_mode = self.config.color_precision as u32;
+        let no_dither = u32::from(self.config.color_precision == ColorPrecision::NoDither15Bit);
 
         for (i, op) in self.ops.iter().enumerate() {
             if i > 0 {
@@ -453,14 +541,14 @@ impl VulkanGpu {
             }
             match *op {
                 QueuedOp::DrawBatch { offset, count, min_x, min_y, max_x, max_y } => {
-                    if scale == 1 {
+                    if !use_hi {
                         let tx0 = min_x >> 4;
                         let ty0 = min_y >> 4;
                         let tx1 = max_x >> 4;
                         let ty1 = max_y >> 4;
                         let gx = (tx1 - tx0 + 1).max(1) as u32;
                         let gy = (ty1 - ty0 + 1).max(1) as u32;
-                        let push = [offset, count, tx0 as u32, ty0 as u32];
+                        let push = [offset, count, tx0 as u32, ty0 as u32, no_dither];
                         rec.dispatch(&self.pipe_raster_1x, slot.ds_raster_1x, &push, gx, gy, 1);
                     } else {
                         let s = scale as i32;
@@ -470,8 +558,20 @@ impl VulkanGpu {
                         let ty1 = ((max_y + 1) * s - 1) >> 4;
                         let gx = (tx1 - tx0 + 1).max(1) as u32;
                         let gy = (ty1 - ty0 + 1).max(1) as u32;
-                        let push =
-                            [offset, count, tx0 as u32, ty0 as u32, scale, filter_mode, anisotropy];
+                        let pgxp_flags = u32::from(
+                            self.config.pgxp_depth_buffer && self.depth_hi_scale == scale,
+                        );
+                        let push = [
+                            offset,
+                            count,
+                            tx0 as u32,
+                            ty0 as u32,
+                            scale,
+                            filter_mode,
+                            anisotropy,
+                            color_mode,
+                            pgxp_flags,
+                        ];
                         rec.dispatch(&self.pipe_raster_hi, slot.ds_raster_hi, &push, gx, gy, 1);
                     }
                 }
@@ -484,7 +584,7 @@ impl VulkanGpu {
                         u32::from(dst_y),
                         u32::from(w),
                         u32::from(h),
-                        flags,
+                        flags | hi_flag,
                         scale,
                         half_offset,
                     ];
@@ -507,7 +607,7 @@ impl VulkanGpu {
                         u32::from(dst_y),
                         u32::from(w),
                         u32::from(h),
-                        flags,
+                        flags | hi_flag,
                         scale,
                         0,
                     ];
@@ -544,8 +644,7 @@ impl VulkanGpu {
             self.record_queued_ops(rec, slot);
         });
         self.frames[slot_idx].in_flight = true;
-        if self.vram_hi_scale > 1
-            && self.ops.iter().any(|op| matches!(op, QueuedOp::DrawBatch { .. }))
+        if self.vram_hi_active && self.ops.iter().any(|op| matches!(op, QueuedOp::DrawBatch { .. }))
         {
             self.hires_dirty = true;
         }
@@ -564,12 +663,22 @@ impl VulkanGpu {
             self.record_queued_ops(rec, slot);
         });
         self.frames[slot_idx].in_flight = false;
-        if self.vram_hi_scale > 1
-            && self.ops.iter().any(|op| matches!(op, QueuedOp::DrawBatch { .. }))
+        if self.vram_hi_active && self.ops.iter().any(|op| matches!(op, QueuedOp::DrawBatch { .. }))
         {
             self.hires_dirty = true;
         }
         self.clear_queued_ops();
+    }
+
+    #[inline]
+    fn display_dimensions(&self, info: DisplayInfo) -> (u32, u32, bool) {
+        let scale = self.vram_hi_scale;
+        let downsample = self.config.downsample.active_for(info, scale);
+        if downsample {
+            (info.width as u32, info.height as u32, true)
+        } else {
+            ((info.width as u32) * scale, (info.height as u32) * scale, false)
+        }
     }
 
     fn record_display_pass(
@@ -581,9 +690,11 @@ impl VulkanGpu {
         use_fxaa: bool,
     ) {
         let scale = self.vram_hi_scale;
-        let out_w = (info.width as u32) * scale;
-        let out_h = (info.height as u32) * scale;
-        let flags = u32::from(info.disabled) | (u32::from(info.rgb24) << 1);
+        let (out_w, out_h, downsample) = self.display_dimensions(info);
+        let flags = u32::from(info.disabled)
+            | (u32::from(info.rgb24) << 1)
+            | (u32::from(downsample) << 2)
+            | (u32::from(self.vram_hi_active) << 3);
         let disp_push = [
             u32::from(info.vram_x),
             u32::from(info.vram_y),
@@ -613,9 +724,7 @@ impl VulkanGpu {
     /// Returns an error if external-memory sharing is unavailable or buffer export fails.
     #[cfg(unix)]
     pub fn present_shared(&mut self, info: DisplayInfo) -> Result<SharedPresent, String> {
-        let scale = self.vram_hi_scale;
-        let out_w = (info.width as u32) * scale;
-        let out_h = (info.height as u32) * scale;
+        let (out_w, out_h, _downsample) = self.display_dimensions(info);
         let needed_bytes = u64::from(out_w) * u64::from(out_h) * 4;
         self.ensure_display_capacity(needed_bytes);
         if self.shared.needs_realloc(needed_bytes) {
@@ -662,11 +771,14 @@ impl VulkanGpu {
                 rec.acquire_from_external(ring_handle, ring_size);
             }
             self.record_display_pass(rec, info, display_set, fxaa_set, use_fxaa);
+            if self.depth_hi_scale > 1 && had_draws {
+                rec.fill_buffer(&self.depth_hi, 0, self.depth_hi.size, DEPTH_CLEAR_BITS);
+            }
             rec.release_to_external(ring_handle, ring_size);
         })?;
 
         self.frames[slot_idx].in_flight = true;
-        if scale > 1 && had_draws {
+        if self.vram_hi_active && had_draws {
             self.hires_dirty = true;
         }
         self.clear_queued_ops();
@@ -711,15 +823,32 @@ impl GpuBackend for VulkanGpu {
             self.flush_queued_ops_async();
         }
         self.ensure_cur_slot_ready();
+        let has_pgxp_cmd = matches!(cmd, GpuDrawCmd::Triangle { pgxp: Some(_), .. });
+        if has_pgxp_cmd {
+            self.ensure_cur_pgxp_buf();
+        }
         let start_offset = self.prim_count;
         let prim_off = (start_offset as usize) * GPU_PRIM_BYTES;
         let bbox_off = (start_offset as usize) * GPU_BBOX_BYTES;
+        let pgxp_off = (start_offset as usize) * GPU_PGXP_BYTES;
+        let pgxp_perspective = self.config.pgxp_perspective;
+        let pgxp_depth_buffer = self.config.pgxp_depth_buffer && self.depth_hi_scale > 1;
         let slot = &mut self.frames[self.cur_frame];
         let prim_mapped = slot.prim_buf.mapped_mut();
         let bbox_mapped = slot.bbox_buf.mapped_mut();
-        let Some(meta) =
-            pack_draw_cmd_into(&cmd, &mut prim_mapped[prim_off..], &mut bbox_mapped[bbox_off..])
-        else {
+        let pgxp_slice = if has_pgxp_cmd && slot.pgxp_allocated {
+            Some(&mut slot.pgxp_buf.mapped_mut()[pgxp_off..])
+        } else {
+            None
+        };
+        let Some(meta) = pack_draw_cmd_into(
+            &cmd,
+            &mut prim_mapped[prim_off..],
+            &mut bbox_mapped[bbox_off..],
+            pgxp_slice,
+            pgxp_perspective,
+            pgxp_depth_buffer,
+        ) else {
             return;
         };
 
@@ -807,12 +936,13 @@ impl GpuBackend for VulkanGpu {
             *chunk = u32::from(px).to_ne_bytes();
         }
         let scale = self.vram_hi_scale;
+        let use_hi = self.vram_hi_active;
         let ds_ops = self.frames[self.cur_frame].ds_vram_ops;
         let _ = self.vk.submit_sync(None, None, |rec| {
             rec.copy_buffer(&self.vram_staging, 0, &self.vram_1x, 0, VRAM_1X_BYTES);
-            if scale > 1 {
+            if use_hi {
                 rec.compute_barrier();
-                let push = [3u32, 0, 0, 0, 0, 0, 0, 0, scale, 0];
+                let push = [3u32, 0, 0, 0, 0, 0, 0, 4u32, scale, 0];
                 rec.dispatch(
                     &self.pipe_vram_ops,
                     ds_ops,
@@ -822,6 +952,9 @@ impl GpuBackend for VulkanGpu {
                     1,
                 );
             }
+            if self.depth_hi_scale > 1 {
+                rec.fill_buffer(&self.depth_hi, 0, self.depth_hi.size, DEPTH_CLEAR_BITS);
+            }
         });
         self.hires_dirty = false;
     }
@@ -829,7 +962,7 @@ impl GpuBackend for VulkanGpu {
     fn sync_vram_to_cpu(&mut self, vram: &mut [u16; VRAM_HALFWORD_COUNT]) {
         self.flush_queued_ops_sync();
         self.wait_all_in_flight();
-        if self.vram_hi_scale > 1 && self.hires_dirty {
+        if self.vram_hi_active && self.hires_dirty {
             self.run_downsample();
         }
         let _ = self.vk.submit_sync(None, None, |rec| {
@@ -854,23 +987,37 @@ impl GpuBackend for VulkanGpu {
             2 => 2,
             _ => 1,
         };
+        if config.color_precision != self.config.color_precision {
+            self.flush_queued_ops_sync();
+        }
         self.config = RenderConfig {
             scale: clamped_scale,
             filter: config.filter,
             anisotropy: clamped_aniso,
             fxaa: config.fxaa,
+            downsample: config.downsample,
+            color_precision: config.color_precision,
+            pgxp_perspective: config.pgxp_perspective,
+            pgxp_depth_buffer: config.pgxp_depth_buffer,
         };
-        self.ensure_vram_hi_scale(clamped_scale);
+        let need_hi = clamped_scale > 1 || config.color_precision == ColorPrecision::TrueColor24Bit;
+        self.ensure_vram_hi(clamped_scale, need_hi);
+        self.ensure_depth_hi_buffer();
     }
 
     fn config(&self) -> RenderConfig {
         self.config
     }
 
+    fn output_resolution(&self, info: DisplayInfo) -> (usize, usize) {
+        let (w, h, _) = self.display_dimensions(info);
+        (w as usize, h as usize)
+    }
+
     fn read_display_rgba_into(&mut self, info: DisplayInfo, out: &mut [u8]) -> (usize, usize) {
-        let scale = self.vram_hi_scale;
-        let out_w = info.width * (scale as usize);
-        let out_h = info.height * (scale as usize);
+        let (out_w, out_h, _downsample) = self.display_dimensions(info);
+        let out_w = out_w as usize;
+        let out_h = out_h as usize;
         let needed = out_w * out_h * 4;
         self.ensure_display_capacity(needed as u64);
 
@@ -891,10 +1038,13 @@ impl GpuBackend for VulkanGpu {
                 rec.compute_barrier();
             }
             self.record_display_pass(rec, info, self.ds_display, self.ds_fxaa, use_fxaa);
+            if self.depth_hi_scale > 1 && had_draws {
+                rec.fill_buffer(&self.depth_hi, 0, self.depth_hi.size, DEPTH_CLEAR_BITS);
+            }
         });
 
         self.frames[slot_idx].in_flight = false;
-        if scale > 1 && had_draws {
+        if self.vram_hi_active && had_draws {
             self.hires_dirty = true;
         }
         self.clear_queued_ops();
@@ -919,12 +1069,16 @@ impl Drop for VulkanGpu {
             self.vk.destroy_fence(slot.fence);
             let pb = core::mem::replace(&mut slot.prim_buf, Buffer::null());
             let bb = core::mem::replace(&mut slot.bbox_buf, Buffer::null());
+            let gb = core::mem::replace(&mut slot.pgxp_buf, Buffer::null());
             let ub = core::mem::replace(&mut slot.upload_buf, Buffer::null());
             if pb.handle != vk::Buffer::null() {
                 self.vk.destroy_buffer(pb);
             }
             if bb.handle != vk::Buffer::null() {
                 self.vk.destroy_buffer(bb);
+            }
+            if gb.handle != vk::Buffer::null() {
+                self.vk.destroy_buffer(gb);
             }
             if ub.handle != vk::Buffer::null() {
                 self.vk.destroy_buffer(ub);
@@ -933,6 +1087,7 @@ impl Drop for VulkanGpu {
         for buf in [
             core::mem::replace(&mut self.vram_1x, Buffer::null()),
             core::mem::replace(&mut self.vram_hi, Buffer::null()),
+            core::mem::replace(&mut self.depth_hi, Buffer::null()),
             core::mem::replace(&mut self.hires_mask, Buffer::null()),
             core::mem::replace(&mut self.vram_staging, Buffer::null()),
             core::mem::replace(&mut self.display_out, Buffer::null()),

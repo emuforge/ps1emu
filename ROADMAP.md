@@ -47,9 +47,11 @@ and has its `docs/hw/` page. External test programs run in CI are pinned by a re
    that nothing can see, one next-event time to compare with, lazy catch-up of the sound unit, and no allocation while it runs. A
    recompiler only if a profile shows the need, and it must give exactly the interpreter's results.
    `docs/performance.md` has the numbers.
-9. **The default-built extras**: overscan, the NTSC filter, the speed multiplier and autofire from forge, then
-   PGXP and true color. Each is off by default and must have no measurable cost while off, and a test shows that the core's
-   output is the same with it built in and off.
+9. **The default-built extras**: overscan, the NTSC filter and autofire from forge, plus
+   `extras/ps1-pgxp`, `extras/ps1-truecolor`, `extras/ps1-mdec-chroma`, `extras/ps1-deinterlace`,
+   `extras/ps1-ram8m`, `extras/ps1-texfilter`, and `extras/ps1-downsample`. Each is off by default
+   and has no measurable cost while off, and tests show that the core's output is identical with
+   each built in and off. CPU overclocking (`forge-extra-speed`) is deferred to a later pass.
 10. **Movies as tests, later.** Our own input logs come first. Movies recorded on the console maker's BIOS will not
     stay in sync on ours, so the ones that do may be those of programs that do not use it much (a guess). Each one's license is checked.
 11. **After the first release:** render scale 2x and 4x, antialiasing and anisotropic filtering, then the

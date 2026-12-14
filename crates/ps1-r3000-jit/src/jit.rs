@@ -11,7 +11,7 @@ use core::mem::offset_of;
 use forge_jit_memory::CodeMemory;
 use ps1_r3000::decode::{DecodedInstr, op};
 use ps1_r3000::{Bus, Cpu, virt_to_phys};
-use ps1emu_core::{BusState, CpuRunner, MAIN_RAM_BYTES};
+use ps1emu_core::{BusState, CpuRunner, EXPANDED_RAM_BYTES, MAIN_RAM_BYTES, STOCK_RAM_MASK};
 
 use crate::JitStats;
 use crate::x64::{Asm, Cc, Patch32, Reg};
@@ -19,19 +19,12 @@ use crate::x64::{Asm, Cc, Patch32, Reg};
 /// Executable code cache capacity (32 MiB virtual; Linux only faults touched pages).
 const CODE_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
-/// Number of 32-bit word slots across KUSEG (2 MiB) and KSEG0 (2 MiB): `2 * 512K = 1,048,576`.
-const DISPATCH_SLOTS: usize = 1_048_576;
-
 /// Maximum MIPS instructions compiled into a single basic block.
 const MAX_BLOCK_INSNS: usize = 64;
 
-/// Number of 64-byte code-tracking lines in 2 MiB Main RAM (`32_768` lines -> `4 KiB` bitmap).
-const CODE_LINES: usize = MAIN_RAM_BYTES / 64;
-const CODE_LINE_WORDS: usize = CODE_LINES / 64;
-
-/// Number of 4-byte instruction words in 2 MiB Main RAM (`524_288` words -> `64 KiB` bitmap).
-const CODE_WORDS: usize = MAIN_RAM_BYTES / 4;
-const CODE_WORD_WORDS: usize = CODE_WORDS / 64;
+/// Maximum number of 64-byte code-tracking lines across 8 MiB Main RAM (`131_072` lines -> `16 KiB` bitmap).
+const MAX_CODE_LINES: usize = EXPANDED_RAM_BYTES / 64;
+const MAX_CODE_LINE_WORDS: usize = MAX_CODE_LINES / 64;
 
 /// Exit reasons written to [`JitContext::exit_reason`] before returning to Rust.
 const EXIT_LIMIT_OR_IRQ: u32 = 0;
@@ -54,6 +47,7 @@ struct JitContext {
     br_target: u32,
     exit_reason: u32,
     scratch_vaddr: u32,
+    ram_mask: u32,
     load_delay_reg: u8,
     in_delay_slot: u8,
     branch_taken: u8,
@@ -76,8 +70,8 @@ struct JitContext {
     bus_ptr: *mut BusState,
     jit_ptr: *mut R3000Jit,
     code_word_bitmap_ptr: *const u64,
-    /// 32,768-bit (`4 KiB`) bitmap of 64-byte physical RAM lines containing compiled code.
-    code_line_bitmap: [u64; CODE_LINE_WORDS],
+    /// Bitmap of 64-byte physical RAM lines containing compiled code (up to 8 MiB = 131,072 lines).
+    code_line_bitmap: [u64; MAX_CODE_LINE_WORDS],
 }
 
 const OFF_PC: i32 = offset_of!(JitContext, pc) as i32;
@@ -113,25 +107,27 @@ const fn gpr_off(reg: u8) -> i32 {
     (reg as i32) * 4
 }
 
-/// Returns `true` when `pc` is a word-aligned address inside the first 2 MiB of `KUSEG` or `KSEG0`.
+/// Returns `true` when `pc` is a word-aligned address inside active Main RAM of `KUSEG` or `KSEG0`.
 #[inline(always)]
-const fn is_jit_ram_pc(pc: u32) -> bool {
-    (pc & 0x7FE0_0003) == 0
+const fn is_jit_ram_pc(pc: u32, ram_mask: u32) -> bool {
+    (pc & (!(ram_mask | 0x8000_0000) | 3)) == 0
 }
 
-/// Map a valid JIT RAM `pc` (`KUSEG` or `KSEG0`, 2 MiB) to its unique `dispatch_table` slot.
+/// Map a valid JIT RAM `pc` (`KUSEG` or `KSEG0`, 2 MiB or 8 MiB) to its unique `dispatch_table` slot.
 #[inline(always)]
-const fn dispatch_slot(pc: u32) -> usize {
-    let hi = ((pc >> 31) as usize) << 19;
-    let lo = ((pc & 0x001F_FFFF) >> 2) as usize;
+const fn dispatch_slot(pc: u32, ram_mask: u32) -> usize {
+    let shift = ram_mask.count_ones() - 2;
+    let hi = ((pc >> 31) as usize) << shift;
+    let lo = ((pc & ram_mask) >> 2) as usize;
     hi | lo
 }
 
 /// Cycle-exact native x86_64 dynamic recompiler for the PlayStation R3000A CPU.
 pub struct R3000Jit {
     code: CodeMemory,
-    dispatch: Box<[*const u8; DISPATCH_SLOTS]>,
-    code_word_bitmap: Box<[u64; CODE_WORD_WORDS]>,
+    ram_mask: u32,
+    dispatch: Vec<*const u8>,
+    code_word_bitmap: Vec<u64>,
     asm: Asm,
     enter_trampoline: *const u8,
     exit_trampoline: *const u8,
@@ -152,14 +148,10 @@ impl R3000Jit {
     pub fn new() -> Result<Self, String> {
         let code = CodeMemory::new(CODE_CACHE_BYTES)
             .map_err(|e| format!("failed to allocate R3000A JIT code memory: {e}"))?;
-        let dispatch: Box<[*const u8; DISPATCH_SLOTS]> = vec![core::ptr::null(); DISPATCH_SLOTS]
-            .into_boxed_slice()
-            .try_into()
-            .expect("exact dispatch table size");
-        let code_word_bitmap: Box<[u64; CODE_WORD_WORDS]> = vec![0u64; CODE_WORD_WORDS]
-            .into_boxed_slice()
-            .try_into()
-            .expect("exact code word bitmap size");
+        let dispatch_slots = 2 * (MAIN_RAM_BYTES / 4);
+        let code_word_words = (MAIN_RAM_BYTES / 4) / 64;
+        let dispatch = vec![core::ptr::null(); dispatch_slots];
+        let code_word_bitmap = vec![0u64; code_word_words];
         let code_word_bitmap_ptr = code_word_bitmap.as_ptr();
         let ctx = Box::new(JitContext {
             regs: [0; 32],
@@ -172,6 +164,7 @@ impl R3000Jit {
             br_target: 0,
             exit_reason: 0,
             scratch_vaddr: 0,
+            ram_mask: STOCK_RAM_MASK,
             load_delay_reg: 0,
             in_delay_slot: 0,
             branch_taken: 0,
@@ -194,10 +187,11 @@ impl R3000Jit {
             bus_ptr: core::ptr::null_mut(),
             jit_ptr: core::ptr::null_mut(),
             code_word_bitmap_ptr,
-            code_line_bitmap: [0; CODE_LINE_WORDS],
+            code_line_bitmap: [0; MAX_CODE_LINE_WORDS],
         });
         let mut jit = Self {
             code,
+            ram_mask: STOCK_RAM_MASK,
             dispatch,
             code_word_bitmap,
             asm: Asm::new(4096),
@@ -211,6 +205,33 @@ impl R3000Jit {
         jit.emit_trampolines();
         jit.dispatch.fill(jit.uncompiled_trampoline);
         Ok(jit)
+    }
+
+    #[inline]
+    const fn code_words(&self) -> usize {
+        ((self.ram_mask as usize) + 1) / 4
+    }
+
+    #[inline]
+    const fn total_pages(&self) -> usize {
+        ((self.ram_mask as usize) + 1) >> 12
+    }
+
+    /// Reconfigure dispatch tables and bitmaps when the active Main RAM size changes (2 MiB <-> 8 MiB).
+    fn configure_ram_mask(&mut self, ram_mask: u32) {
+        self.ram_mask = ram_mask;
+        let ram_bytes = (ram_mask as usize) + 1;
+        let dispatch_slots = 2 * (ram_bytes / 4);
+        let code_word_words = (ram_bytes / 4) / 64;
+        self.dispatch.resize(dispatch_slots, self.uncompiled_trampoline);
+        self.dispatch.fill(self.uncompiled_trampoline);
+        self.code_word_bitmap.resize(code_word_words, 0);
+        self.code_word_bitmap.fill(0);
+        self.ctx.ram_mask = ram_mask;
+        self.ctx.code_word_bitmap_ptr = self.code_word_bitmap.as_ptr();
+        self.ctx.dispatch_ptr = self.dispatch.as_mut_ptr();
+        self.ctx.code_line_bitmap.fill(0);
+        self.needs_code_reset = true;
     }
 
     /// Return diagnostic JIT statistics.
@@ -285,10 +306,10 @@ impl R3000Jit {
         self.stats.full_flushes += 1;
     }
 
-    /// Invalidate all compiled blocks overlapping 4-byte physical RAM word `word` (`0..524_288`).
+    /// Invalidate all compiled blocks overlapping 4-byte physical RAM word `word`.
     #[inline]
     fn invalidate_word(&mut self, word: usize) {
-        if word >= CODE_WORDS {
+        if word >= self.code_words() {
             return;
         }
         let w_idx = word >> 6;
@@ -310,24 +331,24 @@ impl R3000Jit {
         let first_slot = word.saturating_sub(MAX_BLOCK_INSNS - 1).max(page_start_word);
         let end_slot = word + 1;
         self.dispatch[first_slot..end_slot].fill(self.uncompiled_trampoline);
-        let kseg0_off = DISPATCH_SLOTS / 2;
+        let kseg0_off = self.dispatch.len() / 2;
         self.dispatch[kseg0_off + first_slot..kseg0_off + end_slot]
             .fill(self.uncompiled_trampoline);
         self.stats.page_invalidations += 1;
         self.stats.last_inv_addr = (word as u32) << 2;
     }
 
-    /// Invalidate all compiled blocks belonging to 4 KiB physical page `page` (`0..512`).
+    /// Invalidate all compiled blocks belonging to 4 KiB physical page `page`.
     #[inline]
     fn invalidate_page(&mut self, page: usize) {
-        if page >= 512 || self.ctx.code_line_bitmap[page] == 0 {
+        if page >= self.total_pages() || self.ctx.code_line_bitmap[page] == 0 {
             return;
         }
         self.ctx.code_line_bitmap[page] = 0;
         self.code_word_bitmap[page * 16..(page + 1) * 16].fill(0);
         let base = page * 1024;
         self.dispatch[base..base + 1024].fill(self.uncompiled_trampoline);
-        let kseg0_base = (DISPATCH_SLOTS / 2) + base;
+        let kseg0_base = (self.dispatch.len() / 2) + base;
         self.dispatch[kseg0_base..kseg0_base + 1024].fill(self.uncompiled_trampoline);
         self.stats.page_invalidations += 1;
         self.stats.last_inv_addr = (page as u32) << 12;
@@ -345,13 +366,16 @@ impl R3000Jit {
             self.invalidate_all();
             return true;
         }
+        let ram_mask = self.ram_mask as usize;
+        let code_words = self.code_words();
+        let total_pages = self.total_pages();
         let mut hit = false;
         for &(start, len) in &ranges[..range_count] {
             if len == 0 {
                 continue;
             }
-            let first_w = ((start as usize) & (MAIN_RAM_BYTES - 1)) >> 2;
-            let last_w = (((start as usize) + (len as usize) - 1) & (MAIN_RAM_BYTES - 1)) >> 2;
+            let first_w = ((start as usize) & ram_mask) >> 2;
+            let last_w = (((start as usize) + (len as usize) - 1) & ram_mask) >> 2;
             let mut invalidate_word_span = |lo: usize, hi: usize| {
                 let first_line = lo >> 4;
                 let last_line = hi >> 4;
@@ -382,7 +406,7 @@ impl R3000Jit {
             if first_w <= last_w {
                 invalidate_word_span(first_w, last_w);
             } else {
-                invalidate_word_span(first_w, CODE_WORDS - 1);
+                invalidate_word_span(first_w, code_words - 1);
                 invalidate_word_span(0, last_w);
             }
         }
@@ -391,7 +415,7 @@ impl R3000Jit {
             while m != 0 {
                 let b = m.trailing_zeros() as usize;
                 let page = (w << 6) | b;
-                if self.ctx.code_line_bitmap[page] != 0 {
+                if page < total_pages && self.ctx.code_line_bitmap[page] != 0 {
                     self.invalidate_page(page);
                     self.stats.bus_dirty_hits += 1;
                     hit = true;
@@ -405,9 +429,10 @@ impl R3000Jit {
     /// Compile the basic block starting at `start_pc`, returning its entry pointer or `None`
     /// if the first instruction requires direct interpreter execution.
     fn compile_block(&mut self, start_pc: u32, cpu: &Cpu, bus: &BusState) -> Option<*const u8> {
-        debug_assert!(is_jit_ram_pc(start_pc));
+        let ram_mask = self.ram_mask;
+        debug_assert!(is_jit_ram_pc(start_pc, ram_mask));
 
-        let ram = bus.ram.as_slice();
+        let ram: &[u8] = &bus.ram;
         let page_end_pc = (start_pc & !0xFFF) + 0x1000;
 
         // Pass 1: collect decoded instructions for this basic block within the single 4 KiB page.
@@ -437,7 +462,7 @@ impl R3000Jit {
             {
                 break;
             }
-            let phys = cur_pc & 0x001F_FFFF;
+            let phys = cur_pc & ram_mask;
             let idx = phys as usize;
             let ram_word = u32::from_le_bytes([ram[idx], ram[idx + 1], ram[idx + 2], ram[idx + 3]]);
 
@@ -460,7 +485,7 @@ impl R3000Jit {
                 if delay_pc >= page_end_pc || count + 2 > MAX_BLOCK_INSNS {
                     break;
                 }
-                let d_phys = delay_pc & 0x001F_FFFF;
+                let d_phys = delay_pc & ram_mask;
                 let d_idx = d_phys as usize;
                 let d_word = u32::from_le_bytes([
                     ram[d_idx],
@@ -525,7 +550,7 @@ impl R3000Jit {
         let mut prev_line: u32 = u32::MAX;
         let mut saw_mf_hilo = false;
         for &(pc, d) in &insns[..count] {
-            let line = (pc & 0x001F_FFFF) >> 4;
+            let line = (pc & ram_mask) >> 4;
             max_cycles += 1;
             if line != prev_line {
                 max_cycles += 6; // max I-cache miss penalty (7 - 1)
@@ -565,10 +590,10 @@ impl R3000Jit {
         {
             let mut i = 0;
             while i < count {
-                let line = (insns[i].0 & 0x001F_FFFF) >> 4;
+                let line = (insns[i].0 & ram_mask) >> 4;
                 let mut mask = 0u8;
                 let mut j = i;
-                while j < count && ((insns[j].0 & 0x001F_FFFF) >> 4) == line {
+                while j < count && ((insns[j].0 & ram_mask) >> 4) == line {
                     let wi = ((insns[j].0 >> 2) & 3) as u8;
                     mask |= 1u8 << wi;
                     j += 1;
@@ -579,6 +604,7 @@ impl R3000Jit {
         }
 
         // Pass 2: emit x86_64 code for the block.
+        let pgxp_active = bus.has_pgxp();
         let poll_loop_cycles =
             pure_polling_self_loop_cycles(start_pc, &insns[..count], ends_with_branch);
         self.asm.clear();
@@ -606,6 +632,7 @@ impl R3000Jit {
                     &mut self.asm,
                     &mut stubs,
                     pc,
+                    ram_mask,
                     line_entry_mask[i],
                     pending_load,
                     pending_cycles,
@@ -618,9 +645,11 @@ impl R3000Jit {
                 pc,
                 pc.wrapping_add(4),
                 d,
+                ram_mask,
                 pending_load,
                 &mut pending_cycles,
                 false,
+                pgxp_active,
             );
         }
 
@@ -633,6 +662,7 @@ impl R3000Jit {
                     &mut self.asm,
                     &mut stubs,
                     br_pc,
+                    ram_mask,
                     line_entry_mask[count - 2],
                     pending_load,
                     pending_cycles,
@@ -651,6 +681,7 @@ impl R3000Jit {
                     &mut self.asm,
                     &mut stubs,
                     delay_pc,
+                    ram_mask,
                     line_entry_mask[count - 1],
                     None,
                     pending_cycles,
@@ -663,9 +694,11 @@ impl R3000Jit {
                 delay_pc,
                 delay_pc.wrapping_add(4),
                 delay_d,
+                ram_mask,
                 None,
                 &mut pending_cycles,
                 true,
+                pgxp_active,
             );
             flush_cycles(&mut self.asm, &mut pending_cycles);
 
@@ -689,7 +722,7 @@ impl R3000Jit {
                 let fallback = self.asm.jcc_rel32(Cc::E);
                 stubs.push(ColdStub::LoadDelayExit { from: fallback });
                 self.asm.mov32_rm(Reg::Rax, Reg::Rbp, OFF_PC);
-                emit_indirect_chain(&mut self.asm, &mut stubs);
+                emit_indirect_chain(&mut self.asm, &mut stubs, ram_mask);
             } else {
                 match branch_kind {
                     BranchKind::DirectAlways(target_pc) => {
@@ -698,7 +731,7 @@ impl R3000Jit {
                         {
                             emit_poll_loop_fast_forward(&mut self.asm, iter_cycles);
                         }
-                        emit_direct_chain(&mut self.asm, start_pc, target_pc);
+                        emit_direct_chain(&mut self.asm, start_pc, target_pc, ram_mask);
                     }
                     BranchKind::DirectCond { taken_pc, not_taken_pc } => {
                         self.asm.cmp8_mi(Reg::Rbp, OFF_BR_TAKEN, 0);
@@ -708,13 +741,13 @@ impl R3000Jit {
                         {
                             emit_poll_loop_fast_forward(&mut self.asm, iter_cycles);
                         }
-                        emit_direct_chain(&mut self.asm, start_pc, taken_pc);
+                        emit_direct_chain(&mut self.asm, start_pc, taken_pc, ram_mask);
                         self.asm.patch_here(not_taken_jmp);
-                        emit_direct_chain(&mut self.asm, start_pc, not_taken_pc);
+                        emit_direct_chain(&mut self.asm, start_pc, not_taken_pc, ram_mask);
                     }
                     BranchKind::Indirect => {
                         self.asm.mov32_rm(Reg::Rax, Reg::Rbp, OFF_BR_TARGET);
-                        emit_indirect_chain(&mut self.asm, &mut stubs);
+                        emit_indirect_chain(&mut self.asm, &mut stubs, ram_mask);
                     }
                 }
             }
@@ -733,12 +766,12 @@ impl R3000Jit {
                 self.asm.mov32_mi(Reg::Rbp, OFF_EXIT_REASON, EXIT_LOAD_DELAY);
                 self.asm.jmp_mem64(Reg::Rbp, OFF_EXIT_TRAMPOLINE);
             } else {
-                emit_direct_chain(&mut self.asm, start_pc, next_pc);
+                emit_direct_chain(&mut self.asm, start_pc, next_pc, ram_mask);
             }
         }
 
         // Emit all out-of-line cold stubs at the end of the block.
-        emit_cold_stubs(&mut self.asm, &stubs);
+        emit_cold_stubs(&mut self.asm, &stubs, ram_mask, pgxp_active);
 
         // Push compiled bytes into executable memory, resetting cache if full.
         // Safe: `compile_block` is only called from Rust between native entries (no live JIT stack).
@@ -751,10 +784,10 @@ impl R3000Jit {
         };
         self.code.align(16);
 
-        let slot = dispatch_slot(start_pc);
+        let slot = dispatch_slot(start_pc, ram_mask);
         self.dispatch[slot] = ptr;
-        let first_word = ((start_pc & 0x001F_FFFF) >> 2) as usize;
-        let last_word = ((insns[count - 1].0 & 0x001F_FFFF) >> 2) as usize;
+        let first_word = ((start_pc & ram_mask) >> 2) as usize;
+        let last_word = ((insns[count - 1].0 & ram_mask) >> 2) as usize;
         for w in first_word..=last_word {
             self.code_word_bitmap[w >> 6] |= 1u64 << (w & 63);
             let line = w >> 4;
@@ -801,6 +834,10 @@ impl CpuRunner for R3000Jit {
     }
 
     fn run_until(&mut self, cpu: &mut Cpu, bus: &mut BusState, target_cycle: u64) {
+        let bus_ram_mask = bus.ram_mask();
+        if bus_ram_mask != self.ram_mask {
+            self.configure_ram_mask(bus_ram_mask);
+        }
         self.drain_bus_dirty(bus);
         if self.needs_code_reset {
             self.reset_code_cache();
@@ -814,13 +851,14 @@ impl CpuRunner for R3000Jit {
         cpu.cop0.set_irq_pending(bus.irq_pending());
 
         while cpu.cycles < limit {
+            let ram_mask = self.ram_mask;
             let can_jit = !cpu.cop0.interrupt_ready()
                 && !cpu.cop0.in_user_mode()
                 && !cpu.cop0.cache_isolated()
                 && cpu.icache.enabled()
                 && !cpu.in_delay_slot
                 && cpu.load_delay.0 == 0
-                && is_jit_ram_pc(cpu.pc);
+                && is_jit_ram_pc(cpu.pc, ram_mask);
 
             if !can_jit {
                 self.step_interp(cpu, bus);
@@ -829,7 +867,7 @@ impl CpuRunner for R3000Jit {
                 continue;
             }
 
-            let slot = dispatch_slot(cpu.pc);
+            let slot = dispatch_slot(cpu.pc, ram_mask);
             let mut entry = self.dispatch[slot];
             if entry == self.uncompiled_trampoline {
                 match self.compile_block(cpu.pc, cpu, bus) {
@@ -849,6 +887,7 @@ impl CpuRunner for R3000Jit {
             self.ctx.next_pc = cpu.next_pc;
             self.ctx.hi = cpu.hi;
             self.ctx.lo = cpu.lo;
+            self.ctx.ram_mask = ram_mask;
             self.ctx.load_delay_reg = 0;
             self.ctx.load_delay_val = 0;
             self.ctx.in_delay_slot = 0;
@@ -890,8 +929,8 @@ impl CpuRunner for R3000Jit {
 
                 if self.ctx.exit_reason == EXIT_UNCOMPILED {
                     let next_pc = self.ctx.pc;
-                    if is_jit_ram_pc(next_pc) {
-                        let s = dispatch_slot(next_pc);
+                    if is_jit_ram_pc(next_pc, ram_mask) {
+                        let s = dispatch_slot(next_pc, ram_mask);
                         let e = self.dispatch[s];
                         if e != self.uncompiled_trampoline {
                             entry = e;
@@ -1062,6 +1101,7 @@ enum ColdStub {
         pc: u32,
         next_pc: u32,
         width: MemWidth,
+        swc2_rt: Option<u8>,
         pending_load: Option<u8>,
         pending_cycles: i32,
         in_delay_slot: bool,
@@ -1246,16 +1286,18 @@ fn emit_poll_loop_fast_forward(asm: &mut Asm, iter_cycles: u32) {
 }
 
 /// Emit an inline L1 I-cache tag + valid-mask check for a 16-byte line entered at `pc`.
+#[allow(clippy::too_many_arguments)]
 fn emit_icache_line_check(
     asm: &mut Asm,
     stubs: &mut Vec<ColdStub>,
     pc: u32,
+    ram_mask: u32,
     line_mask: u8,
     pending_load: Option<u8>,
     pending_cycles: i32,
     in_delay_slot: bool,
 ) {
-    let phys_pc = pc & 0x001F_FFFF;
+    let phys_pc = pc & ram_mask;
     let line_idx = ((phys_pc >> 4) & 0xFF) as i32;
     let tag = phys_pc & 0xFFFF_F000;
     let line_off = line_idx * 64;
@@ -1293,11 +1335,11 @@ fn emit_icache_line_check(
 
 /// Emit direct chain to a compile-time constant `target_pc` (using a direct relative
 /// jump for tight self-loops where `target_pc == start_pc`).
-fn emit_direct_chain(asm: &mut Asm, start_pc: u32, target_pc: u32) {
+fn emit_direct_chain(asm: &mut Asm, start_pc: u32, target_pc: u32, ram_mask: u32) {
     if target_pc == start_pc {
         asm.jmp_to(0);
-    } else if is_jit_ram_pc(target_pc) {
-        let slot_off = (dispatch_slot(target_pc) * 8) as i32;
+    } else if is_jit_ram_pc(target_pc, ram_mask) {
+        let slot_off = (dispatch_slot(target_pc, ram_mask) * 8) as i32;
         asm.mov32_mi(Reg::Rbp, OFF_PC, target_pc);
         asm.jmp_mem64(Reg::Rbx, slot_off);
     } else {
@@ -1312,18 +1354,23 @@ fn emit_direct_chain(asm: &mut Asm, start_pc: u32, target_pc: u32) {
 }
 
 /// Emit indirect chain to runtime `eax = target_pc`.
-fn emit_indirect_chain(asm: &mut Asm, stubs: &mut Vec<ColdStub>) {
-    asm.test32_ri(Reg::Rax, 0x7FE0_0003);
+fn emit_indirect_chain(asm: &mut Asm, stubs: &mut Vec<ColdStub>, ram_mask: u32) {
+    let reject_mask = !(ram_mask | 0x8000_0000) | 3;
+    asm.test32_ri(Reg::Rax, reject_mask);
     let non_ram = asm.jcc_rel32(Cc::Ne);
     stubs.push(ColdStub::IndirectNonRam { from: non_ram });
 
-    // slot = ((eax >> 31) << 19) | ((eax & 0x001F_FFFF) >> 2)
+    // slot = ((eax >> 31) << shift) | ((eax & ram_mask) >> 2)
+    let shift = ram_mask.count_ones() - 2;
+    let lo_mask = ram_mask >> 2;
+    let hi_shift = (31 - shift) as u8;
+    let hi_mask = 1u32 << shift;
     asm.mov32_rr(Reg::Rcx, Reg::Rax);
     asm.shr32_ri(Reg::Rcx, 2);
-    asm.and32_ri(Reg::Rcx, 0x0007_FFFF);
+    asm.and32_ri(Reg::Rcx, lo_mask);
     asm.mov32_rr(Reg::Rdx, Reg::Rax);
-    asm.shr32_ri(Reg::Rdx, 12);
-    asm.and32_ri(Reg::Rdx, 0x0008_0000);
+    asm.shr32_ri(Reg::Rdx, hi_shift);
+    asm.and32_ri(Reg::Rdx, hi_mask);
     asm.or32_rr(Reg::Rcx, Reg::Rdx);
 
     asm.mov32_mr(Reg::Rbp, OFF_PC, Reg::Rax);
@@ -1451,9 +1498,11 @@ fn emit_insn(
     pc: u32,
     next_pc: u32,
     d: DecodedInstr,
+    ram_mask: u32,
     pending_load: Option<u8>,
     pending_cycles: &mut i32,
     in_delay_slot: bool,
+    pgxp_active: bool,
 ) -> Option<u8> {
     match d.op() {
         op::NOP => {
@@ -1789,7 +1838,7 @@ fn emit_insn(
             // Fast Main RAM path: flush coalesced cycles + 1 fetch + 4 RAM load cycles.
             let pre_cycles = *pending_cycles;
             *pending_cycles = 0;
-            asm.and32_ri(Reg::Rax, 0x001F_FFFF);
+            asm.and32_ri(Reg::Rax, ram_mask);
             asm.add64_ri(Reg::R14, pre_cycles + 5);
             match (width, signed) {
                 (MemWidth::Byte, true) => asm.movsx8_rm_idx(Reg::Rax, Reg::R12, Reg::Rax),
@@ -1886,12 +1935,20 @@ fn emit_insn(
             // Fast Main RAM store + 2-level SMC bitmap check.
             let pre_cycles = *pending_cycles;
             *pending_cycles = 0;
-            asm.and32_ri(Reg::Rax, 0x001F_FFFF);
+            asm.and32_ri(Reg::Rax, ram_mask);
             asm.add64_ri(Reg::R14, pre_cycles + 1);
             match width {
                 MemWidth::Byte => asm.mov8_mr_idx(Reg::R12, Reg::Rax, Reg::Rdx),
                 MemWidth::Half => asm.mov16_mr_idx(Reg::R12, Reg::Rax, Reg::Rdx),
                 MemWidth::Word => asm.mov32_mr_idx(Reg::R12, Reg::Rax, Reg::Rdx),
+            }
+            if pgxp_active {
+                asm.mov32_mr(Reg::Rbp, OFF_SCRATCH_VADDR, Reg::Rax);
+                asm.mov64_rr(Reg::Rdi, Reg::Rbp);
+                asm.mov32_rr(Reg::Rsi, Reg::Rax);
+                asm.mov64_ri(Reg::Rax, jit_pgxp_invalidate_ram as *const () as usize as u64);
+                asm.call_reg(Reg::Rax);
+                asm.mov32_rm(Reg::Rax, Reg::Rbp, OFF_SCRATCH_VADDR);
             }
             asm.mov32_rr(Reg::Rcx, Reg::Rax);
             asm.shr32_ri(Reg::Rcx, 6);
@@ -1912,6 +1969,7 @@ fn emit_insn(
                 pc,
                 next_pc,
                 width,
+                swc2_rt: None,
                 pending_load,
                 pending_cycles: pre_cycles,
                 in_delay_slot,
@@ -2022,7 +2080,11 @@ fn emit_insn(
             asm.mov32_ri(Reg::Rsi, u32::from(d.rd_u8()));
             emit_load_gpr(asm, Reg::Rdx, d.rt_u8());
             let helper = if d.op() == op::MTC2 {
-                jit_cop2_write_data as *const () as usize
+                if pgxp_active {
+                    jit_cop2_mtc2 as *const () as usize
+                } else {
+                    jit_cop2_write_data as *const () as usize
+                }
             } else {
                 jit_cop2_write_ctrl as *const () as usize
             };
@@ -2062,13 +2124,22 @@ fn emit_insn(
             let slow = asm.jcc_rel32(Cc::Ne);
 
             // Fast Main RAM read -> COP2 data register write.
-            asm.and32_ri(Reg::Rax, 0x001F_FFFF);
+            asm.and32_ri(Reg::Rax, ram_mask);
             asm.add64_ri(Reg::R14, 5);
-            asm.mov32_rm_idx(Reg::Rdx, Reg::R12, Reg::Rax);
-            asm.mov64_rr(Reg::Rdi, Reg::Rbp);
-            asm.mov32_ri(Reg::Rsi, u32::from(rt));
-            asm.mov64_ri(Reg::Rax, jit_cop2_write_data as *const () as usize as u64);
-            asm.call_reg(Reg::Rax);
+            if pgxp_active {
+                asm.mov32_rm_idx(Reg::Rcx, Reg::R12, Reg::Rax);
+                asm.mov32_rr(Reg::Rdx, Reg::Rax);
+                asm.mov64_rr(Reg::Rdi, Reg::Rbp);
+                asm.mov32_ri(Reg::Rsi, u32::from(rt));
+                asm.mov64_ri(Reg::Rax, jit_cop2_lwc2 as *const () as usize as u64);
+                asm.call_reg(Reg::Rax);
+            } else {
+                asm.mov32_rm_idx(Reg::Rdx, Reg::R12, Reg::Rax);
+                asm.mov64_rr(Reg::Rdi, Reg::Rbp);
+                asm.mov32_ri(Reg::Rsi, u32::from(rt));
+                asm.mov64_ri(Reg::Rax, jit_cop2_write_data as *const () as usize as u64);
+                asm.call_reg(Reg::Rax);
+            }
 
             let resume = asm.pos();
             stubs.push(ColdStub::SlowLwc2 {
@@ -2121,9 +2192,19 @@ fn emit_insn(
             asm.test32_ri(Reg::Rax, 0x7F80_0000);
             let slow = asm.jcc_rel32(Cc::Ne);
 
-            asm.and32_ri(Reg::Rax, 0x001F_FFFF);
+            asm.and32_ri(Reg::Rax, ram_mask);
             asm.add64_ri(Reg::R14, pre_cycles + 1);
             asm.mov32_mr_idx(Reg::R12, Reg::Rax, Reg::Rdx);
+            if pgxp_active {
+                asm.mov32_mr(Reg::Rbp, OFF_SCRATCH_VADDR, Reg::Rax);
+                asm.mov32_rr(Reg::Rcx, Reg::Rdx);
+                asm.mov32_rr(Reg::Rdx, Reg::Rax);
+                asm.mov64_rr(Reg::Rdi, Reg::Rbp);
+                asm.mov32_ri(Reg::Rsi, u32::from(rt));
+                asm.mov64_ri(Reg::Rax, jit_cop2_swc2_notify as *const () as usize as u64);
+                asm.call_reg(Reg::Rax);
+                asm.mov32_rm(Reg::Rax, Reg::Rbp, OFF_SCRATCH_VADDR);
+            }
             asm.mov32_rr(Reg::Rcx, Reg::Rax);
             asm.shr32_ri(Reg::Rcx, 6);
             asm.bt64_mdr(Reg::Rbp, OFF_CODE_LINE_BITMAP, Reg::Rcx);
@@ -2143,6 +2224,7 @@ fn emit_insn(
                 pc,
                 next_pc,
                 width: MemWidth::Word,
+                swc2_rt: Some(rt),
                 pending_load,
                 pending_cycles: pre_cycles,
                 in_delay_slot,
@@ -2209,7 +2291,7 @@ fn emit_post_insn_exit(asm: &mut Asm, next_pc: u32, in_delay_slot: bool) {
 }
 
 /// Emit all queued cold stubs at the tail of the block and patch jumps.
-fn emit_cold_stubs(asm: &mut Asm, stubs: &[ColdStub]) {
+fn emit_cold_stubs(asm: &mut Asm, stubs: &[ColdStub], ram_mask: u32, pgxp_active: bool) {
     for stub in stubs {
         match *stub {
             ColdStub::NearLimit { from, pc } => {
@@ -2239,7 +2321,7 @@ fn emit_cold_stubs(asm: &mut Asm, stubs: &[ColdStub]) {
                 let w0 = ((phys_pc >> 2) & 3) as usize;
                 let tag = phys_pc & 0xFFFF_F000;
                 let line_off = line_idx * 64;
-                let ram_base = (phys_pc & 0x001F_FFF0) as i32;
+                let ram_base = (phys_pc & ram_mask & !0xF) as i32;
                 let new_valid = (0x0Fu8 << w0) & 0x0F;
                 let extra_cycles = (2 + (4 - w0)) as i32;
 
@@ -2387,6 +2469,7 @@ fn emit_cold_stubs(asm: &mut Asm, stubs: &[ColdStub]) {
                 pc,
                 next_pc,
                 width,
+                swc2_rt,
                 pending_load,
                 pending_cycles,
                 in_delay_slot,
@@ -2417,6 +2500,22 @@ fn emit_cold_stubs(asm: &mut Asm, stubs: &[ColdStub]) {
                     MemWidth::Half => asm.mov16_mr_idx(Reg::R13, Reg::Rax, Reg::Rdx),
                     MemWidth::Word => asm.mov32_mr_idx(Reg::R13, Reg::Rax, Reg::Rdx),
                 }
+                if pgxp_active {
+                    if let Some(rt) = swc2_rt {
+                        asm.mov32_rr(Reg::Rcx, Reg::Rdx);
+                        asm.or32_ri(Reg::Rax, 0x1F80_0000);
+                        asm.mov32_rr(Reg::Rdx, Reg::Rax);
+                        asm.mov64_rr(Reg::Rdi, Reg::Rbp);
+                        asm.mov32_ri(Reg::Rsi, u32::from(rt));
+                        asm.mov64_ri(Reg::Rax, jit_cop2_swc2_notify as *const () as usize as u64);
+                        asm.call_reg(Reg::Rax);
+                    } else {
+                        asm.mov64_rr(Reg::Rdi, Reg::Rbp);
+                        asm.mov32_rr(Reg::Rsi, Reg::Rax);
+                        asm.mov64_ri(Reg::Rax, jit_pgxp_invalidate_sp as *const () as usize as u64);
+                        asm.call_reg(Reg::Rax);
+                    }
+                }
                 asm.jmp_to(resume);
 
                 // General slow helper (MMIO, DMA, KSEG1 RAM, 0xFFFE_0130).
@@ -2425,13 +2524,19 @@ fn emit_cold_stubs(asm: &mut Asm, stubs: &[ColdStub]) {
                 asm.mov64_rr(Reg::Rdi, Reg::Rbp);
                 asm.mov32_rr(Reg::Rsi, Reg::Rax);
                 // `edx` already holds the value to write.
-                let helper = match width {
-                    MemWidth::Byte => jit_write8_slow as *const () as usize,
-                    MemWidth::Half => jit_write16_slow as *const () as usize,
-                    MemWidth::Word => jit_write32_slow as *const () as usize,
-                };
-                asm.mov64_ri(Reg::Rax, helper as u64);
-                asm.call_reg(Reg::Rax);
+                if pgxp_active && let Some(rt) = swc2_rt {
+                    asm.mov32_ri(Reg::Rcx, u32::from(rt));
+                    asm.mov64_ri(Reg::Rax, jit_swc2_write32_slow as *const () as usize as u64);
+                    asm.call_reg(Reg::Rax);
+                } else {
+                    let helper = match width {
+                        MemWidth::Byte => jit_write8_slow as *const () as usize,
+                        MemWidth::Half => jit_write16_slow as *const () as usize,
+                        MemWidth::Word => jit_write32_slow as *const () as usize,
+                    };
+                    asm.mov64_ri(Reg::Rax, helper as u64);
+                    asm.call_reg(Reg::Rax);
+                }
                 asm.mov64_rm(Reg::R14, Reg::Rbp, OFF_CYCLES);
                 asm.mov64_rm(Reg::R15, Reg::Rbp, OFF_LIMIT);
                 asm.cmp8_mi(Reg::Rbp, OFF_IRQ_OR_SLOW_EXIT, 0);
@@ -2458,24 +2563,46 @@ fn emit_cold_stubs(asm: &mut Asm, stubs: &[ColdStub]) {
                 asm.cmp32_ri(Reg::Rcx, 0x1F80_0000);
                 let not_sp = asm.jcc_rel32(Cc::Ne);
                 asm.and32_ri(Reg::Rax, 0x3FF);
-                asm.mov32_rm_idx(Reg::Rdx, Reg::R13, Reg::Rax);
-                asm.mov64_rr(Reg::Rdi, Reg::Rbp);
-                asm.mov32_ri(Reg::Rsi, u32::from(rt));
-                asm.mov64_ri(Reg::Rax, jit_cop2_write_data as *const () as usize as u64);
-                asm.call_reg(Reg::Rax);
+                if pgxp_active {
+                    asm.mov32_rm_idx(Reg::Rcx, Reg::R13, Reg::Rax);
+                    asm.or32_ri(Reg::Rax, 0x1F80_0000);
+                    asm.mov32_rr(Reg::Rdx, Reg::Rax);
+                    asm.mov64_rr(Reg::Rdi, Reg::Rbp);
+                    asm.mov32_ri(Reg::Rsi, u32::from(rt));
+                    asm.mov64_ri(Reg::Rax, jit_cop2_lwc2 as *const () as usize as u64);
+                    asm.call_reg(Reg::Rax);
+                } else {
+                    asm.mov32_rm_idx(Reg::Rdx, Reg::R13, Reg::Rax);
+                    asm.mov64_rr(Reg::Rdi, Reg::Rbp);
+                    asm.mov32_ri(Reg::Rsi, u32::from(rt));
+                    asm.mov64_ri(Reg::Rax, jit_cop2_write_data as *const () as usize as u64);
+                    asm.call_reg(Reg::Rax);
+                }
                 asm.jmp_to(resume);
 
                 asm.patch_here(not_sp);
+                if pgxp_active {
+                    asm.mov32_mr(Reg::Rbp, OFF_SCRATCH_VADDR, Reg::Rax);
+                }
                 asm.mov64_mr(Reg::Rbp, OFF_CYCLES, Reg::R14);
                 asm.mov64_rr(Reg::Rdi, Reg::Rbp);
                 asm.mov32_rr(Reg::Rsi, Reg::Rax);
                 asm.mov64_ri(Reg::Rax, jit_read32_slow as *const () as usize as u64);
                 asm.call_reg(Reg::Rax);
-                asm.mov32_rr(Reg::Rdx, Reg::Rax);
-                asm.mov64_rr(Reg::Rdi, Reg::Rbp);
-                asm.mov32_ri(Reg::Rsi, u32::from(rt));
-                asm.mov64_ri(Reg::Rax, jit_cop2_write_data as *const () as usize as u64);
-                asm.call_reg(Reg::Rax);
+                if pgxp_active {
+                    asm.mov32_rr(Reg::Rcx, Reg::Rax);
+                    asm.mov32_rm(Reg::Rdx, Reg::Rbp, OFF_SCRATCH_VADDR);
+                    asm.mov64_rr(Reg::Rdi, Reg::Rbp);
+                    asm.mov32_ri(Reg::Rsi, u32::from(rt));
+                    asm.mov64_ri(Reg::Rax, jit_cop2_lwc2_vaddr as *const () as usize as u64);
+                    asm.call_reg(Reg::Rax);
+                } else {
+                    asm.mov32_rr(Reg::Rdx, Reg::Rax);
+                    asm.mov64_rr(Reg::Rdi, Reg::Rbp);
+                    asm.mov32_ri(Reg::Rsi, u32::from(rt));
+                    asm.mov64_ri(Reg::Rax, jit_cop2_write_data as *const () as usize as u64);
+                    asm.call_reg(Reg::Rax);
+                }
                 asm.mov64_rm(Reg::R14, Reg::Rbp, OFF_CYCLES);
                 asm.mov64_rm(Reg::R15, Reg::Rbp, OFF_LIMIT);
                 asm.cmp8_mi(Reg::Rbp, OFF_IRQ_OR_SLOW_EXIT, 0);
@@ -2562,7 +2689,7 @@ extern "sysv64" fn jit_icache_miss(ctx: *mut JitContext, phys_pc: u32, _line_mas
         if cpu.icache.peek_line_word(phys_pc).is_some() {
             return u32::MAX;
         }
-        cpu.icache.jit_miss_refill_ram(phys_pc, bus.ram.as_slice())
+        cpu.icache.jit_miss_refill_ram(phys_pc, &bus.ram)
     }
 }
 
@@ -2587,17 +2714,18 @@ extern "sysv64" fn jit_step_load_delay(ctx: *mut JitContext) -> u32 {
         let c = &mut *ctx;
         let cpu = &mut *c.cpu_ptr;
         let bus = &mut *c.bus_ptr;
+        let ram_mask = c.ram_mask;
 
         for _ in 0..8 {
             let pc = c.pc;
-            if !is_jit_ram_pc(pc) || c.cycles.saturating_add(16) >= c.limit {
+            if !is_jit_ram_pc(pc, ram_mask) || c.cycles.saturating_add(16) >= c.limit {
                 return 0;
             }
-            let phys = pc & 0x001F_FFFF;
+            let phys = pc & ram_mask;
             let (word, miss_extra) = match cpu.icache.peek_line_word(phys) {
                 Some(w) => (w, 0u32),
                 None => {
-                    let extra = cpu.icache.jit_miss_refill_ram(phys, bus.ram.as_slice());
+                    let extra = cpu.icache.jit_miss_refill_ram(phys, &bus.ram);
                     let off = phys as usize;
                     let w = u32::from_le_bytes([
                         bus.ram[off],
@@ -2624,7 +2752,7 @@ extern "sysv64" fn jit_step_load_delay(ctx: *mut JitContext) -> u32 {
                         c.cycles = c.cycles.wrapping_add(u64::from(miss_extra));
                         return 0;
                     }
-                    let off = (vaddr & 0x001F_FFFF) as usize;
+                    let off = (vaddr & ram_mask) as usize;
                     let val = match d.op() {
                         op::LB => bus.ram[off] as i8 as i32 as u32,
                         op::LBU => u32::from(bus.ram[off]),
@@ -2699,7 +2827,7 @@ extern "sysv64" fn jit_step_load_delay(ctx: *mut JitContext) -> u32 {
                         c.cycles = c.cycles.wrapping_add(u64::from(miss_extra));
                         return 0;
                     }
-                    let off = (vaddr & 0x001F_FFFF) as usize;
+                    let off = (vaddr & ram_mask) as usize;
                     let line = off >> 6;
                     if (c.code_line_bitmap[line >> 6] & (1u64 << (line & 63))) != 0 {
                         c.cycles = c.cycles.wrapping_add(u64::from(miss_extra));
@@ -2712,6 +2840,9 @@ extern "sysv64" fn jit_step_load_delay(ctx: *mut JitContext) -> u32 {
                             bus.ram[off..off + 2].copy_from_slice(&(val as u16).to_le_bytes());
                         }
                         _ => bus.ram[off..off + 4].copy_from_slice(&val.to_le_bytes()),
+                    }
+                    if bus.has_pgxp() {
+                        bus.pgxp_invalidate_ram(off);
                     }
                     Some((0, 0))
                 }
@@ -3044,4 +3175,66 @@ extern "sysv64" fn jit_cop2_write_ctrl(ctx: *mut JitContext, reg: u32, val: u32)
 extern "sysv64" fn jit_cop2_command(ctx: *mut JitContext, opcode: u32) -> u32 {
     // SAFETY: `ctx` and `bus_ptr` are valid for the synchronous `run_until` call.
     unsafe { (*(*ctx).bus_ptr).cop2_command(opcode).saturating_sub(1) }
+}
+
+extern "sysv64" fn jit_pgxp_invalidate_ram(ctx: *mut JitContext, ram_off: u32) {
+    // SAFETY: `ctx` and `bus_ptr` are valid for the synchronous `run_until` call.
+    unsafe {
+        (*(*ctx).bus_ptr).pgxp_invalidate_ram(ram_off as usize);
+    }
+}
+
+extern "sysv64" fn jit_pgxp_invalidate_sp(ctx: *mut JitContext, sp_off: u32) {
+    // SAFETY: `ctx` and `bus_ptr` are valid for the synchronous `run_until` call.
+    unsafe {
+        (*(*ctx).bus_ptr).pgxp_invalidate_scratchpad(sp_off as usize);
+    }
+}
+
+extern "sysv64" fn jit_cop2_mtc2(ctx: *mut JitContext, reg: u32, val: u32) {
+    // SAFETY: `ctx` and `bus_ptr` are valid for the synchronous `run_until` call.
+    unsafe {
+        let bus = &mut *(*ctx).bus_ptr;
+        bus.cop2_write_data(reg as u8, val);
+        bus.on_cop2_mtc2(reg as u8, val);
+    }
+}
+
+extern "sysv64" fn jit_cop2_lwc2(ctx: *mut JitContext, reg: u32, phys: u32, val: u32) {
+    // SAFETY: `ctx` and `bus_ptr` are valid for the synchronous `run_until` call.
+    unsafe {
+        let bus = &mut *(*ctx).bus_ptr;
+        bus.cop2_write_data(reg as u8, val);
+        bus.on_cop2_lwc2(reg as u8, phys, val);
+    }
+}
+
+extern "sysv64" fn jit_cop2_lwc2_vaddr(ctx: *mut JitContext, reg: u32, vaddr: u32, val: u32) {
+    // SAFETY: `ctx` and `bus_ptr` are valid for the synchronous `run_until` call.
+    unsafe {
+        let bus = &mut *(*ctx).bus_ptr;
+        bus.cop2_write_data(reg as u8, val);
+        bus.on_cop2_lwc2(reg as u8, virt_to_phys(vaddr), val);
+    }
+}
+
+extern "sysv64" fn jit_cop2_swc2_notify(ctx: *mut JitContext, reg: u32, phys: u32, val: u32) {
+    // SAFETY: `ctx` and `bus_ptr` are valid for the synchronous `run_until` call.
+    unsafe {
+        (*(*ctx).bus_ptr).on_cop2_swc2(reg as u8, phys, val);
+    }
+}
+
+extern "sysv64" fn jit_swc2_write32_slow(ctx: *mut JitContext, vaddr: u32, val: u32, reg: u32) {
+    // SAFETY: `ctx`, `cpu_ptr`, `bus_ptr`, and `jit_ptr` are valid for the synchronous `run_until` call.
+    unsafe {
+        let phys = virt_to_phys(vaddr);
+        if phys == 0x1F80_1810 {
+            (*(*ctx).bus_ptr).on_cop2_swc2(reg as u8, phys, val);
+            jit_write32_slow(ctx, vaddr, val);
+        } else {
+            jit_write32_slow(ctx, vaddr, val);
+            (*(*ctx).bus_ptr).on_cop2_swc2(reg as u8, phys, val);
+        }
+    }
 }

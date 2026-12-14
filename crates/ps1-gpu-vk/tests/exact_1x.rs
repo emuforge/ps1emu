@@ -2,7 +2,9 @@
 //! rasterizer, plus 2x/4x upscaling, texture filtering, anisotropic filtering, FXAA,
 //! and `GP0(C0h)` readback downsampling tests.
 
-use ps1_gpu::{Gpu, RenderConfig, TexFilter, VRAM_WIDTH};
+use ps1_gpu::{
+    ColorPrecision, DisplayDownsample, Gpu, PgxpVert, RenderConfig, TexFilter, VRAM_WIDTH,
+};
 use ps1_gpu_vk::VulkanGpu;
 
 struct Rng(u64);
@@ -314,7 +316,13 @@ fn vulkan_2x_and_4x_upscaling_filtering_fxaa_and_readback_work() {
         (4, TexFilter::Bilinear, 16, true),
         (1, TexFilter::Nearest, 1, false),
     ] {
-        vk.set_render_config(RenderConfig { scale, filter, anisotropy: aniso, fxaa });
+        vk.set_render_config(RenderConfig {
+            scale,
+            filter,
+            anisotropy: aniso,
+            fxaa,
+            ..RenderConfig::default()
+        });
         assert_eq!(vk.output_resolution(), (320 * scale as usize, 240 * scale as usize));
 
         // Clear background to dark blue and draw a bright Gouraud triangle.
@@ -408,4 +416,714 @@ fn vulkan_1x_handles_render_to_texture_and_clut_hazards_bit_exact() {
     );
 
     assert_vram_exact(&sw, &mut vk, "render-to-texture RAW/WAR hazards");
+}
+
+#[test]
+fn vulkan_ssaa_box_and_adaptive_downsampling_match_exact_rgb8_box_average() {
+    let Some((_sw, mut vk)) = open_pair() else { return };
+
+    // 320x240 progressive 15-bit display at (0, 0).
+    vk.write_gp1(0x0300_0000);
+    vk.write_gp1(0x0800_0001);
+    vk.write_gp1(0x0500_0000);
+    vk.write_gp0(0xE300_0000);
+    vk.write_gp0(0xE400_0000 | (239 << 10) | 319);
+    vk.write_gp0(0xE500_0000);
+
+    for scale in [2u32, 4u32] {
+        // Render diagonal triangle edges at Sx with Off first to obtain the ground-truth Sx frame.
+        vk.set_render_config(RenderConfig {
+            scale,
+            downsample: DisplayDownsample::Off,
+            ..RenderConfig::default()
+        });
+        vk.write_gp0(0x0200_0000); // black background
+        vk.write_gp0(0);
+        vk.write_gp0((240 << 16) | 320);
+        vk.write_gp0(0x20FF_FFFF); // bright white flat triangle with slanted edges
+        vk.write_gp0((15 << 16) | 160);
+        vk.write_gp0((225 << 16) | 30);
+        vk.write_gp0((225 << 16) | 290);
+
+        let mut hi_rgba = Vec::new();
+        let (hw, hh) = vk.present_rgba(&mut hi_rgba);
+        assert_eq!((hw, hh), (320 * scale as usize, 240 * scale as usize));
+
+        // Switch to Box downsampling without redrawing: display.comp must produce exact 1x SSAA.
+        vk.set_render_config(RenderConfig {
+            scale,
+            downsample: DisplayDownsample::Box,
+            ..RenderConfig::default()
+        });
+        assert_eq!(vk.output_resolution(), (320, 240));
+        let mut ssaa_rgba = Vec::new();
+        let (sw_w, sw_h) = vk.present_rgba(&mut ssaa_rgba);
+        assert_eq!((sw_w, sw_h), (320, 240));
+
+        // Independently box-average the Sx RGBA8 frame on CPU and verify bit-exact equality.
+        let s = scale as usize;
+        let area = (s * s) as u32;
+        let half = area >> 1;
+        let mut edge_blended_pixels = 0usize;
+        for y in 0..240 {
+            for x in 0..320 {
+                let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+                for dy in 0..s {
+                    for dx in 0..s {
+                        let p = ((y * s + dy) * hw + (x * s + dx)) * 4;
+                        sr += u32::from(hi_rgba[p]);
+                        sg += u32::from(hi_rgba[p + 1]);
+                        sb += u32::from(hi_rgba[p + 2]);
+                    }
+                }
+                let exp = [
+                    ((sr + half) / area) as u8,
+                    ((sg + half) / area) as u8,
+                    ((sb + half) / area) as u8,
+                    255u8,
+                ];
+                let dp = (y * 320 + x) * 4;
+                assert_eq!(
+                    &ssaa_rgba[dp..dp + 4],
+                    &exp,
+                    "SSAA pixel mismatch at ({x}, {y}) scale={scale}"
+                );
+                if exp[0] > 0 && exp[0] < 255 {
+                    edge_blended_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            edge_blended_pixels > 50,
+            "expected antialiased intermediate edge shades at scale={scale}, got {edge_blended_pixels}"
+        );
+
+        // Adaptive downsamples 320x240 progressive to 1x, and matches Box bit-for-bit.
+        vk.set_render_config(RenderConfig {
+            scale,
+            downsample: DisplayDownsample::Adaptive,
+            ..RenderConfig::default()
+        });
+        assert_eq!(vk.output_resolution(), (320, 240));
+        let mut adaptive_240p = Vec::new();
+        assert_eq!(vk.present_rgba(&mut adaptive_240p), (320, 240));
+        assert_eq!(adaptive_240p, ssaa_rgba);
+
+        // Adaptive + FXAA runs cleanly at 1x dimensions.
+        vk.set_render_config(RenderConfig {
+            scale,
+            fxaa: true,
+            downsample: DisplayDownsample::Adaptive,
+            ..RenderConfig::default()
+        });
+        let mut adaptive_fxaa = Vec::new();
+        assert_eq!(vk.present_rgba(&mut adaptive_fxaa), (320, 240));
+    }
+
+    // Switch to 640x480 interlaced (GP1 08h: hres=640 (3), vres=480 (bit 2), interlace (bit 5)).
+    vk.write_gp1(0x0800_0027);
+    vk.set_render_config(RenderConfig {
+        scale: 2,
+        downsample: DisplayDownsample::Adaptive,
+        ..RenderConfig::default()
+    });
+    assert_eq!(vk.output_resolution(), (1280, 960));
+    let mut hi_480i = Vec::new();
+    assert_eq!(vk.present_rgba(&mut hi_480i), (1280, 960));
+
+    // Box mode still downsamples 640x480i to 1x (640x480).
+    vk.set_render_config(RenderConfig {
+        scale: 2,
+        downsample: DisplayDownsample::Box,
+        ..RenderConfig::default()
+    });
+    assert_eq!(vk.output_resolution(), (640, 480));
+    let mut box_480i = Vec::new();
+    assert_eq!(vk.present_rgba(&mut box_480i), (640, 480));
+
+    // 24-bit RGB display (MDEC FMVs) with 2x scale + Box downsampling must match 1x RGB24 bit-exact.
+    vk.write_gp1(0x0800_0011); // 320x240 24-bit RGB
+    vk.set_render_config(RenderConfig::default());
+    let mut rgb24_1x = Vec::new();
+    assert_eq!(vk.present_rgba(&mut rgb24_1x), (320, 240));
+    vk.set_render_config(RenderConfig {
+        scale: 2,
+        downsample: DisplayDownsample::Box,
+        ..RenderConfig::default()
+    });
+    let mut rgb24_box = Vec::new();
+    assert_eq!(vk.present_rgba(&mut rgb24_box), (320, 240));
+    assert_eq!(rgb24_box, rgb24_1x, "24-bit RGB display with Box downsampling must match 1x");
+}
+
+#[test]
+fn vulkan_advanced_texfilters_prevent_atlas_bleed_and_preserve_2d_rects() {
+    let Some((_sw, mut vk)) = open_pair() else { return };
+
+    // Upload a 32x32 15bpp texture atlas at VRAM (512, 0):
+    // - Background: bright magenta (R=31, G=0, B=31)
+    // - [8..16, 8..16]: pure green sprite (R=0, G=31, B=0)
+    // - [16..24, 8..16]: left half red (R=31), right half blue (B=31) for seam filtering check
+    let magenta: u16 = 31 | (31 << 10);
+    let green: u16 = 31 << 5;
+    let red: u16 = 31;
+    let blue: u16 = 31 << 10;
+
+    let mut atlas = [magenta; 32 * 32];
+    for v in 8..16 {
+        for u in 8..16 {
+            atlas[v * 32 + u] = green;
+        }
+        for u in 16..20 {
+            atlas[v * 32 + u] = red;
+        }
+        for u in 20..24 {
+            atlas[v * 32 + u] = blue;
+        }
+    }
+    vk.write_gp0(0xE600_0000);
+    vk.write_gp0(0xA000_0000);
+    vk.write_gp0(512);
+    vk.write_gp0((32 << 16) | 32);
+    for pair in atlas.as_chunks::<2>().0 {
+        vk.write_gp0(u32::from(pair[0]) | (u32::from(pair[1]) << 16));
+    }
+
+    // Configure 320x240 display at (0, 0) and draw area (0..319, 0..239).
+    vk.write_gp1(0x0300_0000);
+    vk.write_gp1(0x0800_0001);
+    vk.write_gp1(0x0500_0000);
+    vk.write_gp0(0xE300_0000);
+    vk.write_gp0(0xE400_0000 | (239 << 10) | 319);
+    vk.write_gp0(0xE500_0000);
+
+    // 15bpp texture page at (512, 0).
+    let tpage_15bpp = 8u32 | (2u32 << 7);
+    vk.write_gp0(0xE100_0000 | tpage_15bpp);
+    vk.write_gp0(0xE200_0000);
+
+    let draw_scene = |gpu: &mut Gpu, filter: TexFilter| -> Vec<u8> {
+        gpu.set_render_config(RenderConfig { scale: 4, filter, ..RenderConfig::default() });
+        // Clear screen to black.
+        gpu.write_gp0(0x0200_0000);
+        gpu.write_gp0(0);
+        gpu.write_gp0((240 << 16) | 320);
+
+        // Rect 1: 8x8 pure green sprite (u=8..15, v=8..15) drawn raw at (16, 16) -> 4x pixels (64..96, 64..96).
+        gpu.write_gp0(0x6500_0000); // Textured raw variable-size rect
+        gpu.write_gp0((16 << 16) | 16);
+        gpu.write_gp0((8 << 8) | 8);
+        gpu.write_gp0((8 << 16) | 8);
+
+        // Rect 2: 8x8 red/blue split sprite (u=16..23, v=8..15) drawn raw at (40, 16) -> 4x (160..192, 64..96).
+        gpu.write_gp0(0x6500_0000);
+        gpu.write_gp0((16 << 16) | 40);
+        gpu.write_gp0((8 << 8) | 16);
+        gpu.write_gp0((8 << 16) | 8);
+
+        // Triangle: raw textured triangle over red/blue split (u=16..23, v=8..15) at (80..112, 16..48).
+        gpu.write_gp0(0x2500_0000); // Textured raw triangle
+        gpu.write_gp0((16 << 16) | 80);
+        gpu.write_gp0((8 << 8) | 16);
+        gpu.write_gp0((16 << 16) | 112);
+        gpu.write_gp0((tpage_15bpp << 16) | (8 << 8) | 23);
+        gpu.write_gp0((48 << 16) | 80);
+        gpu.write_gp0((15 << 8) | 16);
+
+        let mut rgba = Vec::new();
+        let (w, h) = gpu.present_rgba(&mut rgba);
+        assert_eq!((w, h), (320 * 4, 240 * 4));
+        rgba
+    };
+
+    let w = 320 * 4;
+    let px = |buf: &[u8], x: usize, y: usize| -> [u8; 3] {
+        let idx = (y * w + x) * 4;
+        [buf[idx], buf[idx + 1], buf[idx + 2]]
+    };
+
+    // Base Bilinear bleeds magenta into top-left edge (64, 64) of the green atlas sprite.
+    let img_bi = draw_scene(&mut vk, TexFilter::Bilinear);
+    assert!(px(&img_bi, 64, 64)[0] > 0, "unclamped bilinear should bleed magenta at atlas border");
+
+    // BilinearNoEdgeBleed stays 100% pure green across the entire 32x32 upscaled sprite.
+    let img_no_bleed = draw_scene(&mut vk, TexFilter::BilinearNoEdgeBleed);
+    for y in 64..96 {
+        for x in 64..96 {
+            assert_eq!(
+                px(&img_no_bleed, x, y),
+                [0, 255, 0],
+                "BilinearNoEdgeBleed leaked adjacent atlas color at ({x}, {y})"
+            );
+        }
+    }
+
+    // Bilinear3dOnly keeps the 2D rect crisp nearest (only pure red or pure blue, zero purple)
+    // while filtering the 3D triangle across the red/blue transition.
+    let img_3d = draw_scene(&mut vk, TexFilter::Bilinear3dOnly);
+    for x in 160..192 {
+        let c = px(&img_3d, x, 80);
+        assert!(
+            c == [255, 0, 0] || c == [0, 0, 255],
+            "Bilinear3dOnly must keep PRIM_RECT nearest, got {c:?} at x={x}"
+        );
+    }
+    let tri_has_blend = (320..448).any(|x| {
+        let c = px(&img_3d, x, 68);
+        c[0] > 16 && c[2] > 16
+    });
+    assert!(tri_has_blend, "Bilinear3dOnly must bilinearly filter 3D triangles");
+
+    // ThreePoint, Xbr, and Jinc2 all preserve the solid green sprite with zero atlas bleed.
+    for filter in [TexFilter::ThreePoint, TexFilter::Xbr, TexFilter::Jinc2] {
+        let img = draw_scene(&mut vk, filter);
+        for y in 64..96 {
+            for x in 64..96 {
+                assert_eq!(
+                    px(&img, x, y),
+                    [0, 255, 0],
+                    "{filter:?} leaked adjacent atlas color at ({x}, {y})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn vulkan_color_precision_modes_dither_truecolor_and_readback_work() {
+    let Some((_sw, mut vk)) = open_pair() else { return };
+
+    // Enable 320x240 15-bit display at (0,0), full draw area, DTD = 1.
+    vk.write_gp1(0x0300_0000);
+    vk.write_gp1(0x0800_0001);
+    vk.write_gp1(0x0500_0000);
+    vk.write_gp0(0xE300_0000);
+    vk.write_gp0(0xE400_0000 | (239 << 10) | 319);
+    vk.write_gp0(0xE500_0000);
+    vk.write_gp0(0xE100_0200);
+
+    // 1. NoDither15Bit removes 4x4 Bayer dither pattern at both 1x and 2x.
+    let dither_quad = [
+        0x387F_7F7Fu32,
+        (10 << 16) | 10,
+        0x007F_7F7F,
+        (10 << 16) | 42,
+        0x007F_7F7F,
+        (42 << 16) | 10,
+        0x007F_7F7F,
+        (42 << 16) | 42,
+    ];
+    let mut rgba = Vec::new();
+    for scale in [1u32, 2u32] {
+        vk.set_render_config(RenderConfig {
+            scale,
+            color_precision: ColorPrecision::NoDither15Bit,
+            ..RenderConfig::default()
+        });
+        for &w in &dither_quad {
+            vk.write_gp0(w);
+        }
+        let (w, _h) = vk.present_rgba(&mut rgba);
+        let s = scale as usize;
+        let mut distinct = std::collections::BTreeSet::new();
+        for y in (12 * s)..(28 * s) {
+            for x in (12 * s)..(28 * s) {
+                distinct.insert(rgba[(y * w + x) * 4]);
+            }
+        }
+        assert_eq!(distinct.len(), 1, "NoDither15Bit must remove Bayer dither at scale={scale}");
+    }
+
+    // 2. Native15Bit vs ScaledDither at 2x: Native15Bit dithers in 2x2 blocks, ScaledDither per-subpixel.
+    vk.set_render_config(RenderConfig {
+        scale: 2,
+        color_precision: ColorPrecision::Native15Bit,
+        ..RenderConfig::default()
+    });
+    for &w in &dither_quad {
+        vk.write_gp0(w);
+    }
+    let (w2, _h2) = vk.present_rgba(&mut rgba);
+    let mut block_matches_native = 0usize;
+    let mut block_total = 0usize;
+    for y in (12..28).map(|v| v * 2) {
+        for x in (12..28).map(|v| v * 2) {
+            let p00 = rgba[(y * w2 + x) * 4];
+            let p10 = rgba[(y * w2 + x + 1) * 4];
+            let p01 = rgba[((y + 1) * w2 + x) * 4];
+            let p11 = rgba[((y + 1) * w2 + x + 1) * 4];
+            if p00 == p10 && p00 == p01 && p00 == p11 {
+                block_matches_native += 1;
+            }
+            block_total += 1;
+        }
+    }
+    assert_eq!(
+        block_matches_native, block_total,
+        "Native15Bit at 2x must keep uniform 2x2 dither blocks"
+    );
+
+    vk.set_render_config(RenderConfig {
+        scale: 2,
+        color_precision: ColorPrecision::ScaledDither,
+        ..RenderConfig::default()
+    });
+    for &w in &dither_quad {
+        vk.write_gp0(w);
+    }
+    vk.present_rgba(&mut rgba);
+    let mut block_diffs_scaled = 0usize;
+    for y in (12..28).map(|v| v * 2) {
+        for x in (12..28).map(|v| v * 2) {
+            let p00 = rgba[(y * w2 + x) * 4];
+            let p10 = rgba[(y * w2 + x + 1) * 4];
+            let p01 = rgba[((y + 1) * w2 + x) * 4];
+            let p11 = rgba[((y + 1) * w2 + x + 1) * 4];
+            if !(p00 == p10 && p00 == p01 && p00 == p11) {
+                block_diffs_scaled += 1;
+            }
+        }
+    }
+    assert!(block_diffs_scaled > 0, "ScaledDither at 2x must dither at upscaled coordinates");
+
+    // 3. TrueColor24Bit at scale=1 and scale=2: smooth 8-bit gradient, 24-bit blend, 15-bit readback.
+    let grad_quad = [
+        0x3800_0000u32,
+        (10 << 16) | 10,
+        0x0000_00FF,
+        (10 << 16) | 266,
+        0x0000_0000,
+        (40 << 16) | 10,
+        0x0000_00FF,
+        (40 << 16) | 266,
+    ];
+    for scale in [1u32, 2u32] {
+        vk.set_render_config(RenderConfig {
+            scale,
+            color_precision: ColorPrecision::TrueColor24Bit,
+            ..RenderConfig::default()
+        });
+        for &w in &grad_quad {
+            vk.write_gp0(w);
+        }
+        // 24-bit semi-transparency blend: bg (100, 140, 200) + mode 0 fg (50, 20, 40) -> (75, 80, 120).
+        vk.write_gp0(0xE100_0000);
+        vk.write_gp0(0x60C8_8C64);
+        vk.write_gp0((80 << 16) | 20);
+        vk.write_gp0((16 << 16) | 16);
+        vk.write_gp0(0x6228_1432);
+        vk.write_gp0((80 << 16) | 20);
+        vk.write_gp0((16 << 16) | 16);
+
+        let (w, h) = vk.present_rgba(&mut rgba);
+        let s = scale as usize;
+        assert_eq!((w, h), (320 * s, 240 * s));
+
+        let mut distinct_r = std::collections::BTreeSet::new();
+        for x in (10 * s)..(266 * s) {
+            distinct_r.insert(rgba[((20 * s) * w + x) * 4]);
+        }
+        assert!(
+            distinct_r.len() > 200,
+            "Vulkan TrueColor24Bit scale={scale} expected >200 gradient levels, got {}",
+            distinct_r.len()
+        );
+
+        let blend_off = ((84 * s) * w + (24 * s)) * 4;
+        assert_eq!(
+            &rgba[blend_off..blend_off + 4],
+            &[75, 80, 120, 255],
+            "Vulkan TrueColor24Bit scale={scale} expected exact 24-bit semi-trans average"
+        );
+
+        // Downsample / GP0(C0h) readback produces canonical 15-bit RGB555.
+        let expected_15 = ((75u16 >> 3) | ((80u16 >> 3) << 5) | ((120u16 >> 3) << 10)) as u32;
+        vk.write_gp0(0xC000_0000);
+        vk.write_gp0((84 << 16) | 24);
+        vk.write_gp0((1 << 16) | 2);
+        assert_eq!(
+            vk.read_gpuread(),
+            expected_15 | (expected_15 << 16),
+            "Vulkan TrueColor24Bit scale={scale} readback mismatch"
+        );
+    }
+
+    // Return to Native15Bit 1x cleanly.
+    vk.set_render_config(RenderConfig::default());
+    assert_eq!(vk.output_resolution(), (320, 240));
+}
+
+#[test]
+fn vulkan_2x_pgxp_subpixel_perspective_and_depth_buffer_work() {
+    let Some((_sw, mut vk)) = open_pair() else { return };
+
+    // Display: 320x240 15-bit at (0, 0), draw area 0..319 x 0..239.
+    vk.write_gp1(0x0300_0000);
+    vk.write_gp1(0x0800_0001);
+    vk.write_gp1(0x0500_0000);
+    vk.write_gp0(0xE300_0000);
+    vk.write_gp0(0xE400_0000 | (239 << 10) | 319);
+    vk.write_gp0(0xE500_0000);
+
+    // 1. Sub-pixel float geometry at 2x scale: shift a white triangle's left edge to x = 20.5
+    //    (so x_hi = 40 is background and x_hi = 41 is lit).
+    vk.set_render_config(RenderConfig {
+        scale: 2,
+        pgxp_perspective: true,
+        pgxp_depth_buffer: true,
+        ..RenderConfig::default()
+    });
+    // QuickFill clear to black (also clears depth_hi).
+    vk.write_gp0(0x0200_0000);
+    vk.write_gp0(0);
+    vk.write_gp0((240 << 16) | 320);
+
+    let p0 = PgxpVert { x: 20.5, y: 20.5, z: 50.0, valid: true };
+    let p1 = PgxpVert { x: 40.5, y: 20.5, z: 50.0, valid: true };
+    let p2 = PgxpVert { x: 20.5, y: 40.5, z: 50.0, valid: true };
+    vk.write_gp0_pgxp(0x20FF_FFFF, None);
+    vk.write_gp0_pgxp((20 << 16) | 20, Some(p0));
+    vk.write_gp0_pgxp((20 << 16) | 40, Some(p1));
+    vk.write_gp0_pgxp((40 << 16) | 20, Some(p2));
+
+    let mut rgba = Vec::new();
+    let (w, h) = vk.present_rgba(&mut rgba);
+    assert_eq!((w, h), (640, 480));
+    let px_at = |buf: &[u8], hx: usize, hy: usize| -> (u8, u8, u8) {
+        let i = (hy * w + hx) * 4;
+        (buf[i], buf[i + 1], buf[i + 2])
+    };
+    assert_eq!(px_at(&rgba, 40, 42), (0, 0, 0), "x_hi=40 lies left of sub-pixel edge 20.5");
+    assert_eq!(px_at(&rgba, 41, 42), (255, 255, 255), "x_hi=41 lies on/right of edge 20.5");
+
+    // 2. Perspective-correct vs affine Gouraud interpolation:
+    //    Left edge (x=20) is bright red at z=10.0; right edge (x=120) is bright blue at z=100.0.
+    //    At screen midpoint (x=70 -> x_hi=140), affine gives ~50% red / 50% blue, whereas
+    //    1/z perspective-correct gives weight_near = (0.5/10)/(0.5/10 + 0.5/100) = 10/11 (~91% red).
+    let draw_persp_tri = |gpu: &mut Gpu, persp: bool| -> (u8, u8, u8) {
+        gpu.set_render_config(RenderConfig {
+            scale: 2,
+            pgxp_perspective: persp,
+            pgxp_depth_buffer: false,
+            ..RenderConfig::default()
+        });
+        gpu.write_gp0(0x0200_0000);
+        gpu.write_gp0(0);
+        gpu.write_gp0((240 << 16) | 320);
+
+        let q0 = PgxpVert { x: 20.0, y: 20.0, z: 10.0, valid: true };
+        let q1 = PgxpVert { x: 120.0, y: 20.0, z: 100.0, valid: true };
+        let q2 = PgxpVert { x: 20.0, y: 60.0, z: 10.0, valid: true };
+        let q3 = PgxpVert { x: 120.0, y: 60.0, z: 100.0, valid: true };
+        gpu.write_gp0_pgxp(0x3800_00FF, None); // v0: red
+        gpu.write_gp0_pgxp((20 << 16) | 20, Some(q0));
+        gpu.write_gp0_pgxp(0x00FF_0000, None); // v1: blue
+        gpu.write_gp0_pgxp((20 << 16) | 120, Some(q1));
+        gpu.write_gp0_pgxp(0x0000_00FF, None); // v2: red
+        gpu.write_gp0_pgxp((60 << 16) | 20, Some(q2));
+        gpu.write_gp0_pgxp(0x00FF_0000, None); // v3: blue
+        gpu.write_gp0_pgxp((60 << 16) | 120, Some(q3));
+
+        let mut buf = Vec::new();
+        let (bw, _) = gpu.present_rgba(&mut buf);
+        let i = (80 * bw + 140) * 4;
+        (buf[i], buf[i + 1], buf[i + 2])
+    };
+    let affine_mid = draw_persp_tri(&mut vk, false);
+    let persp_mid = draw_persp_tri(&mut vk, true);
+    assert!(
+        persp_mid.0 > affine_mid.0 + 60 && persp_mid.2 + 60 < affine_mid.2,
+        "perspective-correct midpoint {persp_mid:?} must strongly favor nearer red vertex vs affine {affine_mid:?}"
+    );
+
+    // 3. PGXP depth buffer: near green triangle (z=20) drawn FIRST must beat far red triangle
+    //    (z=100) drawn SECOND; then QuickFill clears depth_hi so a far red triangle draws cleanly.
+    vk.set_render_config(RenderConfig {
+        scale: 2,
+        pgxp_perspective: true,
+        pgxp_depth_buffer: true,
+        ..RenderConfig::default()
+    });
+    vk.write_gp0(0x0200_0000);
+    vk.write_gp0(0);
+    vk.write_gp0((240 << 16) | 320);
+
+    // Near green triangle at z = 20.0
+    vk.write_gp0_pgxp(0x2000_FF00, None);
+    vk.write_gp0_pgxp((20 << 16) | 20, Some(PgxpVert { x: 20.0, y: 20.0, z: 20.0, valid: true }));
+    vk.write_gp0_pgxp((20 << 16) | 80, Some(PgxpVert { x: 80.0, y: 20.0, z: 20.0, valid: true }));
+    vk.write_gp0_pgxp((80 << 16) | 20, Some(PgxpVert { x: 20.0, y: 80.0, z: 20.0, valid: true }));
+
+    // Far red triangle at z = 100.0 drawn AFTER near green triangle
+    vk.write_gp0_pgxp(0x2000_00FF, None);
+    vk.write_gp0_pgxp((20 << 16) | 20, Some(PgxpVert { x: 20.0, y: 20.0, z: 100.0, valid: true }));
+    vk.write_gp0_pgxp((20 << 16) | 80, Some(PgxpVert { x: 80.0, y: 20.0, z: 100.0, valid: true }));
+    vk.write_gp0_pgxp((80 << 16) | 20, Some(PgxpVert { x: 20.0, y: 80.0, z: 100.0, valid: true }));
+
+    let _ = vk.present_rgba(&mut rgba);
+    assert_eq!(
+        px_at(&rgba, 60, 60),
+        (0, 255, 0),
+        "near green triangle (z=20) must win depth test against later far red triangle (z=100)"
+    );
+
+    // QuickFill clear + draw far red triangle -> depth buffer was cleared so red wins.
+    vk.write_gp0(0x0200_0000);
+    vk.write_gp0(0);
+    vk.write_gp0((240 << 16) | 320);
+    vk.write_gp0_pgxp(0x2000_00FF, None);
+    vk.write_gp0_pgxp((20 << 16) | 20, Some(PgxpVert { x: 20.0, y: 20.0, z: 100.0, valid: true }));
+    vk.write_gp0_pgxp((20 << 16) | 80, Some(PgxpVert { x: 80.0, y: 20.0, z: 100.0, valid: true }));
+    vk.write_gp0_pgxp((80 << 16) | 20, Some(PgxpVert { x: 20.0, y: 80.0, z: 100.0, valid: true }));
+
+    let _ = vk.present_rgba(&mut rgba);
+    assert_eq!(
+        px_at(&rgba, 60, 60),
+        (255, 0, 0),
+        "QuickFill must clear depth buffer so subsequent far red triangle renders"
+    );
+}
+
+#[test]
+fn vulkan_4x_uv_sampling_prevents_right_edge_seams_and_bilinear_black_fringes() {
+    let Some((_sw, mut vk)) = open_pair() else { return };
+
+    // Upload a 32x32 15bpp texture at VRAM (512, 0):
+    // - [0..15, 0..15]: bright orange (R=31, G=15, B=0)
+    // - u=15, v=15, and everything outside: transparent 0x0000 (mirrors PS1 2D banner quads
+    //   where u_max is unused/transparent on 1x hardware, such as Crash Bandicoot HUD text).
+    let orange: u16 = 31 | (15 << 5);
+    let mut tex = [0u16; 32 * 32];
+    for v in 0..15 {
+        for u in 0..15 {
+            tex[v * 32 + u] = orange;
+        }
+    }
+    vk.write_gp0(0xE600_0000);
+    vk.write_gp0(0xA000_0000);
+    vk.write_gp0(512);
+    vk.write_gp0((32 << 16) | 32);
+    for pair in tex.as_chunks::<2>().0 {
+        vk.write_gp0(u32::from(pair[0]) | (u32::from(pair[1]) << 16));
+    }
+
+    // 320x240 display at (0, 0), draw area 0..319 x 0..239.
+    vk.write_gp1(0x0300_0000);
+    vk.write_gp1(0x0800_0001);
+    vk.write_gp1(0x0500_0000);
+    vk.write_gp0(0xE300_0000);
+    vk.write_gp0(0xE400_0000 | (239 << 10) | 319);
+    vk.write_gp0(0xE500_0000);
+    let tpage_15bpp = 8u32 | (2u32 << 7);
+    vk.write_gp0(0xE100_0000 | tpage_15bpp);
+    vk.write_gp0(0xE200_0000);
+
+    let check_quad = |gpu: &mut Gpu, filter: TexFilter, use_pgxp: bool| {
+        gpu.set_render_config(RenderConfig {
+            scale: 4,
+            filter,
+            pgxp_perspective: use_pgxp,
+            ..RenderConfig::default()
+        });
+        // Clear to bright blue so any transparent seam or opaque-black fringe stands out.
+        gpu.write_gp0(0x02FF_0000);
+        gpu.write_gp0(0);
+        gpu.write_gp0((240 << 16) | 320);
+
+        // Draw a 16x16 textured raw quad at (16..32, 16..32) with UV [0..15, 0..15].
+        // On 1x PS1, x=16..31 maps to u=0..14 (u=15 is never sampled); at 4x, all 64x64
+        // subpixels must stay solid orange with zero transparent seam and zero black fringe.
+        let p0 = use_pgxp.then_some(PgxpVert { x: 16.0, y: 16.0, z: 288.0, valid: true });
+        let p1 = use_pgxp.then_some(PgxpVert { x: 32.0, y: 16.0, z: 288.0, valid: true });
+        let p2 = use_pgxp.then_some(PgxpVert { x: 16.0, y: 32.0, z: 288.0, valid: true });
+        let p3 = use_pgxp.then_some(PgxpVert { x: 32.0, y: 32.0, z: 288.0, valid: true });
+        gpu.write_gp0_pgxp(0x2D00_0000, None);
+        gpu.write_gp0_pgxp((16 << 16) | 16, p0);
+        gpu.write_gp0_pgxp(0, None);
+        gpu.write_gp0_pgxp((16 << 16) | 32, p1);
+        gpu.write_gp0_pgxp((tpage_15bpp << 16) | 15, None);
+        gpu.write_gp0_pgxp((32 << 16) | 16, p2);
+        gpu.write_gp0_pgxp(15 << 8, None);
+        gpu.write_gp0_pgxp((32 << 16) | 32, p3);
+        gpu.write_gp0_pgxp((15 << 8) | 15, None);
+
+        let mut rgba = Vec::new();
+        let (w, _) = gpu.present_rgba(&mut rgba);
+        for y in 64..128 {
+            for x in 64..128 {
+                let i = (y * w + x) * 4;
+                let (r, g, b) = (rgba[i], rgba[i + 1], rgba[i + 2]);
+                assert!(
+                    r > 200 && g > 90 && b < 16,
+                    "expected solid orange across 4x quad (filter={filter:?}, pgxp={use_pgxp}) at ({x}, {y}), got ({r}, {g}, {b})"
+                );
+            }
+        }
+    };
+
+    for filter in
+        [TexFilter::Nearest, TexFilter::Bilinear, TexFilter::BilinearNoEdgeBleed, TexFilter::Jinc2]
+    {
+        check_quad(&mut vk, filter, false);
+        check_quad(&mut vk, filter, true);
+    }
+
+    // Also verify opaque adjacent-tile bleed prevention at an exclusive u_max/v_max split
+    // (mirrors 320px logos split into two 160px quads where u_max holds an opaque white border).
+    let white: u16 = 0x7FFF;
+    let mut split_tex = [white; 32 * 32];
+    for v in 0..16 {
+        for u in 0..16 {
+            split_tex[v * 32 + u] = orange;
+        }
+    }
+    vk.write_gp0(0xA000_0000);
+    vk.write_gp0(512);
+    vk.write_gp0((32 << 16) | 32);
+    for pair in split_tex.as_chunks::<2>().0 {
+        vk.write_gp0(u32::from(pair[0]) | (u32::from(pair[1]) << 16));
+    }
+
+    for filter in
+        [TexFilter::BilinearNoEdgeBleed, TexFilter::ThreePoint, TexFilter::Xbr, TexFilter::Jinc2]
+    {
+        for use_pgxp in [false, true] {
+            vk.set_render_config(RenderConfig {
+                scale: 4,
+                filter,
+                pgxp_perspective: use_pgxp,
+                ..RenderConfig::default()
+            });
+            vk.write_gp0(0x0200_0000);
+            vk.write_gp0(0);
+            vk.write_gp0((240 << 16) | 320);
+
+            let p0 = use_pgxp.then_some(PgxpVert { x: 16.0, y: 16.0, z: 288.0, valid: true });
+            let p1 = use_pgxp.then_some(PgxpVert { x: 32.0, y: 16.0, z: 288.0, valid: true });
+            let p2 = use_pgxp.then_some(PgxpVert { x: 16.0, y: 32.0, z: 288.0, valid: true });
+            let p3 = use_pgxp.then_some(PgxpVert { x: 32.0, y: 32.0, z: 288.0, valid: true });
+            vk.write_gp0_pgxp(0x2D00_0000, None);
+            vk.write_gp0_pgxp((16 << 16) | 16, p0);
+            vk.write_gp0_pgxp(0, None);
+            vk.write_gp0_pgxp((16 << 16) | 32, p1);
+            vk.write_gp0_pgxp((tpage_15bpp << 16) | 16, None);
+            vk.write_gp0_pgxp((32 << 16) | 16, p2);
+            vk.write_gp0_pgxp(16 << 8, None);
+            vk.write_gp0_pgxp((32 << 16) | 32, p3);
+            vk.write_gp0_pgxp((16 << 8) | 16, None);
+
+            let mut rgba = Vec::new();
+            let (w, _) = vk.present_rgba(&mut rgba);
+            for y in 64..128 {
+                for x in 64..128 {
+                    let i = (y * w + x) * 4;
+                    let (r, g, b) = (rgba[i], rgba[i + 1], rgba[i + 2]);
+                    assert!(
+                        r > 200 && g > 90 && b < 8,
+                        "opaque u_max/v_max border bled white into 4x quad (filter={filter:?}, pgxp={use_pgxp}) at ({x}, {y}): ({r}, {g}, {b})"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -47,7 +47,7 @@ that every emuforge core has, and emulates the PlayStation's hardware. **State**
 | The discs' subchannel Q data, and the `.sbi` files that carry it for some discs | done (shared in `forge-disc`: `.sbi` sidecars for `.chd`/`.cue`/`.zip`, bundled `.sbi` inside `.zip`, and embedded CHD `SUBTYPE:RW` / `RW_RAW` subchannels) |
 | Each region: NTSC-U, NTSC-J and PAL, found from the disc (60 Hz and 50 Hz) | done |
 | Our own BIOS (`ps1-bios`), with our own font: no console BIOS file is ever needed | done ([how](hw/bios.md)) |
-| Deinterlacing of the 480i modes: bob (the default) or weave | planned |
+| Deinterlacing of the 480i modes: bob, weave, motion-adaptive, and force progressive | done (`extras/ps1-deinterlace`) |
 | The expansion port, serial link and Pocketstation | not for the first release; to be surveyed |
 | Arcade boards built on the PlayStation | not for this console: they are other machines |
 | How a game is identified (for the lab): the serial in `SYSTEM.CNF` (in the form `SLUS-00594`; the final format is fixed with the database), and the SHA-1 of the boot program where there is none | done (lab hash of disc boot metadata / EXE); serial alignment fixed when the compatibility database is made |
@@ -62,12 +62,17 @@ by default, and must have no measurable cost while it is off** (the speed standa
 
 | Extra | Crate | Standalone | libretro | WebAssembly | State |
 |---|---|---|---|---|---|
-| PGXP: geometry precision and perspective-correct textures | `extras/ps1-pgxp` | yes | yes | yes, where the renderer allows | default-built, off by default. Needs a plug point on the GTE's output, which the core has and which costs nothing when unused. *Planned* |
-| True color: shading without the 15-bit quantization and dithering | `extras/ps1-truecolor` | yes | yes | yes | default-built, off by default. The core always draws the console's own 15 bits with its dithering. *Planned* |
+| PGXP: geometry precision, perspective-correct textures/color, culling correction, vertex cache, and optional depth buffer | `extras/ps1-pgxp` | yes | yes | yes (GTE/RAM tracking) | default-built, off by default. Zero-cost hooks on GTE, CPU/bus, DMA2, JIT, and `ps1-gpu-vk`. Depth buffer is experimental (off by default; breaks games such as Crash Bandicoot that place skyboxes at closer fake Z than level geometry). *Done* |
+| True color: 24-bit shading/blending and scaled/disabled dithering | `extras/ps1-truecolor` | yes | yes | yes | default-built, off by default. Works on both `ps1-gpu-vk` and CPU software (`ps1-gpu`). *Done* |
+| FMV chroma smoothing (MDEC bilinear 4:2:0 chroma upsampling) | `extras/ps1-mdec-chroma` | yes | yes | yes | default-built, off by default. Zero-cost `YuvToRgbHook` on `ps1-mdec`. *Done* |
+| 480i deinterlacing (Bob, Weave, Motion-Adaptive) and Force Progressive | `extras/ps1-deinterlace` | yes | yes | yes | default-built, off by default. Preserves zero-copy Vulkan fast path for 240p and Force Progressive. *Done* |
+| 8 MiB Main RAM expansion | `extras/ps1-ram8m` | yes | yes | yes | default-built, off by default (`at_reset`). Supported across bus, DMA, BIOS, JIT, and `PS10` v3 savestates. *Done* |
+| Sprite-safe and advanced texture filtering (Bilinear No Edge Bleed, Bilinear 3D Only, 3-Point, xBR, JINC2) | `extras/ps1-texfilter` | yes | yes | yes (reference crate; GPU filter on native) | default-built, off by default. Zero-extra-byte UV clamp bounds on `ps1-gpu-vk`. *Done* |
+| Supersampling / downsampling (Box 1x SSAA and Adaptive) | `extras/ps1-downsample` | yes | yes | yes (reference crate; GPU pass on native) | default-built, off by default. Compute-shader RGB8 box SSAA on `ps1-gpu-vk` (including 24-bit True Color). *Done* |
 | Overscan cropping | `forge-extra-overscan`, from forge | yes | yes | yes | default-built, off by default. *Done* (standalone and libretro) |
 | NTSC composite filter | `forge-extra-ntsc`, from forge | yes | skipped: RetroArch has shaders | yes | default-built, off by default. *Done* (standalone) |
-| CPU and GTE speed multiplier | `forge-extra-speed`, from forge | yes | yes | yes | default-built, off by default. *Planned* |
 | Autofire | `forge-extra-autofire`, from forge | yes | skipped: RetroArch has it | yes | default-built, off by default. *Done* (standalone) |
+| CPU and GTE speed multiplier | `forge-extra-speed`, from forge | yes | yes | yes | **deferred.** CPU timing interactions need careful tuning first |
 | Widescreen for 3D | not made | | | | **deferred.** The console has no such mode, and a stretched projection breaks 2D and pre-rendered scenes |
 | HD texture replacement | not made | | | | **deferred.** It would plug into a texture hook, and is never in the core |
 

@@ -20,5 +20,5 @@ crate-type = ["cdylib"]
 forge-c.workspace = true
 forge-disc.workspace = true
 forge-libretro.workspace = true
-ps1emu = { path = "../ps1emu", default-features = false, features = ["autofire", "overscan", "ntsc"] }
+ps1emu = { path = "../ps1emu", default-features = false, features = ["autofire", "overscan", "ntsc", "downsample", "mdec_chroma", "deinterlace", "texfilter", "truecolor", "ram8m", "pgxp"] }
 ps1emu-core = { path = "../../crates/ps1emu-core" }

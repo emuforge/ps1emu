@@ -1,0 +1,79 @@
+//! Pluggable Precision Geometry Transform Pipeline (PGXP) bus hook trait.
+//!
+//! Keeps `crates/ps1emu-core` pure and free of PGXP implementation logic while allowing
+//! the optional `extras/ps1-pgxp` crate to observe GTE projection, RAM/scratchpad vertex
+//! transfers, DMA2/GP0 packets, and optional CPU register moves with zero overhead when
+//! detached (`None`).
+
+use ps1_gpu::PgxpVert;
+use ps1_gte::GtePrecisionHook;
+
+/// Bus-level PGXP hook attached to [`crate::System`] as `Option<Box<dyn PgxpBusHook>>`.
+///
+/// When `None` (the default), all CPU, JIT, GTE, bus, and GPU hot paths run completely
+/// untouched.
+pub trait PgxpBusHook: GtePrecisionHook + Send {
+    /// Returns `true` when CPU GPR shadow tracking (`Memory + CPU` mode) is active.
+    fn needs_cpu_tracking(&self) -> bool;
+
+    /// Clear all transient shadow memory, register shadows, and caches (on reset or load state).
+    fn reset(&mut self);
+
+    /// Called once per completed video frame (for example, to clear per-frame vertex caches).
+    fn on_frame_end(&mut self) {}
+
+    /// Invalidate the 32-bit shadow word containing Main RAM byte offset `ram_offset`.
+    fn invalidate_ram_word(&mut self, ram_offset: usize);
+
+    /// Invalidate all 32-bit shadow words overlapping Main RAM range `[start..start + len]`.
+    fn invalidate_ram_range(&mut self, start: usize, len: usize);
+
+    /// Invalidate the 32-bit shadow word containing Scratchpad byte offset `sp_offset`.
+    fn invalidate_scratchpad_word(&mut self, sp_offset: usize);
+
+    /// Notify after `MTC2` wrote `value` to GTE data register `gte_reg` (when CPU tracking is off).
+    fn on_mtc2(&mut self, gte_reg: u8, value: u32);
+
+    /// Notify that `SWC2` stored GTE data register `gte_reg` (`value`) to physical address `phys_addr`.
+    fn on_swc2(&mut self, gte_reg: u8, phys_addr: u32, value: u32);
+
+    /// Notify that `LWC2` loaded `value` from physical address `phys_addr` into GTE data register `gte_reg`.
+    fn on_lwc2(&mut self, gte_reg: u8, phys_addr: u32, value: u32);
+
+    /// Resolve a high-precision vertex for a 32-bit GP0 packet word read from Main RAM
+    /// during DMA2 (`ram_offset` is word-aligned within Main RAM).
+    fn lookup_dma_vertex(&self, ram_offset: usize, word: u32) -> Option<PgxpVert>;
+
+    /// Resolve a high-precision vertex for a direct CPU write to `GP0` (`0x1F80_1810`).
+    fn lookup_direct_gp0(&mut self, word: u32) -> Option<PgxpVert>;
+
+    /// Commit any pending MIPS load-delay shadow to GPR `pending_reg` (`Memory + CPU` mode).
+    fn on_cpu_commit_load_delay(&mut self, pending_reg: u8);
+
+    /// Propagate a verbatim GPR copy `dst <- src` (`ADDU`/`OR`/`MOVE`), committing `pending_reg`
+    /// in exact MIPS pipeline order (`Memory + CPU` mode).
+    fn on_cpu_gpr_move(&mut self, dst: u8, src: u8, val: u32, pending_reg: u8);
+
+    /// Invalidate GPR shadow `dst` after a non-copy ALU write, committing `pending_reg`
+    /// (`Memory + CPU` mode).
+    fn on_cpu_gpr_invalidate(&mut self, dst: u8, pending_reg: u8);
+
+    /// Schedule a load-delay shadow into `dst` from GTE data register `gte_reg` (`MFC2`,
+    /// `Memory + CPU` mode).
+    fn on_cpu_mfc2(&mut self, dst: u8, gte_reg: u8, val: u32, pending_reg: u8);
+
+    /// Copy GPR shadow `src` into GTE data register `gte_reg` (`MTC2`, before load-delay commit,
+    /// `Memory + CPU` mode).
+    fn on_cpu_mtc2(&mut self, src: u8, gte_reg: u8, val: u32);
+
+    /// Schedule a load-delay shadow into `dst` from physical address `phys_addr` (`LW`,
+    /// `Memory + CPU` mode).
+    fn on_cpu_lw(&mut self, dst: u8, phys_addr: u32, val: u32, pending_reg: u8);
+
+    /// Schedule an invalid load-delay shadow into `dst` (`Memory + CPU` mode).
+    fn on_cpu_load_invalidate(&mut self, dst: u8, pending_reg: u8);
+
+    /// Propagate GPR shadow `src` to physical address `phys_addr` (`SW`, before load-delay commit,
+    /// `Memory + CPU` mode).
+    fn on_cpu_sw(&mut self, src: u8, phys_addr: u32, val: u32);
+}

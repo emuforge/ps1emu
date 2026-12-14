@@ -18,9 +18,114 @@ pub enum TexFilter {
     Nearest,
     /// Bilinear 2x2 texel interpolation within the active texture page/window.
     Bilinear,
+    /// Sprite-safe bilinear 2x2 filtering clamped to each primitive's UV bounds,
+    /// respecting transparent (`0x0000`) and STP (`0x8000`) texel boundaries.
+    BilinearNoEdgeBleed,
+    /// Bilinear filtering on 3D triangles while keeping 2D rectangles/sprites
+    /// (`PRIM_RECT`) strictly nearest-neighbor.
+    Bilinear3dOnly,
+    /// N64-style 3-point barycentric texel interpolation with PS1 transparency handling.
+    ThreePoint,
+    /// Edge-directed 2x/4x xBR pixel-art texture upscaler clamped inside texture bounds.
+    Xbr,
+    /// Sharp 4x4 windowed JINC2 (Bessel `J1`) resampling filter with anti-ringing.
+    Jinc2,
 }
 
-/// Runtime rendering configuration for an attached [`GpuBackend`].
+/// High-precision floating-point screen-space vertex provided by an external PGXP extra.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PgxpVert {
+    /// Sub-pixel screen-space X coordinate (drawing offset already applied).
+    pub x: f32,
+    /// Sub-pixel screen-space Y coordinate (drawing offset already applied).
+    pub y: f32,
+    /// Positive view-space Z depth for perspective-correct interpolation and depth testing.
+    pub z: f32,
+    /// `true` when this vertex carries valid high-precision coordinates.
+    pub valid: bool,
+}
+
+impl TexFilter {
+    /// Numeric shader `filter_mode` code (`0` = Nearest, `1` = Bilinear,
+    /// `2` = BilinearNoEdgeBleed, `3` = Bilinear3dOnly, `4` = ThreePoint,
+    /// `5` = Xbr, `6` = Jinc2).
+    #[inline]
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Nearest => 0,
+            Self::Bilinear => 1,
+            Self::BilinearNoEdgeBleed => 2,
+            Self::Bilinear3dOnly => 3,
+            Self::ThreePoint => 4,
+            Self::Xbr => 5,
+            Self::Jinc2 => 6,
+        }
+    }
+
+    /// Construct a [`TexFilter`] from its numeric shader `filter_mode` code,
+    /// falling back to [`TexFilter::Nearest`] for unknown codes.
+    #[inline]
+    pub const fn from_code(code: u32) -> Self {
+        match code {
+            1 => Self::Bilinear,
+            2 => Self::BilinearNoEdgeBleed,
+            3 => Self::Bilinear3dOnly,
+            4 => Self::ThreePoint,
+            5 => Self::Xbr,
+            6 => Self::Jinc2,
+            _ => Self::Nearest,
+        }
+    }
+}
+
+/// Presentation downsampling (SSAA) mode for upscaled hardware rendering (`scale > 1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DisplayDownsample {
+    /// Present at the full internal render scale (`width * scale`, `height * scale`).
+    #[default]
+    Off,
+    /// Always box-average `scale x scale` sub-pixels down to 1x native display resolution.
+    Box,
+    /// Downsample progressive low-res (`<= 320x288`) frames to 1x SSAA while preserving full
+    /// internal scale for interlaced 480i or high-res (`> 320` wide or `> 288` tall) modes.
+    Adaptive,
+}
+
+impl DisplayDownsample {
+    /// Returns `true` when this mode downsamples the active display region to 1x.
+    #[inline]
+    pub const fn active_for(self, info: DisplayInfo, scale: u32) -> bool {
+        if scale <= 1 {
+            return false;
+        }
+        match self {
+            Self::Off => false,
+            Self::Box => true,
+            Self::Adaptive => {
+                let interlace_480i = info.interlace && info.vres_480;
+                !interlace_480i && info.width <= 320 && info.height <= 288
+            }
+        }
+    }
+}
+
+/// Color precision and dithering behavior for rendering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ColorPrecision {
+    /// Exact PlayStation 15-bit `RGB555` with native 1x 4x4 Bayer dithering.
+    #[default]
+    Native15Bit = 0,
+    /// 15-bit `RGB555` with 4x4 Bayer dithering evaluated at internal upscaled coordinates.
+    ScaledDither = 1,
+    /// 15-bit `RGB555` with 4x4 Bayer dithering disabled.
+    NoDither15Bit = 2,
+    /// Full 24-bit `RGB888` Gouraud shading, texture modulation, and 24-bit semi-transparency
+    /// blending without 15-bit quantization or dithering.
+    TrueColor24Bit = 3,
+}
+
+/// Runtime rendering configuration for an attached [`GpuBackend`] or software rasterizer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RenderConfig {
     /// Internal resolution multiplier (`1`, `2`, or `4`).
@@ -31,11 +136,28 @@ pub struct RenderConfig {
     pub anisotropy: u32,
     /// Fast Approximate Anti-Aliasing post-process on the presented display output.
     pub fxaa: bool,
+    /// Presentation downsampling (SSAA) mode applied when `scale > 1`.
+    pub downsample: DisplayDownsample,
+    /// Color precision and dithering control (default: exact native 15-bit + 1x dither).
+    pub color_precision: ColorPrecision,
+    /// Perspective-correct texture UV and Gouraud color interpolation for PGXP triangles.
+    pub pgxp_perspective: bool,
+    /// Optional PGXP Z-buffer depth testing to resolve Z-fighting on overlapping 3D triangles.
+    pub pgxp_depth_buffer: bool,
 }
 
 impl Default for RenderConfig {
     fn default() -> Self {
-        Self { scale: 1, filter: TexFilter::Nearest, anisotropy: 1, fxaa: false }
+        Self {
+            scale: 1,
+            filter: TexFilter::Nearest,
+            anisotropy: 1,
+            fxaa: false,
+            downsample: DisplayDownsample::Off,
+            color_precision: ColorPrecision::Native15Bit,
+            pgxp_perspective: false,
+            pgxp_depth_buffer: false,
+        }
     }
 }
 
@@ -60,6 +182,15 @@ pub struct DisplayInfo {
     pub vres_480: bool,
     /// Active interlace field parity (`false` = even, `true` = odd).
     pub interlace_field: bool,
+}
+
+impl DisplayInfo {
+    /// Returns `true` when 480i interlaced display mode is active (`interlace && vres_480`).
+    #[inline]
+    #[must_use]
+    pub const fn is_interlaced_480i(self) -> bool {
+        self.interlace && self.vres_480
+    }
 }
 
 /// Hardware-accurate GP0 draw or VRAM-copy command forwarded to a [`GpuBackend`].
@@ -102,6 +233,8 @@ pub enum GpuDrawCmd {
         draw_area: [i32; 4],
         /// Texture page, CLUT, depth, blend mode, and texture window parameters.
         tex: TexParams,
+        /// Optional PGXP high-precision vertices (drawing offset already applied).
+        pgxp: Option<[PgxpVert; 3]>,
     },
     /// Line segment (single line or polyline segment).
     Line {
@@ -216,16 +349,23 @@ pub trait GpuBackend: Send {
     /// Flush all pending GPU work and synchronize canonical 1x VRAM back into `vram`.
     fn sync_vram_to_cpu(&mut self, vram: &mut [u16; VRAM_HALFWORD_COUNT]);
 
-    /// Update runtime rendering configuration (scale, filter, anisotropy, FXAA).
+    /// Update runtime rendering configuration (scale, filter, anisotropy, FXAA, downsampling).
     fn set_config(&mut self, config: RenderConfig);
 
     /// Current runtime rendering configuration.
     fn config(&self) -> RenderConfig;
 
-    /// Output display dimensions `(width, height)` in pixels, accounting for internal scale.
+    /// Output display dimensions `(width, height)` in pixels, accounting for internal scale
+    /// and active display downsampling.
     fn output_resolution(&self, info: DisplayInfo) -> (usize, usize) {
-        let s = self.config().scale.max(1) as usize;
-        (info.width * s, info.height * s)
+        let cfg = self.config();
+        let scale = cfg.scale.max(1);
+        if cfg.downsample.active_for(info, scale) {
+            (info.width, info.height)
+        } else {
+            let s = scale as usize;
+            (info.width * s, info.height * s)
+        }
     }
 
     /// Render the active display region into a caller-provided `RGBA8888` slice of length

@@ -1,0 +1,93 @@
+# Releases
+
+Versioned release notes for ps1emu. Live per-game test results are maintained separately in the
+[compatibility database](https://emuforge.org/emulators/ps1emu/compatibility/).
+
+## 0.1.0 - Alpha baseline
+
+First standardized 0.1.0 alpha baseline release of ps1emu. ps1emu is a from-scratch PlayStation
+(PS1) emulator in Rust with its own built-in BIOS, exact 1x software GPU, optional Vulkan 1.1
+compute upscaler, cycle-exact x86-64 Unix JIT, and default-built optional enhancement extras.
+No console BIOS file is required: your own game disc or executable is the only file needed.
+
+### Supported consoles and formats
+
+- **Console:** Sony PlayStation (PS1), NTSC (60 Hz) and PAL (50 Hz), auto-detected from disc
+  license sectors or filename, with stock 2 MiB Main RAM (or optional 8 MiB expanded RAM mode).
+- **Game formats:** `.chd`, `.cue` (with `.bin`), `.zip`, and `.disk1`/`.disk2` disc images, plus
+  standalone PS-X executables (`.exe`).
+- **Controllers and saves:** Digital Pad and DualShock Analog Controller (with rumble) across two
+  ports, plus two 128 KiB per-game PlayStation memory card slots (`bu00:` and `bu10:`).
+
+### Published platforms and packaging
+
+Built and attested by CI (see [Releasing](releasing.md) for exact filenames and verification):
+
+- **Linux (`x86_64` and `aarch64`, glibc 2.28+ and Alpine musl):** standalone `.AppImage` and
+  `.tar.gz`, `ps1emu-lab` tarball, and libretro/`forge-c` core zip.
+- **macOS (`arm64`, Apple silicon, macOS 12+):** `ps1emu.app` zip with bundled
+  `libMoltenVK.dylib` and arm64 libretro/`forge-c` core zip.
+- **iOS (`arm64`):** unsigned/ad-hoc `.ipa` with bundled `MoltenVK.framework` for sideloading
+  and `ps1emu_core.framework` (`forge-c`) zip.
+- **Windows (`x86_64`):** portable `.zip` with static MSVC CRT and standalone libretro/`forge-c`
+  core zip.
+- **Android (`arm64`):** signed `.apk` and libretro/`forge-c` core zip.
+- **WebAssembly (`wasm32`):** zero-import browser bundle (`ps1emu.wasm`, `ps1emu.json`,
+  `emuforge-wasm.mjs`, `emuforge-wasm.d.ts`).
+
+### Implemented hardware and features
+
+- **MIPS R3000A CPU, COP0, GTE, and native JIT (`crates/ps1-r3000`, `ps1-gte`,
+  `ps1-r3000-jit`):** cycle-accurate interpreter passing all 55,000 `SingleStepTests/r3000` cases,
+  full GTE (COP2) passing 1,150/1,150 `ps1-tests/gte/test-all` tests, and a cycle-exact native
+  x86-64 Unix dynamic recompiler verified bit-exact against the interpreter.
+- **Built-in PlayStation BIOS (`crates/ps1-bios`):** original 512 KiB emitted R3000A ROM and RAM
+  kernel (`A0`/`B0`/`C0` services, Priority-0 `SysIntRP`, `SYSCALL`, `HookEntryInt`, threads,
+  events, ISO-9660 `cdrom:` boot, `bu00:`/`bu10:` memory card filesystem, 15x15 `Krom2RawAdd`
+  font, and PAD/CARD drivers).
+- **GPU (`crates/ps1-gpu`, `crates/ps1-gpu-vk`):** 100% pixel-exact 1x software rasterizer across
+  the `ps1-tests/gpu` suites, plus an optional Vulkan 1.1 compute backend with 1x bit-exact mode,
+  `2x`/`4x` upscaling, nearest/bilinear/anisotropic filtering, FXAA, and Unix zero-copy
+  `Screen::share` presentation.
+- **SPU, MDEC, and CD-ROM (`crates/ps1-spu`, `ps1-mdec`, `ps1-cdrom`, `ps1-tables`):** 24-voice
+  ADPCM SPU with Gaussian interpolation, noise, pitch modulation, reverb, CD/XA mixing, and
+  mid-frame IRQ9 catch-up; MDEC macroblock decoder for FMVs; and CXD1815Q CD-ROM controller with
+  Mode 2 Form 1/2, XA-ADPCM, CD-DA AutoPause/Report, and Subchannel Q CRC latching (`.sbi`
+  sidecars and CHD subchannels).
+- **Savestates (`forge-state`):** versioned `PS10` v3 savestates with backward-compatible v1/v2
+  loading and automatic memory card backups on load (see [Savestates](savestates.md)).
+- **App, front ends, and default-built extras:** `forge-app` standalone menu with ten savestate
+  slots, fast forward, console Reset (`F9`), dual-exported libretro + `forge-c` v0.2 core with
+  PlayStation controller assets, and default-built extras (all off by default with zero cost while
+  off):
+  - `extras/ps1-pgxp`: PGXP geometry precision (`Memory` and `Memory + CPU`), perspective-correct
+    `1/z` UV/Gouraud interpolation, `NCLIP` culling correction, and experimental depth buffer.
+  - `extras/ps1-texfilter`: sprite-safe `Bilinear (No Edge Bleed)`, `Bilinear (3D Only)`,
+    `3-Point`, `xBR`, and `JINC2` texture filtering with exclusive 1:1 UV clamping.
+  - `extras/ps1-truecolor`: 24-bit True Color shading/blending and scaled/disabled 15-bit dithering.
+  - `extras/ps1-downsample`: Box 1x SSAA and Adaptive downsampling on Vulkan.
+  - `extras/ps1-deinterlace`: Bob, Weave, Motion-Adaptive, and Force Progressive 480i modes.
+  - `extras/ps1-mdec-chroma`: bilinear 4:2:0 FMV chroma upsampling.
+  - `extras/ps1-ram8m`: 8 MiB Main RAM expansion (on reset).
+  - `forge-extra-overscan`, `forge-extra-ntsc`, and `forge-extra-autofire`.
+
+### Known limitations
+
+- Multi-disc `.m3u` live disc swap and standalone rewind are shared `forge` features not yet wired.
+- `ps1-r3000-jit` targets x86-64 Unix hosts only; other platforms use the portable interpreter.
+- CPU cache-miss/uncached wait-states are simplified, COP0 debug breakpoints (`DCIC`) are not yet
+  wired, and COP2 store delay is immediate.
+- Peripherals beyond Digital Pad and DualShock Analog (PlayStation Mouse, light guns, Multitap)
+  and Link Cable / PocketStation are not yet implemented.
+- Three hardware lookup tables in `crates/ps1-tables` (SPU Gaussian, SPU reverb FIR, and CD-ROM XA
+  resampling) come from psx-spx's printed tables rather than console measurements (documented in
+  [Attribution](../ATTRIBUTION.md)).
+- `PGXP depth buffer (experimental)` is off by default and incompatible with games that rely on
+  painter's-algorithm Z ordering for skyboxes or layered 2D overlays.
+
+### Links
+
+- [Using ps1emu](using.md) | [Status](status.md) | [Features](features.md) |
+  [Architecture](architecture.md) | [Performance](performance.md) | [Savestates](savestates.md) |
+  [Releasing](releasing.md) | [Attribution](../ATTRIBUTION.md)
+- [Compatibility database](https://emuforge.org/emulators/ps1emu/compatibility/)

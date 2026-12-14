@@ -5,7 +5,7 @@
 //! Hardware facts rest on `psx-spx` (`stable` commit `6d7d1bc1`), Graphics
 //! Processing Unit (GPU).
 
-use crate::{Gpu, VRAM_HALFWORD_COUNT, VRAM_HEIGHT, VRAM_WIDTH};
+use crate::{ColorPrecision, Gpu, VRAM_HALFWORD_COUNT, VRAM_HEIGHT, VRAM_WIDTH};
 
 const _: () = assert!(VRAM_WIDTH == 1024 && VRAM_HEIGHT == 512 && VRAM_HALFWORD_COUNT == 524_288);
 
@@ -175,6 +175,162 @@ fn blend_5bit(bg: u16, fr: i32, fg: i32, fb: i32, mode: u8) -> (i32, i32, i32) {
         2 => ((br - fr).max(0), (bg_c - fg).max(0), (bb - fb).max(0)),
         _ => ((br + (fr >> 2)).min(31), (bg_c + (fg >> 2)).min(31), (bb + (fb >> 2)).min(31)),
     }
+}
+
+/// Bit 31 tag marking a 32-bit shadow VRAM word as 24-bit True Color RGB888.
+const TC24_TAG_BIT: u32 = 1 << 31;
+
+/// Bit 24 mask flag inside a bit-31 tagged 24-bit shadow VRAM word.
+const TC24_MASK_BIT: u32 = 1 << 24;
+
+/// Pack 8-bit `(r, g, b)` and mask bit into a bit-31 tagged 24-bit word.
+#[inline(always)]
+const fn pack_tc24(r: i32, g: i32, b: i32, mask_bit: bool) -> u32 {
+    TC24_TAG_BIT
+        | ((r as u32) & 0xFF)
+        | (((g as u32) & 0xFF) << 8)
+        | (((b as u32) & 0xFF) << 16)
+        | if mask_bit { TC24_MASK_BIT } else { 0 }
+}
+
+/// Returns `true` when the mask bit of a shadow VRAM word (tagged 24-bit or legacy RGB555) is set.
+#[inline(always)]
+pub(crate) const fn tc24_mask_set(word: u32) -> bool {
+    if (word & TC24_TAG_BIT) != 0 { (word & TC24_MASK_BIT) != 0 } else { (word & 0x8000) != 0 }
+}
+
+/// Force the mask bit on a shadow VRAM word (bit 24 if tagged 24-bit, bit 15 if legacy RGB555).
+#[inline(always)]
+pub(crate) const fn tc24_apply_mask(word: u32, set_mask: bool) -> u32 {
+    if !set_mask {
+        return word;
+    }
+    if (word & TC24_TAG_BIT) != 0 { word | TC24_MASK_BIT } else { word | 0x8000 }
+}
+
+/// Unpack a shadow VRAM word (bit-31 tagged 24-bit or legacy RGB555) into 8-bit `(r, g, b)`.
+#[inline(always)]
+const fn unpack_tc24_rgb(word: u32) -> (i32, i32, i32) {
+    if (word & TC24_TAG_BIT) != 0 {
+        ((word & 0xFF) as i32, ((word >> 8) & 0xFF) as i32, ((word >> 16) & 0xFF) as i32)
+    } else {
+        let r5 = (word & 0x1F) as i32;
+        let g5 = ((word >> 5) & 0x1F) as i32;
+        let b5 = ((word >> 10) & 0x1F) as i32;
+        ((r5 << 3) | (r5 >> 2), (g5 << 3) | (g5 >> 2), (b5 << 3) | (b5 >> 2))
+    }
+}
+
+/// Convert a shadow VRAM word (bit-31 tagged 24-bit or legacy RGB555) into `RGBA8888`.
+#[inline(always)]
+pub(crate) const fn tc24_to_rgba(word: u32) -> [u8; 4] {
+    if (word & TC24_TAG_BIT) != 0 {
+        [word as u8, (word >> 8) as u8, (word >> 16) as u8, 255]
+    } else {
+        let r5 = (word & 0x1F) as u8;
+        let g5 = ((word >> 5) & 0x1F) as u8;
+        let b5 = ((word >> 10) & 0x1F) as u8;
+        [(r5 << 3) | (r5 >> 2), (g5 << 3) | (g5 >> 2), (b5 << 3) | (b5 >> 2), 255]
+    }
+}
+
+/// Convert a shadow VRAM word (bit-31 tagged 24-bit or legacy RGB555) into `RGB888`.
+#[inline(always)]
+pub(crate) const fn tc24_to_rgb24(word: u32) -> [u8; 3] {
+    let rgba = tc24_to_rgba(word);
+    [rgba[0], rgba[1], rgba[2]]
+}
+
+/// Blend 8-bit foreground `(fr, fg, fb)` with 8-bit background `(br, bg, bb)` using PS1 mode `0..=3`.
+#[inline(always)]
+const fn blend_8bit(
+    br: i32,
+    bg_c: i32,
+    bb: i32,
+    fr: i32,
+    fg: i32,
+    fb: i32,
+    mode: u8,
+) -> (i32, i32, i32) {
+    match mode & 3 {
+        0 => ((br + fr) >> 1, (bg_c + fg) >> 1, (bb + fb) >> 1),
+        1 => {
+            let r = br + fr;
+            let g = bg_c + fg;
+            let b = bb + fb;
+            (
+                if r > 255 { 255 } else { r },
+                if g > 255 { 255 } else { g },
+                if b > 255 { 255 } else { b },
+            )
+        }
+        2 => {
+            let r = br - fr;
+            let g = bg_c - fg;
+            let b = bb - fb;
+            (if r < 0 { 0 } else { r }, if g < 0 { 0 } else { g }, if b < 0 { 0 } else { b })
+        }
+        _ => {
+            let r = br + (fr >> 2);
+            let g = bg_c + (fg >> 2);
+            let b = bb + (fb >> 2);
+            (
+                if r > 255 { 255 } else { r },
+                if g > 255 { 255 } else { g },
+                if b > 255 { 255 } else { b },
+            )
+        }
+    }
+}
+
+/// Sample a texel for 24-bit software True Color mode, returning `Some((r8, g8, b8, tex_stp))`
+/// or `None` for transparent texels.
+#[inline(always)]
+fn sample_texel_tc24(
+    vram: &[u16; VRAM_HALFWORD_COUNT],
+    tc_vram: &[u32; VRAM_HALFWORD_COUNT],
+    tex: &TexParams,
+    u: i32,
+    v: i32,
+) -> Option<(i32, i32, i32, bool)> {
+    let tu = ((u as u8) & tex.win_mask_x) | tex.win_off_x;
+    let tv = ((v as u8) & tex.win_mask_y) | tex.win_off_y;
+    let vy = (tex.page_y + usize::from(tv)) & (VRAM_HEIGHT - 1);
+    let row = vy << 10;
+
+    let texel15 = match tex.depth {
+        0 => {
+            let vx = (tex.page_x + usize::from(tu >> 2)) & (VRAM_WIDTH - 1);
+            let word = vram[row | vx];
+            let idx = usize::from((word >> ((tu & 3) << 2)) & 0xF);
+            let cx = (tex.clut_x + idx) & (VRAM_WIDTH - 1);
+            vram[((tex.clut_y & (VRAM_HEIGHT - 1)) << 10) | cx]
+        }
+        1 => {
+            let vx = (tex.page_x + usize::from(tu >> 1)) & (VRAM_WIDTH - 1);
+            let word = vram[row | vx];
+            let idx = usize::from((word >> ((tu & 1) << 3)) & 0xFF);
+            let cx = (tex.clut_x + idx) & (VRAM_WIDTH - 1);
+            vram[((tex.clut_y & (VRAM_HEIGHT - 1)) << 10) | cx]
+        }
+        _ => {
+            let vx = (tex.page_x + usize::from(tu)) & (VRAM_WIDTH - 1);
+            let word = tc_vram[row | vx];
+            if (word & TC24_TAG_BIT) != 0 {
+                if (word & 0x01FF_FFFF) == 0 {
+                    return None;
+                }
+                let (r, g, b) = unpack_tc24_rgb(word);
+                return Some((r, g, b, (word & TC24_MASK_BIT) != 0));
+            }
+            word as u16
+        }
+    };
+    if texel15 == 0 {
+        return None;
+    }
+    let (r, g, b) = unpack_tc24_rgb(u32::from(texel15));
+    Some((r, g, b, (texel15 & 0x8000) != 0))
 }
 
 /// 2D edge function `(b - a) x (p - a)` in `i32`.
@@ -565,6 +721,40 @@ impl Gpu {
         self.vram[idx] = pack_rgb555(r5, g5, b5, mask);
     }
 
+    /// Write one 24-bit True Color pixel into both `tc_vram` and canonical 15-bit `vram`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn plot_pixel_tc24(
+        &mut self,
+        x: usize,
+        y: usize,
+        mut r8: i32,
+        mut g8: i32,
+        mut b8: i32,
+        semi_trans: bool,
+        blend_mode: u8,
+        tex_mask_bit: bool,
+    ) {
+        let Some(tc) = self.tc_vram.as_deref_mut() else {
+            return;
+        };
+        let idx = ((y & (VRAM_HEIGHT - 1)) << 10) | (x & (VRAM_WIDTH - 1));
+        let bg_word = tc[idx];
+        if self.check_mask_bit && tc24_mask_set(bg_word) {
+            return;
+        }
+        r8 = r8.clamp(0, 255);
+        g8 = g8.clamp(0, 255);
+        b8 = b8.clamp(0, 255);
+        if semi_trans {
+            let (br, bg_c, bb) = unpack_tc24_rgb(bg_word);
+            (r8, g8, b8) = blend_8bit(br, bg_c, bb, r8, g8, b8, blend_mode);
+        }
+        let out_mask = tex_mask_bit || self.set_mask_bit;
+        tc[idx] = pack_tc24(r8, g8, b8, out_mask);
+        self.vram[idx] = pack_rgb555(r8 >> 3, g8 >> 3, b8 >> 3, if out_mask { 0x8000 } else { 0 });
+    }
+
     /// Build [`TexParams`] from current texture window state plus polygon/draw-mode tpage & clut.
     #[inline]
     pub(crate) fn make_tex_params(&self, tpage: u16, clut: u16) -> TexParams {
@@ -676,8 +866,11 @@ impl Gpu {
         let set_mask = if self.set_mask_bit { 0x8000 } else { 0 };
         let check_mask = self.check_mask_bit;
 
-        // Polygons are dithered only when DTD is set AND (Gouraud or modulated texture).
-        let dither = self.dither && (gouraud || (textured && !raw_tex));
+        // Polygons are dithered only when DTD is set AND (Gouraud or modulated texture)
+        // AND dithering has not been disabled by `ColorPrecision::NoDither15Bit`.
+        let dither = self.dither
+            && self.render_config.color_precision != ColorPrecision::NoDither15Bit
+            && (gouraud || (textured && !raw_tex));
         let const_rgb = v0.r == v1.r
             && v0.r == v2.r
             && v0.g == v1.g
@@ -686,7 +879,7 @@ impl Gpu {
             && v0.b == v2.b;
 
         // Fast path: flat untextured triangle (or constant-color untextured Gouraud with dither off).
-        if !textured && (!gouraud || (const_rgb && !dither)) {
+        if self.tc_vram.is_none() && !textured && (!gouraud || (const_rgb && !dither)) {
             let r5 = v0.r >> 3;
             let g5 = v0.g >> 3;
             let b5 = v0.b >> 3;
@@ -798,6 +991,21 @@ impl Gpu {
             v_dx,
             v_dy,
         };
+
+        if self.tc_vram.is_some() {
+            self.draw_triangle_tc24(
+                edges,
+                grads,
+                (v0.r.clamp(0, 255), v0.g.clamp(0, 255), v0.b.clamp(0, 255)),
+                needs_gouraud_rgb,
+                textured,
+                raw_tex,
+                semi_trans,
+                blend_mode,
+                tex,
+            );
+            return;
+        }
 
         if !textured {
             if !check_mask {
@@ -2465,6 +2673,209 @@ impl Gpu {
         }
     }
 
+    /// 24-bit True Color software triangle rasterizer (invoked only when `tc_vram` is active).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_triangle_tc24(
+        &mut self,
+        mut e: TriEdges,
+        mut g: TriGrads,
+        flat_rgb: (i32, i32, i32),
+        gouraud: bool,
+        textured: bool,
+        raw_tex: bool,
+        semi_trans: bool,
+        blend_mode: u8,
+        tex: &TexParams,
+    ) {
+        let Some(mut tc) = self.tc_vram.take() else {
+            return;
+        };
+        let set_mask_flag = self.set_mask_bit;
+        let check_mask = self.check_mask_bit;
+
+        for y in e.min_y..=e.max_y {
+            if let Some((d_start, d_end)) = e.span() {
+                let row = (y as usize) * VRAM_WIDTH;
+                let mut r_val = g.r_row.wrapping_add(d_start.wrapping_mul(g.r_dx));
+                let mut g_val = g.g_row.wrapping_add(d_start.wrapping_mul(g.g_dx));
+                let mut b_val = g.b_row.wrapping_add(d_start.wrapping_mul(g.b_dx));
+                let mut u_val = g.u_row.wrapping_add(d_start.wrapping_mul(g.u_dx));
+                let mut v_val = g.v_row.wrapping_add(d_start.wrapping_mul(g.v_dx));
+
+                for dx in d_start..=d_end {
+                    let idx = row + ((e.min_x + dx) as usize);
+                    let (sr, sg, sb) = if gouraud {
+                        (
+                            (r_val >> 12).clamp(0, 255),
+                            (g_val >> 12).clamp(0, 255),
+                            (b_val >> 12).clamp(0, 255),
+                        )
+                    } else {
+                        flat_rgb
+                    };
+
+                    if !textured {
+                        let bg = tc[idx];
+                        if !check_mask || !tc24_mask_set(bg) {
+                            let (mut r8, mut g8, mut b8) = (sr, sg, sb);
+                            if semi_trans {
+                                let (br, bg_c, bb) = unpack_tc24_rgb(bg);
+                                (r8, g8, b8) = blend_8bit(br, bg_c, bb, r8, g8, b8, blend_mode);
+                            }
+                            tc[idx] = pack_tc24(r8, g8, b8, set_mask_flag);
+                            self.vram[idx] = pack_rgb555(
+                                r8 >> 3,
+                                g8 >> 3,
+                                b8 >> 3,
+                                if set_mask_flag { 0x8000 } else { 0 },
+                            );
+                        }
+                    } else if let Some((tr8, tg8, tb8, tex_stp)) =
+                        sample_texel_tc24(&self.vram, &tc, tex, u_val >> 12, v_val >> 12)
+                    {
+                        let bg = tc[idx];
+                        if !check_mask || !tc24_mask_set(bg) {
+                            let (mut r8, mut g8, mut b8) = if raw_tex {
+                                (tr8, tg8, tb8)
+                            } else {
+                                (
+                                    ((tr8 * sr) >> 7).min(255),
+                                    ((tg8 * sg) >> 7).min(255),
+                                    ((tb8 * sb) >> 7).min(255),
+                                )
+                            };
+                            if semi_trans && tex_stp {
+                                let (br, bg_c, bb) = unpack_tc24_rgb(bg);
+                                (r8, g8, b8) = blend_8bit(br, bg_c, bb, r8, g8, b8, blend_mode);
+                            }
+                            let out_mask = tex_stp || set_mask_flag;
+                            tc[idx] = pack_tc24(r8, g8, b8, out_mask);
+                            self.vram[idx] = pack_rgb555(
+                                r8 >> 3,
+                                g8 >> 3,
+                                b8 >> 3,
+                                if out_mask { 0x8000 } else { 0 },
+                            );
+                        }
+                    }
+
+                    if gouraud {
+                        r_val = r_val.wrapping_add(g.r_dx);
+                        g_val = g_val.wrapping_add(g.g_dx);
+                        b_val = b_val.wrapping_add(g.b_dx);
+                    }
+                    if textured {
+                        u_val = u_val.wrapping_add(g.u_dx);
+                        v_val = v_val.wrapping_add(g.v_dx);
+                    }
+                }
+            }
+            e.w0_row += e.b12;
+            e.w1_row += e.b20;
+            e.w2_row += e.b01;
+            if gouraud {
+                g.r_row = g.r_row.wrapping_add(g.r_dy);
+                g.g_row = g.g_row.wrapping_add(g.g_dy);
+                g.b_row = g.b_row.wrapping_add(g.b_dy);
+            }
+            if textured {
+                g.u_row = g.u_row.wrapping_add(g.u_dy);
+                g.v_row = g.v_row.wrapping_add(g.v_dy);
+            }
+        }
+        self.tc_vram = Some(tc);
+    }
+
+    /// 24-bit True Color software rectangle rasterizer (invoked only when `tc_vram` is active).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_rect_tc24(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        min_x: i32,
+        max_x: i32,
+        min_y: i32,
+        max_y: i32,
+        r: i32,
+        g: i32,
+        b: i32,
+        u0: i32,
+        v0: i32,
+        textured: bool,
+        raw_tex: bool,
+        semi_trans: bool,
+        tex: &TexParams,
+    ) {
+        let Some(mut tc) = self.tc_vram.take() else {
+            return;
+        };
+        let set_mask_flag = self.set_mask_bit;
+        let check_mask = self.check_mask_bit;
+        let blend_mode = if textured { tex.blend_mode } else { self.semi_trans_mode };
+        let du = if self.tex_rect_x_flip { -1 } else { 1 };
+        let dv = if self.tex_rect_y_flip { -1 } else { 1 };
+        let u_start = if self.tex_rect_x_flip { u0 + 1 } else { u0 };
+        let r_clamped = r.clamp(0, 255);
+        let g_clamped = g.clamp(0, 255);
+        let b_clamped = b.clamp(0, 255);
+
+        for y in min_y..=max_y {
+            let row = (y as usize) * VRAM_WIDTH;
+            let tv = v0 + (y - y0) * dv;
+            for x in min_x..=max_x {
+                let idx = row + (x as usize);
+                if !textured {
+                    let bg = tc[idx];
+                    if !check_mask || !tc24_mask_set(bg) {
+                        let (mut r8, mut g8, mut b8) = (r_clamped, g_clamped, b_clamped);
+                        if semi_trans {
+                            let (br, bg_c, bb) = unpack_tc24_rgb(bg);
+                            (r8, g8, b8) = blend_8bit(br, bg_c, bb, r8, g8, b8, blend_mode);
+                        }
+                        tc[idx] = pack_tc24(r8, g8, b8, set_mask_flag);
+                        self.vram[idx] = pack_rgb555(
+                            r8 >> 3,
+                            g8 >> 3,
+                            b8 >> 3,
+                            if set_mask_flag { 0x8000 } else { 0 },
+                        );
+                    }
+                } else {
+                    let tu = u_start + (x - x0) * du;
+                    if let Some((tr8, tg8, tb8, tex_stp)) =
+                        sample_texel_tc24(&self.vram, &tc, tex, tu, tv)
+                    {
+                        let bg = tc[idx];
+                        if !check_mask || !tc24_mask_set(bg) {
+                            let (mut r8, mut g8, mut b8) = if raw_tex {
+                                (tr8, tg8, tb8)
+                            } else {
+                                (
+                                    ((tr8 * r_clamped) >> 7).min(255),
+                                    ((tg8 * g_clamped) >> 7).min(255),
+                                    ((tb8 * b_clamped) >> 7).min(255),
+                                )
+                            };
+                            if semi_trans && tex_stp {
+                                let (br, bg_c, bb) = unpack_tc24_rgb(bg);
+                                (r8, g8, b8) = blend_8bit(br, bg_c, bb, r8, g8, b8, blend_mode);
+                            }
+                            let out_mask = tex_stp || set_mask_flag;
+                            tc[idx] = pack_tc24(r8, g8, b8, out_mask);
+                            self.vram[idx] = pack_rgb555(
+                                r8 >> 3,
+                                g8 >> 3,
+                                b8 >> 3,
+                                if out_mask { 0x8000 } else { 0 },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        self.tc_vram = Some(tc);
+    }
+
     /// Rasterize a single line segment from `v0` to `v1` (inclusive of both endpoints).
     pub(crate) fn draw_line(&mut self, v0: Vertex, v1: Vertex, gouraud: bool, semi_trans: bool) {
         let dx = (v1.x - v0.x).abs();
@@ -2481,23 +2892,38 @@ impl Gpu {
             return;
         }
 
-        let dither = self.dither;
+        let dither =
+            self.dither && self.render_config.color_precision != ColorPrecision::NoDither15Bit;
+        let tc_active = self.tc_vram.is_some();
         let blend_mode = self.semi_trans_mode;
         let steps = dx.max(dy);
 
         if steps == 0 {
             if v0.x >= clip_x1 && v0.x <= clip_x2 && v0.y >= clip_y1 && v0.y <= clip_y2 {
-                self.plot_pixel(
-                    v0.x as usize,
-                    v0.y as usize,
-                    v0.r,
-                    v0.g,
-                    v0.b,
-                    semi_trans,
-                    blend_mode,
-                    dither,
-                    0,
-                );
+                if tc_active {
+                    self.plot_pixel_tc24(
+                        v0.x as usize,
+                        v0.y as usize,
+                        v0.r,
+                        v0.g,
+                        v0.b,
+                        semi_trans,
+                        blend_mode,
+                        false,
+                    );
+                } else {
+                    self.plot_pixel(
+                        v0.x as usize,
+                        v0.y as usize,
+                        v0.r,
+                        v0.g,
+                        v0.b,
+                        semi_trans,
+                        blend_mode,
+                        dither,
+                        0,
+                    );
+                }
             }
             return;
         }
@@ -2519,17 +2945,33 @@ impl Gpu {
             let px = (x >> 12) as i32;
             let py = (y >> 12) as i32;
             if px >= clip_x1 && px <= clip_x2 && py >= clip_y1 && py <= clip_y2 {
-                self.plot_pixel(
-                    px as usize,
-                    py as usize,
-                    ((r >> 12) as i32).clamp(0, 255),
-                    ((g >> 12) as i32).clamp(0, 255),
-                    ((b >> 12) as i32).clamp(0, 255),
-                    semi_trans,
-                    blend_mode,
-                    dither,
-                    0,
-                );
+                let r8 = ((r >> 12) as i32).clamp(0, 255);
+                let g8 = ((g >> 12) as i32).clamp(0, 255);
+                let b8 = ((b >> 12) as i32).clamp(0, 255);
+                if tc_active {
+                    self.plot_pixel_tc24(
+                        px as usize,
+                        py as usize,
+                        r8,
+                        g8,
+                        b8,
+                        semi_trans,
+                        blend_mode,
+                        false,
+                    );
+                } else {
+                    self.plot_pixel(
+                        px as usize,
+                        py as usize,
+                        r8,
+                        g8,
+                        b8,
+                        semi_trans,
+                        blend_mode,
+                        dither,
+                        0,
+                    );
+                }
             }
             x += sx;
             y += sy;
@@ -2576,6 +3018,14 @@ impl Gpu {
         let min_y = y0.max(clip_y1);
         let max_y = (y0 + h - 1).min(clip_y2);
         if min_x > max_x || min_y > max_y {
+            return;
+        }
+
+        if self.tc_vram.is_some() {
+            self.draw_rect_tc24(
+                x0, y0, min_x, max_x, min_y, max_y, r, g, b, u0, v0, textured, raw_tex, semi_trans,
+                tex,
+            );
             return;
         }
 

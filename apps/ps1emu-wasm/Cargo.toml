@@ -18,4 +18,4 @@ crate-type = ["cdylib"]
 
 [dependencies]
 forge-wasm.workspace = true
-ps1emu = { path = "../ps1emu", default-features = false, features = ["autofire", "overscan", "ntsc"] }
+ps1emu = { path = "../ps1emu", default-features = false, features = ["autofire", "overscan", "ntsc", "downsample", "mdec_chroma", "deinterlace", "texfilter", "truecolor", "ram8m", "pgxp"] }

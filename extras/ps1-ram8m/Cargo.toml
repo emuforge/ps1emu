@@ -1,0 +1,13 @@
+[package]
+name = "ps1-ram8m"
+description = "An extra of ps1emu: optional 8 MiB Main RAM expansion (DTL-H2000 devkit / homebrew)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

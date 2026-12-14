@@ -521,7 +521,8 @@ impl KernelState {
         self.reset();
 
         // Standard power-on hardware initialization matching post-BIOS console state.
-        host.io_write32(0x1F80_1060, 0x0000_0B88); // DRAM_CTRL (2 MiB / 8 MiB mirror)
+        let dram_ctrl = if host.ram().len() > 2 * 1024 * 1024 { 0x0000_0888 } else { 0x0000_0B88 };
+        host.io_write32(0x1F80_1060, dram_ctrl); // DRAM_CTRL (2 MiB stock / 8 MiB expanded)
         host.io_write32(0x1F80_10F0, 0x0765_4321); // DPCR reset
         host.io_write32(0x1F80_10F4, 0x0000_0000); // DICR clear
         host.set_i_stat(0);
@@ -1451,7 +1452,10 @@ impl KernelState {
             // bcopy(src, dst, len)
             0x27 => {
                 let n = a2 as usize;
-                if let (Some(src), Some(dst)) = (main_ram_range(a0, n), main_ram_range(a1, n)) {
+                let ram_len = host.ram().len();
+                if let (Some(src), Some(dst)) =
+                    (main_ram_range(a0, n, ram_len), main_ram_range(a1, n, ram_len))
+                {
                     host.ram_mut().copy_within(src..src + n, dst);
                     host.mark_ram_dirty(dst, n);
                 } else {
@@ -1467,10 +1471,11 @@ impl KernelState {
             // bzero(dst, len)
             0x28 => {
                 let n = a1 as usize;
+                let ram_len = host.ram().len();
                 if a0 == 0 || a1 as i32 <= 0 {
                     // A null pointer or a length that is not positive: nothing is written.
                     host.regs_mut()[2] = 0;
-                } else if let Some(dst) = main_ram_range(a0, n) {
+                } else if let Some(dst) = main_ram_range(a0, n, ram_len) {
                     host.ram_mut()[dst..dst + n].fill(0);
                     host.mark_ram_dirty(dst, n);
                 } else {
@@ -1482,8 +1487,11 @@ impl KernelState {
             // bcmp(a, b, len)
             0x29 => {
                 let n = a2 as usize;
+                let ram_len = host.ram().len();
                 let mut diff = 0u32;
-                if let (Some(sa), Some(sb)) = (main_ram_range(a0, n), main_ram_range(a1, n)) {
+                if let (Some(sa), Some(sb)) =
+                    (main_ram_range(a0, n, ram_len), main_ram_range(a1, n, ram_len))
+                {
                     let ram = host.ram();
                     for (&x, &y) in ram[sa..sa + n].iter().zip(&ram[sb..sb + n]) {
                         if x != y {
@@ -1506,7 +1514,10 @@ impl KernelState {
             // memcpy(dst, src, len) / memmove(dst, src, len)
             0x2A | 0x2C => {
                 let n = a2 as usize;
-                if let (Some(dst), Some(src)) = (main_ram_range(a0, n), main_ram_range(a1, n)) {
+                let ram_len = host.ram().len();
+                if let (Some(dst), Some(src)) =
+                    (main_ram_range(a0, n, ram_len), main_ram_range(a1, n, ram_len))
+                {
                     host.ram_mut().copy_within(src..src + n, dst);
                     host.mark_ram_dirty(dst, n);
                 } else {
@@ -1524,9 +1535,10 @@ impl KernelState {
             0x2B => {
                 let fill = a1 as u8;
                 let n = a2 as usize;
+                let ram_len = host.ram().len();
                 if a0 == 0 || a2 as i32 <= 0 {
                     // A null pointer or a length that is not positive: nothing is written.
-                } else if let Some(dst) = main_ram_range(a0, n) {
+                } else if let Some(dst) = main_ram_range(a0, n, ram_len) {
                     host.ram_mut()[dst..dst + n].fill(fill);
                     host.mark_ram_dirty(dst, n);
                 } else {
@@ -1539,8 +1551,11 @@ impl KernelState {
             // memcmp(a, b, len)
             0x2D => {
                 let n = a2 as usize;
+                let ram_len = host.ram().len();
                 let mut diff = 0u32;
-                if let (Some(sa), Some(sb)) = (main_ram_range(a0, n), main_ram_range(a1, n)) {
+                if let (Some(sa), Some(sb)) =
+                    (main_ram_range(a0, n, ram_len), main_ram_range(a1, n, ram_len))
+                {
                     let ram = host.ram();
                     for (&x, &y) in ram[sa..sa + n].iter().zip(&ram[sb..sb + n]) {
                         if x != y {
@@ -1564,8 +1579,9 @@ impl KernelState {
             0x2E => {
                 let target = a1 as u8;
                 let n = a2 as usize;
+                let ram_len = host.ram().len();
                 let mut found = 0u32;
-                if let Some(src) = main_ram_range(a0, n) {
+                if let Some(src) = main_ram_range(a0, n, ram_len) {
                     if let Some(pos) = host.ram()[src..src + n].iter().position(|&b| b == target) {
                         found = a0.wrapping_add(pos as u32);
                     }
@@ -1599,20 +1615,32 @@ impl KernelState {
                 }
                 host.regs_mut()[2] = ptr;
             }
+            // realloc(old, size): the old block is given up first, so a block that shrinks
+            // or can grow where it is keeps its address.
             0x38 => {
-                let ptr = self.heap_alloc(host.ram_mut(), a1);
-                if ptr != 0 && a0 != 0 {
-                    let old = read_ram32(host.ram(), a0.wrapping_sub(4)) & !3;
-                    let mut tmp = vec![0u8; a1.min(old) as usize];
-                    for (i, slot) in tmp.iter_mut().enumerate() {
-                        *slot = read_ram8(host.ram(), a0.wrapping_add(i as u32));
-                    }
-                    let ram = host.ram_mut();
-                    for (i, &b) in tmp.iter().enumerate() {
-                        write_ram8(ram, ptr.wrapping_add(i as u32), b);
-                    }
+                let ptr = if a0 == 0 {
+                    self.heap_alloc(host.ram_mut(), a1)
+                } else if a1 == 0 {
                     self.heap_free(host.ram_mut(), a0);
-                }
+                    0
+                } else {
+                    let old_header = read_ram32(host.ram(), a0.wrapping_sub(4));
+                    let keep = a1.min(old_header & !3);
+                    let saved: Vec<u8> =
+                        (0..keep).map(|i| read_ram8(host.ram(), a0.wrapping_add(i))).collect();
+                    self.heap_free(host.ram_mut(), a0);
+                    let ptr = self.heap_alloc(host.ram_mut(), a1);
+                    let ram = host.ram_mut();
+                    if ptr == 0 {
+                        // Nothing fits: the old block stays as it was.
+                        write_ram32(ram, a0.wrapping_sub(4), old_header);
+                    } else if ptr != a0 {
+                        for (i, &b) in saved.iter().enumerate() {
+                            write_ram8(ram, ptr.wrapping_add(i as u32), b);
+                        }
+                    }
+                    ptr
+                };
                 host.regs_mut()[2] = ptr;
             }
             0x39 => {
@@ -1854,10 +1882,11 @@ impl KernelState {
                     let start = if raw[15] == 1 { 16 } else { 24 };
                     let dst = a2.wrapping_add(i * 2048);
                     let ram = host.ram_mut();
+                    let ram_mask = (ram.len() - 1) as u32;
                     for (j, &b) in raw[start..start + 2048].iter().enumerate() {
                         write_ram8(ram, dst.wrapping_add(j as u32), b);
                     }
-                    host.mark_ram_dirty((dst & 0x001F_FFFF) as usize, 2048);
+                    host.mark_ram_dirty((dst & ram_mask) as usize, 2048);
                     read_count += 1;
                 }
                 host.regs_mut()[2] = read_count;
@@ -2902,11 +2931,11 @@ fn ram_idx(addr: u32, mask: u32) -> usize {
 
 #[inline]
 fn read_ram8(ram: &[u8], addr: u32) -> u8 {
-    ram[ram_idx(addr, 0x001F_FFFF)]
+    ram[ram_idx(addr, (ram.len() - 1) as u32)]
 }
 
 #[inline]
-fn main_ram_range(addr: u32, len: usize) -> Option<usize> {
+fn main_ram_range(addr: u32, len: usize, ram_len: usize) -> Option<usize> {
     if len == 0 {
         return Some(0);
     }
@@ -2914,24 +2943,25 @@ fn main_ram_range(addr: u32, len: usize) -> Option<usize> {
     if (phys & 0x1FE0_0000) == 0x1F80_0000 {
         return None;
     }
-    let off = (phys & 0x001F_FFFF) as usize;
-    if off.checked_add(len).is_some_and(|end| end <= 0x0020_0000) { Some(off) } else { None }
+    let off = (phys & ((ram_len - 1) as u32)) as usize;
+    if off.checked_add(len).is_some_and(|end| end <= ram_len) { Some(off) } else { None }
 }
 
 #[inline]
 fn write_ram8(ram: &mut [u8], addr: u32, val: u8) {
-    ram[ram_idx(addr, 0x001F_FFFF)] = val;
+    let idx = ram_idx(addr, (ram.len() - 1) as u32);
+    ram[idx] = val;
 }
 
 #[inline]
 fn read_ram32(ram: &[u8], addr: u32) -> u32 {
-    let idx = ram_idx(addr, 0x001F_FFFC);
+    let idx = ram_idx(addr, ((ram.len() - 1) as u32) & !3);
     u32::from_le_bytes(ram[idx..idx + 4].try_into().unwrap())
 }
 
 #[inline]
 fn write_ram32(ram: &mut [u8], addr: u32, val: u32) {
-    let idx = ram_idx(addr, 0x001F_FFFC);
+    let idx = ram_idx(addr, ((ram.len() - 1) as u32) & !3);
     ram[idx..idx + 4].copy_from_slice(&val.to_le_bytes());
 }
 

@@ -12,7 +12,7 @@ Every hardware subsystem lives in its own pure-Rust `#![forbid(unsafe_code)]` cr
 | `crates/ps1-r3000-jit` | Cycle-exact native x86_64 Unix dynamic recompiler on `forge-jit-memory` (compiled only on native targets): plugs into `ps1emu-core::System` via `CpuRunner`, with exact load/branch delay slots, 4 KiB L1 I-cache refill timing, multiply/divide stalls, GTE latencies, and 2-level self-modifying code tracking |
 | `crates/ps1-gte` | Geometry Transformation Engine (COP2): 32 data registers, 32 control registers, all 23 commands, 44-bit MAC saturation, IR clamping, FLAG bits, and UNR division |
 | `crates/ps1-gpu` | PlayStation GPU: 1 MiB VRAM, GP0/GP1 command path, GPUSTAT, exact 1x software rasterizer, 15-bit and 24-bit display readout, scanline timing, and the zero-cost pluggable `GpuBackend` trait |
-| `crates/ps1-gpu-vk` | Native Vulkan 1.1 compute-shader GPU backend (`ash`, compiled only on non-WASM targets): 1x bit-exact mode, 2x/4x upscaling, nearest/bilinear/anisotropic texture filtering, FXAA, and Unix zero-copy `Screen::share` buffer sharing |
+| `crates/ps1-gpu-vk` | Native Vulkan 1.1 compute-shader GPU backend (`ash`, compiled only on non-WASM targets): 1x bit-exact mode, 2x/4x upscaling, nearest/bilinear/sprite-safe/3-point/xBR/JINC2 and anisotropic texture filtering, 24-bit True Color and scaled/disabled dithering, PGXP sub-pixel float geometry with perspective correction and optional depth buffer, Box/Adaptive 1x SSAA downsampling, FXAA, and Unix zero-copy `Screen::share` buffer sharing |
 | `crates/ps1-spu` | Sound Processing Unit: 512 KiB SPU RAM, 24 ADPCM voices, 4-point Gaussian interpolation, ADSR envelopes, pitch modulation, noise, reverb, and CD/XA mixing |
 | `crates/ps1-cdrom` | CXD1815Q CD-ROM controller state machine, Mode 2 Form 1/2 sectors, XA-ADPCM, CD-DA audio, and position/subchannel reporting |
 | `crates/ps1-mdec` | Macroblock Decoder: RLE decode, dequantization, 2D IDCT, and YCbCr to RGB15/RGB24 conversion |
@@ -24,6 +24,7 @@ Every hardware subsystem lives in its own pure-Rust `#![forbid(unsafe_code)]` cr
 | `apps/ps1emu-lab` | Automated compatibility sweep runner on `forge-sweep` |
 | `apps/ps1emu-wasm` | Standalone `wasm32-unknown-unknown` WebAssembly core on `forge-wasm` with zero host imports |
 | `apps/ps1emu-dev` | Developer CLI: `info`, `disc-info`, `run-exe`, `boot-disc` (traces, frame/VRAM/WAV dumps, savestate replay), multi-threaded `sweep-compare`, and opt-in `--features firmware` BIOS boundary comparison via `forge-firmware` |
+| `extras/ps1-*` | Default-built, off-by-default, zero-cost-when-off pure-Rust optional extras (`ps1-pgxp`, `ps1-truecolor`, `ps1-mdec-chroma`, `ps1-deinterlace`, `ps1-ram8m`, `ps1-texfilter`, `ps1-downsample`) plugged into `apps/ps1emu` behind Cargo features with zero core dependency on `extras/` |
 
 ## Time and the event horizon
 
@@ -51,4 +52,4 @@ To avoid per-instruction catch-up overhead across subsystems:
 
 ## Pictures, sound and savestates
 
-All core buffers (2 MiB Main RAM, 1 MiB VRAM, 512 KiB SPU RAM, frame output, audio output) are fixed-size allocations created once at reset so steady-state emulation performs zero heap allocations. Versioned savestates use `forge-state` under section tag `PS10` (version 1), serializing the full `System` (CPU, COP0, GTE, Main RAM, Scratchpad, GPU/VRAM, SPU/SPU RAM, MDEC, CD-ROM, DMA, timers, SIO0 controller state, and BIOS kernel state) while keeping persistent 128 KiB memory card data outside savestates. Front-end adapters (`forge-app`, `forge-libretro`, `forge-c`, `forge-wasm`, and `forge-sweep`) sit on top of `ps1emu-core` in `apps/`.
+All core buffers (2 MiB Main RAM by default or 8 MiB with `ps1-ram8m`, 1 MiB VRAM, 512 KiB SPU RAM, frame output, audio output) are fixed-size allocations created once at reset so steady-state emulation performs zero heap allocations. Versioned savestates use `forge-state` under section tag `PS10` (version 3, backward-compatible with v1 and v2), serializing the full `System` (CPU, COP0, GTE, Main RAM, Scratchpad, GPU/VRAM, SPU/SPU RAM, MDEC, CD-ROM, DMA, timers, SIO0 controller state, and BIOS kernel state) while keeping persistent 128 KiB memory card data outside savestates. Front-end adapters (`forge-app`, `forge-libretro`, `forge-c`, `forge-wasm`, and `forge-sweep`) sit on top of `ps1emu-core` in `apps/`.

@@ -1,9 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/*"]
-# An extra has its own workspace and lock file, so that it cannot change what
-# the standard build is made of.
-exclude = ["extras"]
+members = ["crates/*", "apps/*", "extras/*"]
 
 [workspace.package]
 version = "0.1.0"

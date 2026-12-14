@@ -1,0 +1,13 @@
+[package]
+name = "ps1-mdec-chroma"
+description = "Optional bilinear 4:2:0 chroma upsampling for PlayStation MDEC 16x16 color macroblocks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

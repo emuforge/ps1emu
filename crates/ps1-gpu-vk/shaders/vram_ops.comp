@@ -35,7 +35,7 @@ layout(push_constant) uniform Push {
     uint dst_y;
     uint w;
     uint h;
-    uint flags; // bit 0: set_mask_bit, bit 1: check_mask_bit
+    uint flags; // bit 0: set_mask_bit, bit 1: check_mask_bit, bit 2: use_vram_hi
     uint scale; // 1, 2, or 4
     uint upload_offset; // in halfwords
 } pc;
@@ -61,8 +61,10 @@ void write_hi_replicated(uint vx, uint vy, uint px15) {
 }
 
 void main() {
-    uint set_mask = ((pc.flags & 1u) != 0u) ? 0x8000u : 0u;
+    bool force_mask = (pc.flags & 1u) != 0u;
+    uint set_mask = force_mask ? 0x8000u : 0u;
     bool check_mask = (pc.flags & 2u) != 0u;
+    bool use_hi = (pc.flags & 4u) != 0u;
 
     if (pc.op == 0u) {
         // CpuUpload: parallel over (w, h)
@@ -78,14 +80,25 @@ void main() {
         uint half_i = pc.upload_offset + dy * pc.w + dx;
         uint packed = upload_data[half_i >> 1u];
         uint half_val = ((half_i & 1u) == 0u) ? (packed & 0xFFFFu) : (packed >> 16u);
+        uint out_px = half_val | set_mask;
 
         if (!check_mask || (vram_1x[idx] & 0x8000u) == 0u) {
-            uint out_px = half_val | set_mask;
             vram_1x[idx] = out_px;
-            if (pc.scale > 1u) {
-                write_hi_replicated(vx, vy, out_px);
-                clear_hires_bit(vx, vy);
+        }
+        if (use_hi) {
+            uint s = pc.scale;
+            uint hi_w = VRAM_WIDTH * s;
+            uint base_x = vx * s;
+            uint base_y = vy * s;
+            for (uint sy = 0u; sy < s; sy++) {
+                uint row = (base_y + sy) * hi_w + base_x;
+                for (uint sx = 0u; sx < s; sx++) {
+                    if (!check_mask || !vram_hi_mask_set(vram_hi[row + sx])) {
+                        vram_hi[row + sx] = out_px;
+                    }
+                }
             }
+            clear_hires_bit(vx, vy);
         }
     } else if (pc.op == 1u) {
         // VramCopy parallel (non-overlapping)
@@ -106,7 +119,7 @@ void main() {
             vram_1x[t_idx] = px | set_mask;
         }
 
-        if (pc.scale > 1u) {
+        if (use_hi) {
             uint s = pc.scale;
             uint hi_w = VRAM_WIDTH * s;
             for (uint ry = 0u; ry < s; ry++) {
@@ -114,8 +127,8 @@ void main() {
                 uint t_row = (ty * s + ry) * hi_w + tx * s;
                 for (uint rx = 0u; rx < s; rx++) {
                     uint spx = vram_hi[s_row + rx];
-                    if (!check_mask || (vram_hi[t_row + rx] & 0x8000u) == 0u) {
-                        vram_hi[t_row + rx] = spx | set_mask;
+                    if (!check_mask || !vram_hi_mask_set(vram_hi[t_row + rx])) {
+                        vram_hi[t_row + rx] = vram_hi_set_mask(spx, force_mask);
                     }
                 }
             }
@@ -144,16 +157,21 @@ void main() {
                 if (!check_mask || (vram_1x[t_idx] & 0x8000u) == 0u) {
                     vram_1x[t_idx] = px | set_mask;
                 }
-                if (s > 1u) {
+                if (use_hi) {
                     for (uint ry = 0u; ry < s; ry++) {
                         uint s_row = (sy * s + ry) * hi_w + sx * s;
                         uint t_row = (ty * s + ry) * hi_w + tx * s;
                         for (uint rx = 0u; rx < s; rx++) {
                             uint spx = vram_hi[s_row + rx];
-                            if (!check_mask || (vram_hi[t_row + rx] & 0x8000u) == 0u) {
-                                vram_hi[t_row + rx] = spx | set_mask;
+                            if (!check_mask || !vram_hi_mask_set(vram_hi[t_row + rx])) {
+                                vram_hi[t_row + rx] = vram_hi_set_mask(spx, force_mask);
                             }
                         }
+                    }
+                    uint sbit = ((sy >> 3u) << 7u) | (sx >> 3u);
+                    if ((hires_mask[sbit >> 5u] & (1u << (sbit & 31u))) != 0u) {
+                        uint tbit = ((ty >> 3u) << 7u) | (tx >> 3u);
+                        hires_mask[tbit >> 5u] |= (1u << (tbit & 31u));
                     }
                 }
             }
@@ -166,7 +184,7 @@ void main() {
             return;
         }
         uint px = vram_1x[(vy << 10u) | vx];
-        if (pc.scale > 1u) {
+        if (use_hi) {
             write_hi_replicated(vx, vy, px);
         }
         if ((vx & 7u) == 0u && (vy & 7u) == 0u) {

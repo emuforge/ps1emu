@@ -28,9 +28,8 @@ cargo build --release -p ps1emu
 
 No PlayStation BIOS file is required: `ps1emu` boots discs with its built-in `ps1-bios` implementation.
 
-- **Controls:** Gamepad maps standard D-pad, Left/Right analog sticks, Cross (south), Circle (east), Square (west), Triangle (north), L1/R1/L2/R2, L3/R3, Select, and Start. Every button and axis can be remapped from the menu overlay (`Esc`).
-- **Settings:** Region (`Auto`, `NTSC (60 Hz)`, `PAL (50 Hz)`), Port 1/2 device (`DualShock (Analog)`, `Digital Pad`, `None`), analog mode override, and default-built optional extras (`Turbo Cross`, `Turbo Circle`, `Overscan`, `NTSC / Composite blend`, all off by default). Native builds also expose live-switchable `CPU` (`Automatic`, `JIT`, `Interpreter` on x86_64 Unix), `GPU` (`Automatic`, `Vulkan`, `CPU (Software)`), `Render scale` (`1x`, `2x`, `4x`), `Texture filtering` (`Nearest`, `Bilinear`), `Anisotropic filtering` (`Off`, `2x`, `4x`, `8x`, `16x`), and `FXAA`; these native-only settings are omitted on WebAssembly.
-- **Saves and savestates:** Two 128 KiB memory card slots (`bu00:` and `bu10:`) persist per game under the app data directory, alongside 10 savestate slots (`slot0.state` through `slot9.state`). Loading a savestate never overwrites memory card saves.
+- **Controls and settings:** See [Using ps1emu](using.md) for the complete control bindings, CLI options, and menu settings table (including native CPU/GPU backends and all default-built optional extras).
+- **Saves and savestates:** Two 128 KiB memory card slots (`bu00:` and `bu10:`) persist per game under the app data directory, alongside 10 savestate slots (`slot0.state` through `slot9.state`). Before loading a state with different memory card data, `forge-app` backs up the previous card file beside itself (`*.before-state-*.sav`); see [Savestates](savestates.md).
 - **Libretro / C API core:** Build the shared library (`libps1emu_libretro.so`, `.dylib`, or `.dll`) with:
 
 ```sh

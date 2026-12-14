@@ -17,7 +17,10 @@ use crate::dma::Dma;
 use crate::exe::{KernelStub, handle_sideload_trap};
 use crate::sio::{ControllerKind, Sio0};
 use crate::timers::Timers;
-use crate::{DmaChannel, Irq, MAIN_RAM_BYTES, PowerOn, Region, SCRATCHPAD_BYTES};
+use crate::{
+    DmaChannel, EXPANDED_RAM_BYTES, Irq, MAIN_RAM_BYTES, PgxpBusHook, PowerOn, Region,
+    SCRATCHPAD_BYTES,
+};
 
 /// Approximate CPU cycles per NTSC scanline (`33_868_800 / (59.94 * 263) ≈ 2153`).
 pub const NTSC_CYCLES_PER_LINE: u64 = 2153;
@@ -35,8 +38,10 @@ pub const PAL_VBLANK_LINE: u32 = 256;
 
 /// All motherboard devices and memories behind the [`Bus`] trait.
 pub struct BusState {
-    /// 2 MiB Main RAM.
-    pub ram: Box<[u8; MAIN_RAM_BYTES]>,
+    /// Main RAM (`MAIN_RAM_BYTES` = 2 MiB stock, or `EXPANDED_RAM_BYTES` = 8 MiB expanded).
+    pub ram: Box<[u8]>,
+    /// Active Main RAM address wrap mask (`0x001F_FFFF` for 2 MiB, `0x007F_FFFF` for 8 MiB).
+    ram_mask: u32,
     /// 1 KiB Scratchpad SRAM (`0x1F80_0000..0x1F80_03FF`).
     pub scratchpad: Box<[u8; SCRATCHPAD_BYTES]>,
     /// Built-in 512 KiB BIOS ROM (`0x1FC0_0000..0x1FC7_FFFF`).
@@ -91,51 +96,109 @@ pub struct BusState {
     pub watch_bios_reads: bool,
     /// Developer-only: recorded BIOS ROM byte offsets read while `watch_bios_reads` is active.
     pub watched_bios_reads: Vec<u32>,
-    /// Derived 4 KiB Main RAM page dirty bitmap fallback (`512` pages = `2 MiB`) for native JIT invalidation.
-    jit_dirty_pages: [u64; 8],
+    /// Derived 4 KiB Main RAM page dirty bitmap fallback (`2048` pages = `8 MiB`) for native JIT invalidation.
+    jit_dirty_pages: [u64; 32],
+    /// Fast flag set whenever any bit in `jit_dirty_pages` is non-zero.
+    jit_dirty_pages_any: bool,
     /// Derived fine-grained `(ram_offset, byte_len)` dirty ranges for O(1) 64-byte JIT invalidation.
     jit_dirty_ranges: [(u32, u32); 16],
     /// Number of valid entries in `jit_dirty_ranges`.
     jit_dirty_range_count: u8,
     /// Derived full-invalidation flag set by BIOS `FlushCache`, reset, or savestate load.
     jit_flush_all: bool,
+    /// Optional external PGXP bus hook (not serialized; zero cost when `None`).
+    pgxp: Option<Box<dyn PgxpBusHook>>,
 }
 
-forge_state::state_struct!(BusState {
-    ram,
-    scratchpad,
-    bios,
-    gte,
-    gpu,
-    spu,
-    cdrom,
-    mdec,
-    dma,
-    sio0,
-    timers,
-    kernel,
-    i_stat,
-    i_mask,
-    mem_ctrl,
-    ram_size,
-    region,
-    current_cycle,
-    scanline,
-    next_scanline_cycle,
-    next_event_cycle,
-    spu_dma_done_cycle,
-    frame_count,
-    power_on,
-} skip { audio_samples, watch_bios_reads, watched_bios_reads, jit_dirty_pages, jit_dirty_ranges, jit_dirty_range_count, jit_flush_all });
+impl forge_state::Stateful for BusState {
+    fn state(&mut self, io: &mut forge_state::StateIo) {
+        let Self {
+            ram,
+            ram_mask: _,
+            scratchpad,
+            bios,
+            gte,
+            gpu,
+            spu,
+            cdrom,
+            mdec,
+            dma,
+            sio0,
+            timers,
+            kernel,
+            i_stat,
+            i_mask,
+            mem_ctrl,
+            ram_size,
+            region,
+            current_cycle,
+            scanline,
+            next_scanline_cycle,
+            next_event_cycle,
+            spu_dma_done_cycle,
+            frame_count,
+            audio_samples: _,
+            power_on,
+            watch_bios_reads: _,
+            watched_bios_reads: _,
+            jit_dirty_pages: _,
+            jit_dirty_pages_any: _,
+            jit_dirty_ranges: _,
+            jit_dirty_range_count: _,
+            jit_flush_all: _,
+            pgxp: _,
+        } = self;
+        // Always serialize the low 2 MiB inline so legacy v1/v2 layouts stay bit-exact.
+        io.bytes(&mut ram[..MAIN_RAM_BYTES]);
+        io.io(scratchpad);
+        io.io(bios);
+        io.io(gte);
+        io.io(gpu);
+        io.io(spu);
+        io.io(cdrom);
+        io.io(mdec);
+        io.io(dma);
+        io.io(sio0);
+        io.io(timers);
+        io.io(kernel);
+        io.io(i_stat);
+        io.io(i_mask);
+        io.io(mem_ctrl);
+        io.io(ram_size);
+        io.io(region);
+        io.io(current_cycle);
+        io.io(scanline);
+        io.io(next_scanline_cycle);
+        io.io(next_event_cycle);
+        io.io(spu_dma_done_cycle);
+        io.io(frame_count);
+        io.io(power_on);
+    }
+}
 
 impl BusState {
-    /// Allocate and reset all PlayStation memories and peripherals.
+    #[inline]
+    const fn normalize_ram_bytes(ram_bytes: usize) -> usize {
+        if ram_bytes > MAIN_RAM_BYTES { EXPANDED_RAM_BYTES } else { MAIN_RAM_BYTES }
+    }
+
+    #[inline]
+    const fn default_ram_size_reg(ram_bytes: usize) -> u32 {
+        if ram_bytes > MAIN_RAM_BYTES { 0x0000_0888 } else { 0x0000_0B88 }
+    }
+
+    /// Allocate and reset all PlayStation memories and peripherals with stock 2 MiB Main RAM.
     pub fn new(region: Region, power_on: PowerOn) -> Self {
+        Self::new_with_ram(region, power_on, MAIN_RAM_BYTES)
+    }
+
+    /// Allocate and reset all PlayStation memories and peripherals with the requested Main RAM
+    /// size (`MAIN_RAM_BYTES` for stock 2 MiB or `EXPANDED_RAM_BYTES` for expanded 8 MiB).
+    pub fn new_with_ram(region: Region, power_on: PowerOn, ram_bytes: usize) -> Self {
+        let size = Self::normalize_ram_bytes(ram_bytes);
         let mut bus = Self {
-            ram: vec![power_on.ram_fill; MAIN_RAM_BYTES]
-                .into_boxed_slice()
-                .try_into()
-                .expect("exact Main RAM size"),
+            ram: vec![power_on.ram_fill; size].into_boxed_slice(),
+            ram_mask: (size - 1) as u32,
             scratchpad: vec![0u8; SCRATCHPAD_BYTES]
                 .into_boxed_slice()
                 .try_into()
@@ -163,7 +226,7 @@ impl BusState {
                 0x0007_0777,
                 0x0003_1125,
             ],
-            ram_size: 0x0000_0B88,
+            ram_size: Self::default_ram_size_reg(size),
             region,
             current_cycle: 0,
             scanline: 0,
@@ -175,10 +238,12 @@ impl BusState {
             power_on,
             watch_bios_reads: false,
             watched_bios_reads: Vec::new(),
-            jit_dirty_pages: [0; 8],
+            jit_dirty_pages: [0; 32],
+            jit_dirty_pages_any: false,
             jit_dirty_ranges: [(0, 0); 16],
             jit_dirty_range_count: 0,
             jit_flush_all: true,
+            pgxp: None,
         };
         bus.cdrom.set_region(match region {
             Region::Ntsc => CdRegion::NtscU,
@@ -186,6 +251,65 @@ impl BusState {
         });
         bus.recompute_next_event();
         bus
+    }
+
+    /// Active Main RAM capacity in bytes (`2 MiB` stock or `8 MiB` expanded).
+    #[must_use]
+    #[inline]
+    pub fn ram_bytes(&self) -> usize {
+        self.ram.len()
+    }
+
+    /// Active physical Main RAM address wrap mask (`0x001F_FFFF` for 2 MiB, `0x007F_FFFF` for 8 MiB).
+    #[must_use]
+    #[inline]
+    pub const fn ram_mask(&self) -> u32 {
+        self.ram_mask
+    }
+
+    /// Reconfigure Main RAM capacity (`MAIN_RAM_BYTES` or `EXPANDED_RAM_BYTES`), filling
+    /// Main RAM with `power_on.ram_fill` and flushing JIT invalidation state.
+    pub fn set_ram_bytes(&mut self, ram_bytes: usize) {
+        let size = Self::normalize_ram_bytes(ram_bytes);
+        if self.ram.len() != size {
+            self.ram = vec![self.power_on.ram_fill; size].into_boxed_slice();
+        } else {
+            self.ram.fill(self.power_on.ram_fill);
+        }
+        self.ram_mask = (size - 1) as u32;
+        self.ram_size = Self::default_ram_size_reg(size);
+        self.jit_dirty_pages = [0; 32];
+        self.jit_dirty_pages_any = false;
+        self.jit_dirty_range_count = 0;
+        self.jit_flush_all = true;
+    }
+
+    /// Resize Main RAM to `ram_bytes` while preserving the low 2 MiB (used by savestate load).
+    pub(crate) fn set_ram_bytes_preserve_low(&mut self, ram_bytes: usize) {
+        let size = Self::normalize_ram_bytes(ram_bytes);
+        if self.ram.len() != size {
+            let mut next = vec![0u8; size].into_boxed_slice();
+            next[..MAIN_RAM_BYTES].copy_from_slice(&self.ram[..MAIN_RAM_BYTES]);
+            self.ram = next;
+        }
+        self.ram_mask = (size - 1) as u32;
+        self.jit_dirty_pages = [0; 32];
+        self.jit_dirty_pages_any = false;
+        self.jit_dirty_range_count = 0;
+        self.jit_flush_all = true;
+    }
+
+    /// Serialize or restore optional expanded 8 MiB Main RAM metadata and upper 6 MiB payload.
+    pub(crate) fn state_expanded_ram(&mut self, io: &mut forge_state::StateIo) {
+        let mut is_8m = self.ram.len() > MAIN_RAM_BYTES;
+        io.io(&mut is_8m);
+        if io.loading() {
+            let target = if is_8m { EXPANDED_RAM_BYTES } else { MAIN_RAM_BYTES };
+            self.set_ram_bytes_preserve_low(target);
+        }
+        if is_8m {
+            io.bytes(&mut self.ram[MAIN_RAM_BYTES..EXPANDED_RAM_BYTES]);
+        }
     }
 
     /// Reset all peripherals and memories without reallocating buffers.
@@ -204,17 +328,70 @@ impl BusState {
         self.kernel.reset();
         self.i_stat = 0;
         self.i_mask = 0;
-        self.ram_size = 0x0000_0B88;
+        self.ram_size = Self::default_ram_size_reg(self.ram.len());
         self.current_cycle = 0;
         self.scanline = 0;
         self.next_scanline_cycle = Self::cycles_per_line_for(self.region);
         self.spu_dma_done_cycle = u64::MAX;
         self.frame_count = 0;
         self.audio_samples.clear();
-        self.jit_dirty_pages = [0; 8];
+        self.jit_dirty_pages = [0; 32];
+        self.jit_dirty_pages_any = false;
         self.jit_dirty_range_count = 0;
         self.jit_flush_all = true;
+        self.reset_pgxp();
         self.recompute_next_event();
+    }
+
+    /// Attach or detach a PGXP bus hook.
+    pub fn set_pgxp(&mut self, hook: Option<Box<dyn PgxpBusHook>>) {
+        self.pgxp = hook;
+    }
+
+    /// Returns `true` when a PGXP hook is attached.
+    #[inline(always)]
+    pub fn has_pgxp(&self) -> bool {
+        self.pgxp.is_some()
+    }
+
+    /// Returns `true` when the attached PGXP hook requires per-instruction CPU GPR tracking.
+    #[inline(always)]
+    pub fn pgxp_needs_cpu(&self) -> bool {
+        self.pgxp.as_deref().is_some_and(PgxpBusHook::needs_cpu_tracking)
+    }
+
+    /// Reset any attached PGXP shadow state.
+    pub fn reset_pgxp(&mut self) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.reset();
+        }
+    }
+
+    /// Invalidate the 32-bit PGXP shadow word covering Main RAM byte offset `ram_offset`.
+    #[cold]
+    #[inline(never)]
+    pub fn pgxp_invalidate_ram(&mut self, ram_offset: usize) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.invalidate_ram_word(ram_offset);
+        }
+    }
+
+    /// Invalidate all PGXP shadow words overlapping Main RAM byte range `[start..start + len]`.
+    #[cold]
+    #[inline(never)]
+    pub fn pgxp_invalidate_ram_range(&mut self, start: usize, len: usize) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.invalidate_ram_range(start, len);
+        }
+    }
+
+    /// Invalidate the 32-bit PGXP shadow word covering Scratchpad byte offset `sp_offset`.
+    #[cold]
+    #[inline(never)]
+    pub fn pgxp_invalidate_scratchpad(&mut self, sp_offset: usize) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.invalidate_scratchpad_word(sp_offset);
+        }
     }
 
     /// Mark a physical Main RAM byte range `[start..start + len]` dirty for JIT invalidation.
@@ -223,22 +400,26 @@ impl BusState {
         if len == 0 {
             return;
         }
-        let s = (start & (MAIN_RAM_BYTES - 1)) as u32;
-        let l = len.min(MAIN_RAM_BYTES) as u32;
+        let ram_len = self.ram.len();
+        let ram_mask = self.ram_mask as usize;
+        let s = (start & ram_mask) as u32;
+        let l = len.min(ram_len) as u32;
         let count = self.jit_dirty_range_count as usize;
         if count < self.jit_dirty_ranges.len() {
             self.jit_dirty_ranges[count] = (s, l);
             self.jit_dirty_range_count = (count + 1) as u8;
             return;
         }
+        let total_pages = ram_len >> 12;
         let first = (s as usize) >> 12;
-        let last = ((start + len - 1) & (MAIN_RAM_BYTES - 1)) >> 12;
+        let last = ((start + len - 1) & ram_mask) >> 12;
+        self.jit_dirty_pages_any = true;
         if first <= last {
             for p in first..=last {
                 self.jit_dirty_pages[p >> 6] |= 1u64 << (p & 63);
             }
         } else {
-            for p in first..512 {
+            for p in first..total_pages {
                 self.jit_dirty_pages[p >> 6] |= 1u64 << (p & 63);
             }
             for p in 0..=last {
@@ -256,16 +437,20 @@ impl BusState {
     /// Fast check whether any JIT invalidation work is pending.
     #[inline(always)]
     pub fn has_jit_dirty(&self) -> bool {
-        self.jit_flush_all || self.jit_dirty_range_count != 0
+        self.jit_flush_all || self.jit_dirty_range_count != 0 || self.jit_dirty_pages_any
     }
 
     /// Drain pending JIT invalidation state: `(flush_all, ranges, range_count, overflow_4k_pages)`.
     #[inline]
-    pub fn take_jit_dirty(&mut self) -> (bool, [(u32, u32); 16], usize, [u64; 8]) {
+    pub fn take_jit_dirty(&mut self) -> (bool, [(u32, u32); 16], usize, [u64; 32]) {
         let all = core::mem::take(&mut self.jit_flush_all);
         let count = core::mem::take(&mut self.jit_dirty_range_count) as usize;
         let ranges = self.jit_dirty_ranges;
-        let pages = core::mem::take(&mut self.jit_dirty_pages);
+        let pages = if core::mem::take(&mut self.jit_dirty_pages_any) {
+            core::mem::take(&mut self.jit_dirty_pages)
+        } else {
+            [0; 32]
+        };
         (all, ranges, count, pages)
     }
 
@@ -275,6 +460,7 @@ impl BusState {
     pub fn clone_shared(&self) -> Self {
         Self {
             ram: self.ram.clone(),
+            ram_mask: self.ram_mask,
             scratchpad: self.scratchpad.clone(),
             bios: self.bios.clone(),
             gte: self.gte.clone(),
@@ -301,10 +487,12 @@ impl BusState {
             power_on: self.power_on,
             watch_bios_reads: false,
             watched_bios_reads: Vec::new(),
-            jit_dirty_pages: [0; 8],
+            jit_dirty_pages: [0; 32],
+            jit_dirty_pages_any: false,
             jit_dirty_ranges: [(0, 0); 16],
             jit_dirty_range_count: 0,
             jit_flush_all: true,
+            pgxp: None,
         }
     }
 
@@ -381,6 +569,9 @@ impl BusState {
                 self.scanline = 0;
                 self.frame_count += 1;
                 self.timers.on_vblank_end(line_cycle);
+                if let Some(pgxp) = self.pgxp.as_mut() {
+                    pgxp.on_frame_end();
+                }
             }
             self.gpu.set_scanline_status(
                 self.scanline,
@@ -429,18 +620,24 @@ impl BusState {
 
     #[inline(always)]
     fn ram_write32(&mut self, addr: u32, val: u32) {
-        let idx = (addr & 0x001F_FFFC) as usize;
+        let idx = (addr & self.ram_mask & !3) as usize;
         let [b0, b1, b2, b3] = val.to_le_bytes();
         self.ram[idx] = b0;
         self.ram[idx + 1] = b1;
         self.ram[idx + 2] = b2;
         self.ram[idx + 3] = b3;
         self.mark_ram_dirty(idx, 4);
+        if self.pgxp.is_some() {
+            self.pgxp_invalidate_ram(idx);
+        }
     }
 
     /// Execute an active DMA channel transfer.
     fn run_dma(&mut self, ch_idx: usize) {
         let ch = self.dma.channels[ch_idx];
+        let ram_len = self.ram.len();
+        let ram_mask = self.ram_mask;
+        let word_mask = ram_mask & !3;
         match ch_idx {
             // DMA6: OTC (reverse linked-list ordering table clear)
             x if x == DmaChannel::Otc as usize => {
@@ -450,9 +647,9 @@ impl BusState {
                 }
                 let mut addr = ch.madr & 0x00FF_FFFC;
                 let byte_len = (words as usize) * 4;
-                let start_off = (addr & 0x001F_FFFC) as usize;
-                // Fast path: entire reverse clear lies strictly within one 2 MiB bank inside
-                // the 8 MiB RAM mirror without wrapping past offset 0.
+                let start_off = (addr & word_mask) as usize;
+                // Fast path: entire reverse clear lies strictly within Main RAM
+                // inside the 8 MiB RAM window without wrapping past offset 0.
                 if addr < 0x0080_0000 && start_off + 4 >= byte_len {
                     let lo = start_off + 4 - byte_len;
                     let slice = &mut self.ram[lo..start_off + 4];
@@ -466,13 +663,15 @@ impl BusState {
                         prev += 4;
                     }
                     self.mark_ram_dirty(lo, byte_len);
+                    if self.pgxp.is_some() {
+                        self.pgxp_invalidate_ram_range(lo, byte_len);
+                    }
                     addr = addr.wrapping_sub(words * 4) & 0x00FF_FFFF;
                 } else {
                     for i in 0..words {
                         let next_addr = addr.wrapping_sub(4) & 0x00FF_FFFF;
-                        let val =
-                            if i + 1 == words { 0x00FF_FFFF } else { next_addr & 0x001F_FFFF };
-                        // Only write if address is within the 8 MiB RAM mirror window.
+                        let val = if i + 1 == words { 0x00FF_FFFF } else { next_addr & ram_mask };
+                        // Only write if address is within the 8 MiB RAM window.
                         if addr < 0x0080_0000 {
                             self.ram_write32(addr, val);
                         }
@@ -501,16 +700,31 @@ impl BusState {
                             let header = self.ram_read32(addr);
                             let count = (header >> 24) as usize;
                             if count > 0 {
-                                let start = (addr.wrapping_add(4) & 0x001F_FFFC) as usize;
-                                let byte_len = count * 4;
-                                if start + byte_len <= MAIN_RAM_BYTES {
-                                    self.gpu.write_gp0_bytes(&self.ram[start..start + byte_len]);
-                                } else {
+                                if self.pgxp.is_some() {
                                     let mut cur = addr;
                                     for _ in 0..count {
-                                        cur = cur.wrapping_add(4) & 0x001F_FFFC;
+                                        cur = cur.wrapping_add(4) & word_mask;
+                                        let word_off = cur as usize;
                                         let word = self.ram_read32(cur);
-                                        self.gpu.write_gp0(word);
+                                        let vert = self
+                                            .pgxp
+                                            .as_deref()
+                                            .and_then(|p| p.lookup_dma_vertex(word_off, word));
+                                        self.gpu.write_gp0_pgxp(word, vert);
+                                    }
+                                } else {
+                                    let start = (addr.wrapping_add(4) & word_mask) as usize;
+                                    let byte_len = count * 4;
+                                    if start + byte_len <= ram_len {
+                                        self.gpu
+                                            .write_gp0_bytes(&self.ram[start..start + byte_len]);
+                                    } else {
+                                        let mut cur = addr;
+                                        for _ in 0..count {
+                                            cur = cur.wrapping_add(4) & word_mask;
+                                            let word = self.ram_read32(cur);
+                                            self.gpu.write_gp0(word);
+                                        }
                                     }
                                 }
                             }
@@ -531,9 +745,20 @@ impl BusState {
                         let step = ch.step();
                         let mut addr = ch.madr & 0x00FF_FFFC;
                         let byte_len = (total as usize) * 4;
-                        let start = (addr & 0x001F_FFFC) as usize;
+                        let start = (addr & word_mask) as usize;
                         if ch.from_ram() {
-                            if step == 4 && start + byte_len <= MAIN_RAM_BYTES {
+                            if self.pgxp.is_some() {
+                                for _ in 0..total {
+                                    let word_off = (addr & word_mask) as usize;
+                                    let word = self.ram_read32(addr);
+                                    let vert = self
+                                        .pgxp
+                                        .as_deref()
+                                        .and_then(|p| p.lookup_dma_vertex(word_off, word));
+                                    self.gpu.write_gp0_pgxp(word, vert);
+                                    addr = addr.wrapping_add_signed(step) & 0x00FF_FFFC;
+                                }
+                            } else if step == 4 && start + byte_len <= ram_len {
                                 self.gpu.write_gp0_bytes(&self.ram[start..start + byte_len]);
                                 addr = addr.wrapping_add(total * 4) & 0x00FF_FFFC;
                             } else {
@@ -568,10 +793,13 @@ impl BusState {
                 let step = ch.step();
                 let mut addr = ch.madr & 0x00FF_FFFC;
                 let byte_len = (words as usize) * 4;
-                let start = (addr & 0x001F_FFFC) as usize;
-                if step == 4 && start + byte_len <= MAIN_RAM_BYTES {
+                let start = (addr & word_mask) as usize;
+                if step == 4 && start + byte_len <= ram_len {
                     self.cdrom.read_dma_slice(&mut self.ram[start..start + byte_len]);
                     self.mark_ram_dirty(start, byte_len);
+                    if self.pgxp.is_some() {
+                        self.pgxp_invalidate_ram_range(start, byte_len);
+                    }
                 } else {
                     for _ in 0..words {
                         let word = self.cdrom.read_dma_word();
@@ -619,9 +847,9 @@ impl BusState {
                     }
                     self.catch_up_spu();
                     let byte_len = (words as usize) * 4;
-                    let start = (addr & 0x001F_FFFC) as usize;
+                    let start = (addr & word_mask) as usize;
                     if ch.from_ram() {
-                        if step == 4 && start + byte_len <= MAIN_RAM_BYTES {
+                        if step == 4 && start + byte_len <= ram_len {
                             self.spu.write_dma_bytes(&self.ram[start..start + byte_len]);
                             addr = addr.wrapping_add(words * 4) & 0x00FF_FFFC;
                         } else {
@@ -631,9 +859,12 @@ impl BusState {
                                 addr = addr.wrapping_add_signed(step) & 0x00FF_FFFC;
                             }
                         }
-                    } else if step == 4 && start + byte_len <= MAIN_RAM_BYTES {
+                    } else if step == 4 && start + byte_len <= ram_len {
                         self.spu.read_dma_bytes(&mut self.ram[start..start + byte_len]);
                         self.mark_ram_dirty(start, byte_len);
+                        if self.pgxp.is_some() {
+                            self.pgxp_invalidate_ram_range(start, byte_len);
+                        }
                         addr = addr.wrapping_add(words * 4) & 0x00FF_FFFC;
                     } else {
                         for _ in 0..words {
@@ -800,7 +1031,14 @@ impl BusState {
                 }
                 self.recompute_next_event();
             }
-            0x1F80_1810 => self.gpu.write_gp0(value),
+            0x1F80_1810 => {
+                if let Some(pgxp) = self.pgxp.as_mut() {
+                    let vert = pgxp.lookup_direct_gp0(value);
+                    self.gpu.write_gp0_pgxp(value, vert);
+                } else {
+                    self.gpu.write_gp0(value);
+                }
+            }
             0x1F80_1814 => {
                 self.gpu.write_gp1(value);
                 self.timers.set_dotclock_div(self.gpu.dotclock_div());
@@ -974,9 +1212,14 @@ impl BusState {
 
 impl Bus for BusState {
     #[inline(always)]
+    fn ram_mask(&self) -> u32 {
+        self.ram_mask
+    }
+
+    #[inline(always)]
     fn fetch32(&mut self, phys_addr: u32) -> u32 {
         if phys_addr < 0x0080_0000 {
-            let idx = (phys_addr & 0x001F_FFFC) as usize;
+            let idx = (phys_addr & self.ram_mask & !3) as usize;
             return u32::from_le_bytes([
                 self.ram[idx],
                 self.ram[idx + 1],
@@ -990,7 +1233,7 @@ impl Bus for BusState {
     #[inline(always)]
     fn fetch_line4(&mut self, base_addr: u32) -> [u32; 4] {
         if base_addr < 0x0080_0000 {
-            let idx = (base_addr & 0x001F_FFF0) as usize;
+            let idx = (base_addr & self.ram_mask & !0xF) as usize;
             let s = &self.ram[idx..idx + 16];
             return [
                 u32::from_le_bytes([s[0], s[1], s[2], s[3]]),
@@ -1019,42 +1262,50 @@ impl Bus for BusState {
 
     #[inline(always)]
     fn ram_read8(&mut self, phys_addr: u32) -> u8 {
-        self.ram[(phys_addr & 0x001F_FFFF) as usize]
+        self.ram[(phys_addr & self.ram_mask) as usize]
     }
 
     #[inline(always)]
     fn ram_read16(&mut self, phys_addr: u32) -> u16 {
-        let idx = (phys_addr & 0x001F_FFFE) as usize;
+        let idx = (phys_addr & self.ram_mask & !1) as usize;
         u16::from_le_bytes([self.ram[idx], self.ram[idx + 1]])
     }
 
     #[inline(always)]
     fn ram_read32(&mut self, phys_addr: u32) -> u32 {
-        let idx = (phys_addr & 0x001F_FFFC) as usize;
+        let idx = (phys_addr & self.ram_mask & !3) as usize;
         u32::from_le_bytes([self.ram[idx], self.ram[idx + 1], self.ram[idx + 2], self.ram[idx + 3]])
     }
 
     #[inline(always)]
     fn ram_write8(&mut self, phys_addr: u32, value: u8) {
-        let idx = (phys_addr & 0x001F_FFFF) as usize;
+        let idx = (phys_addr & self.ram_mask) as usize;
         self.ram[idx] = value;
         let page = idx >> 12;
         self.jit_dirty_pages[page >> 6] |= 1u64 << (page & 63);
+        self.jit_dirty_pages_any = true;
+        if self.pgxp.is_some() {
+            self.pgxp_invalidate_ram(idx);
+        }
     }
 
     #[inline(always)]
     fn ram_write16(&mut self, phys_addr: u32, value: u16) {
-        let idx = (phys_addr & 0x001F_FFFE) as usize;
+        let idx = (phys_addr & self.ram_mask & !1) as usize;
         let b = value.to_le_bytes();
         self.ram[idx] = b[0];
         self.ram[idx + 1] = b[1];
         let page = idx >> 12;
         self.jit_dirty_pages[page >> 6] |= 1u64 << (page & 63);
+        self.jit_dirty_pages_any = true;
+        if self.pgxp.is_some() {
+            self.pgxp_invalidate_ram(idx);
+        }
     }
 
     #[inline(always)]
     fn ram_write32(&mut self, phys_addr: u32, value: u32) {
-        let idx = (phys_addr & 0x001F_FFFC) as usize;
+        let idx = (phys_addr & self.ram_mask & !3) as usize;
         let b = value.to_le_bytes();
         self.ram[idx] = b[0];
         self.ram[idx + 1] = b[1];
@@ -1062,6 +1313,10 @@ impl Bus for BusState {
         self.ram[idx + 3] = b[3];
         let page = idx >> 12;
         self.jit_dirty_pages[page >> 6] |= 1u64 << (page & 63);
+        self.jit_dirty_pages_any = true;
+        if self.pgxp.is_some() {
+            self.pgxp_invalidate_ram(idx);
+        }
     }
 
     #[inline(always)]
@@ -1088,7 +1343,11 @@ impl Bus for BusState {
 
     #[inline(always)]
     fn scratchpad_write8(&mut self, phys_addr: u32, value: u8) {
-        self.scratchpad[(phys_addr & 0x3FF) as usize] = value;
+        let idx = (phys_addr & 0x3FF) as usize;
+        self.scratchpad[idx] = value;
+        if self.pgxp.is_some() {
+            self.pgxp_invalidate_scratchpad(idx);
+        }
     }
 
     #[inline(always)]
@@ -1097,6 +1356,9 @@ impl Bus for BusState {
         let b = value.to_le_bytes();
         self.scratchpad[idx] = b[0];
         self.scratchpad[idx + 1] = b[1];
+        if self.pgxp.is_some() {
+            self.pgxp_invalidate_scratchpad(idx);
+        }
     }
 
     #[inline(always)]
@@ -1107,12 +1369,15 @@ impl Bus for BusState {
         self.scratchpad[idx + 1] = b[1];
         self.scratchpad[idx + 2] = b[2];
         self.scratchpad[idx + 3] = b[3];
+        if self.pgxp.is_some() {
+            self.pgxp_invalidate_scratchpad(idx);
+        }
     }
 
     #[inline(always)]
     fn read8(&mut self, phys_addr: u32) -> u8 {
         if phys_addr < 0x0080_0000 {
-            return self.ram[(phys_addr & 0x001F_FFFF) as usize];
+            return self.ram[(phys_addr & self.ram_mask) as usize];
         }
         if (0x1F80_0000..0x1F80_0400).contains(&phys_addr) {
             return self.scratchpad[(phys_addr & 0x3FF) as usize];
@@ -1123,7 +1388,7 @@ impl Bus for BusState {
     #[inline(always)]
     fn read16(&mut self, phys_addr: u32) -> u16 {
         if phys_addr < 0x0080_0000 {
-            let idx = (phys_addr & 0x001F_FFFE) as usize;
+            let idx = (phys_addr & self.ram_mask & !1) as usize;
             return u16::from_le_bytes([self.ram[idx], self.ram[idx + 1]]);
         }
         if (0x1F80_0000..0x1F80_0400).contains(&phys_addr) {
@@ -1136,7 +1401,7 @@ impl Bus for BusState {
     #[inline(always)]
     fn read32(&mut self, phys_addr: u32) -> u32 {
         if phys_addr < 0x0080_0000 {
-            let idx = (phys_addr & 0x001F_FFFC) as usize;
+            let idx = (phys_addr & self.ram_mask & !3) as usize;
             return u32::from_le_bytes([
                 self.ram[idx],
                 self.ram[idx + 1],
@@ -1159,14 +1424,22 @@ impl Bus for BusState {
     #[inline(always)]
     fn write8(&mut self, phys_addr: u32, value: u8) {
         if phys_addr < 0x0080_0000 {
-            let idx = (phys_addr & 0x001F_FFFF) as usize;
+            let idx = (phys_addr & self.ram_mask) as usize;
             self.ram[idx] = value;
             let page = idx >> 12;
             self.jit_dirty_pages[page >> 6] |= 1u64 << (page & 63);
+            self.jit_dirty_pages_any = true;
+            if self.pgxp.is_some() {
+                self.pgxp_invalidate_ram(idx);
+            }
             return;
         }
         if (0x1F80_0000..0x1F80_0400).contains(&phys_addr) {
-            self.scratchpad[(phys_addr & 0x3FF) as usize] = value;
+            let idx = (phys_addr & 0x3FF) as usize;
+            self.scratchpad[idx] = value;
+            if self.pgxp.is_some() {
+                self.pgxp_invalidate_scratchpad(idx);
+            }
             return;
         }
         self.write8_slow(phys_addr, value);
@@ -1175,12 +1448,16 @@ impl Bus for BusState {
     #[inline(always)]
     fn write16(&mut self, phys_addr: u32, value: u16) {
         if phys_addr < 0x0080_0000 {
-            let idx = (phys_addr & 0x001F_FFFE) as usize;
+            let idx = (phys_addr & self.ram_mask & !1) as usize;
             let [b0, b1] = value.to_le_bytes();
             self.ram[idx] = b0;
             self.ram[idx + 1] = b1;
             let page = idx >> 12;
             self.jit_dirty_pages[page >> 6] |= 1u64 << (page & 63);
+            self.jit_dirty_pages_any = true;
+            if self.pgxp.is_some() {
+                self.pgxp_invalidate_ram(idx);
+            }
             return;
         }
         if (0x1F80_0000..0x1F80_0400).contains(&phys_addr) {
@@ -1188,6 +1465,9 @@ impl Bus for BusState {
             let [b0, b1] = value.to_le_bytes();
             self.scratchpad[idx] = b0;
             self.scratchpad[idx + 1] = b1;
+            if self.pgxp.is_some() {
+                self.pgxp_invalidate_scratchpad(idx);
+            }
             return;
         }
         self.write16_slow(phys_addr, value);
@@ -1196,7 +1476,7 @@ impl Bus for BusState {
     #[inline(always)]
     fn write32(&mut self, phys_addr: u32, value: u32) {
         if phys_addr < 0x0080_0000 {
-            let idx = (phys_addr & 0x001F_FFFC) as usize;
+            let idx = (phys_addr & self.ram_mask & !3) as usize;
             let [b0, b1, b2, b3] = value.to_le_bytes();
             self.ram[idx] = b0;
             self.ram[idx + 1] = b1;
@@ -1204,6 +1484,10 @@ impl Bus for BusState {
             self.ram[idx + 3] = b3;
             let page = idx >> 12;
             self.jit_dirty_pages[page >> 6] |= 1u64 << (page & 63);
+            self.jit_dirty_pages_any = true;
+            if self.pgxp.is_some() {
+                self.pgxp_invalidate_ram(idx);
+            }
             return;
         }
         if (0x1F80_0000..0x1F80_0400).contains(&phys_addr) {
@@ -1213,6 +1497,9 @@ impl Bus for BusState {
             self.scratchpad[idx + 1] = b1;
             self.scratchpad[idx + 2] = b2;
             self.scratchpad[idx + 3] = b3;
+            if self.pgxp.is_some() {
+                self.pgxp_invalidate_scratchpad(idx);
+            }
             return;
         }
         self.write_io32(phys_addr, value);
@@ -1255,7 +1542,93 @@ impl Bus for BusState {
 
     #[inline(always)]
     fn cop2_command(&mut self, opcode: u32) -> u32 {
-        self.gte.execute(opcode)
+        if let Some(pgxp) = self.pgxp.as_deref_mut() {
+            self.gte.execute_with_hook(opcode, pgxp)
+        } else {
+            self.gte.execute(opcode)
+        }
+    }
+
+    #[inline(always)]
+    fn cpu_shadow_tracking_enabled(&self) -> bool {
+        self.pgxp_needs_cpu()
+    }
+
+    #[inline(always)]
+    fn on_cop2_mtc2(&mut self, gte_reg: u8, value: u32) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_mtc2(gte_reg, value);
+        }
+    }
+
+    #[inline(always)]
+    fn on_cop2_swc2(&mut self, gte_reg: u8, phys_addr: u32, value: u32) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_swc2(gte_reg, phys_addr, value);
+        }
+    }
+
+    #[inline(always)]
+    fn on_cop2_lwc2(&mut self, gte_reg: u8, phys_addr: u32, value: u32) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_lwc2(gte_reg, phys_addr, value);
+        }
+    }
+
+    #[inline(always)]
+    fn on_cpu_commit_load_delay(&mut self, pending_reg: u8) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_cpu_commit_load_delay(pending_reg);
+        }
+    }
+
+    #[inline(always)]
+    fn on_cpu_gpr_move(&mut self, dst: u8, src: u8, val: u32, pending_reg: u8) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_cpu_gpr_move(dst, src, val, pending_reg);
+        }
+    }
+
+    #[inline(always)]
+    fn on_cpu_gpr_invalidate(&mut self, dst: u8, pending_reg: u8) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_cpu_gpr_invalidate(dst, pending_reg);
+        }
+    }
+
+    #[inline(always)]
+    fn on_cpu_mfc2(&mut self, dst: u8, gte_reg: u8, val: u32, pending_reg: u8) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_cpu_mfc2(dst, gte_reg, val, pending_reg);
+        }
+    }
+
+    #[inline(always)]
+    fn on_cpu_mtc2(&mut self, src: u8, gte_reg: u8, val: u32) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_cpu_mtc2(src, gte_reg, val);
+        }
+    }
+
+    #[inline(always)]
+    fn on_cpu_lw(&mut self, dst: u8, phys_addr: u32, val: u32, pending_reg: u8) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_cpu_lw(dst, phys_addr, val, pending_reg);
+        }
+    }
+
+    #[inline(always)]
+    fn on_cpu_load_invalidate(&mut self, dst: u8, pending_reg: u8) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_cpu_load_invalidate(dst, pending_reg);
+        }
+    }
+
+    #[inline(always)]
+    fn on_cpu_sw(&mut self, src: u8, phys_addr: u32, val: u32) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_cpu_sw(src, phys_addr, val);
+        }
     }
 
     fn on_bios_trap(&mut self, cpu: &mut Cpu, code: u32) -> bool {
@@ -1278,9 +1651,11 @@ impl Bus for BusState {
                 tty: &mut self.kernel.tty,
                 events_dirty: false,
                 jit_dirty_pages: &mut self.jit_dirty_pages,
+                jit_dirty_pages_any: &mut self.jit_dirty_pages_any,
                 jit_dirty_ranges: &mut self.jit_dirty_ranges,
                 jit_dirty_range_count: &mut self.jit_dirty_range_count,
                 jit_flush_all: &mut self.jit_flush_all,
+                pgxp: &mut self.pgxp,
             };
             let handled = bios.handle_trap(&mut view, code);
             let dirty = view.events_dirty;
@@ -1297,7 +1672,7 @@ impl Bus for BusState {
 /// so `ps1-bios` service handlers can access hardware via [`BiosHost`].
 struct BusHostView<'a> {
     cpu: &'a mut Cpu,
-    ram: &'a mut [u8; MAIN_RAM_BYTES],
+    ram: &'a mut [u8],
     scratchpad: &'a mut [u8; SCRATCHPAD_BYTES],
     gpu: &'a mut Gpu,
     spu: &'a mut Spu,
@@ -1311,10 +1686,12 @@ struct BusHostView<'a> {
     current_cycle: u64,
     tty: &'a mut Vec<u8>,
     events_dirty: bool,
-    jit_dirty_pages: &'a mut [u64; 8],
+    jit_dirty_pages: &'a mut [u64; 32],
+    jit_dirty_pages_any: &'a mut bool,
     jit_dirty_ranges: &'a mut [(u32, u32); 16],
     jit_dirty_range_count: &'a mut u8,
     jit_flush_all: &'a mut bool,
+    pgxp: &'a mut Option<Box<dyn PgxpBusHook>>,
 }
 
 impl BiosHost for BusHostView<'_> {
@@ -1382,12 +1759,12 @@ impl BiosHost for BusHostView<'_> {
 
     #[inline]
     fn ram(&self) -> &[u8] {
-        &self.ram[..]
+        self.ram
     }
 
     #[inline]
     fn ram_mut(&mut self) -> &mut [u8] {
-        &mut self.ram[..]
+        self.ram
     }
 
     #[inline]
@@ -1395,22 +1772,29 @@ impl BiosHost for BusHostView<'_> {
         if len == 0 {
             return;
         }
-        let s = (start & (MAIN_RAM_BYTES - 1)) as u32;
-        let l = len.min(MAIN_RAM_BYTES) as u32;
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.invalidate_ram_range(start, len);
+        }
+        let ram_len = self.ram.len();
+        let ram_mask = ram_len - 1;
+        let s = (start & ram_mask) as u32;
+        let l = len.min(ram_len) as u32;
         let count = *self.jit_dirty_range_count as usize;
         if count < self.jit_dirty_ranges.len() {
             self.jit_dirty_ranges[count] = (s, l);
             *self.jit_dirty_range_count = (count + 1) as u8;
             return;
         }
+        let total_pages = ram_len >> 12;
         let first = (s as usize) >> 12;
-        let last = ((start + len - 1) & (MAIN_RAM_BYTES - 1)) >> 12;
+        let last = ((start + len - 1) & ram_mask) >> 12;
+        *self.jit_dirty_pages_any = true;
         if first <= last {
             for p in first..=last {
                 self.jit_dirty_pages[p >> 6] |= 1u64 << (p & 63);
             }
         } else {
-            for p in first..512 {
+            for p in first..total_pages {
                 self.jit_dirty_pages[p >> 6] |= 1u64 << (p & 63);
             }
             for p in 0..=last {
@@ -1479,30 +1863,46 @@ impl BiosHost for BusHostView<'_> {
                     if ch_idx == DmaChannel::Gpu as usize
                         && self.dma.channels[ch_idx].sync_mode() == 2
                     {
+                        let ram_len = self.ram.len();
+                        let word_mask = ((ram_len - 1) as u32) & !3;
                         let mut addr = self.dma.channels[ch_idx].madr & 0x00FF_FFFC;
                         for _ in 0..65_536 {
                             if addr >= 0x0080_0000 {
                                 self.dma.signal_bus_error(ch_idx);
                                 break;
                             }
-                            let idx = (addr & 0x001F_FFFC) as usize;
+                            let idx = (addr & word_mask) as usize;
                             let header =
                                 u32::from_le_bytes(self.ram[idx..idx + 4].try_into().unwrap());
                             let count = (header >> 24) as usize;
                             if count > 0 {
-                                let start = (addr.wrapping_add(4) & 0x001F_FFFC) as usize;
-                                let byte_len = count * 4;
-                                if start + byte_len <= MAIN_RAM_BYTES {
-                                    self.gpu.write_gp0_bytes(&self.ram[start..start + byte_len]);
-                                } else {
+                                if let Some(pgxp) = self.pgxp.as_deref() {
                                     let mut cur = addr;
                                     for _ in 0..count {
-                                        cur = cur.wrapping_add(4) & 0x001F_FFFC;
-                                        let widx = (cur & 0x001F_FFFC) as usize;
+                                        cur = cur.wrapping_add(4) & word_mask;
+                                        let widx = cur as usize;
                                         let w = u32::from_le_bytes(
                                             self.ram[widx..widx + 4].try_into().unwrap(),
                                         );
-                                        self.gpu.write_gp0(w);
+                                        let vert = pgxp.lookup_dma_vertex(widx, w);
+                                        self.gpu.write_gp0_pgxp(w, vert);
+                                    }
+                                } else {
+                                    let start = (addr.wrapping_add(4) & word_mask) as usize;
+                                    let byte_len = count * 4;
+                                    if start + byte_len <= ram_len {
+                                        self.gpu
+                                            .write_gp0_bytes(&self.ram[start..start + byte_len]);
+                                    } else {
+                                        let mut cur = addr;
+                                        for _ in 0..count {
+                                            cur = cur.wrapping_add(4) & word_mask;
+                                            let widx = cur as usize;
+                                            let w = u32::from_le_bytes(
+                                                self.ram[widx..widx + 4].try_into().unwrap(),
+                                            );
+                                            self.gpu.write_gp0(w);
+                                        }
                                     }
                                 }
                             }
@@ -1531,7 +1931,14 @@ impl BiosHost for BusHostView<'_> {
                 self.cdrom.write8((phys_addr & 3) as u8, val as u8);
                 self.events_dirty = true;
             }
-            0x1F80_1810 => self.gpu.write_gp0(val),
+            0x1F80_1810 => {
+                if let Some(pgxp) = self.pgxp.as_mut() {
+                    let vert = pgxp.lookup_direct_gp0(val);
+                    self.gpu.write_gp0_pgxp(val, vert);
+                } else {
+                    self.gpu.write_gp0(val);
+                }
+            }
             0x1F80_1814 => {
                 self.gpu.write_gp1(val);
                 self.timers.set_dotclock_div(self.gpu.dotclock_div());

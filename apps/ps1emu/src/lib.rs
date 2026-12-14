@@ -15,15 +15,34 @@ use forge_extra_ntsc::{NtscFilter, NtscMode};
 #[cfg(feature = "overscan")]
 use forge_extra_overscan::OverscanPreset;
 use ps1_cdrom::CdRegion;
+#[cfg(feature = "deinterlace")]
+use ps1_deinterlace::{DeinterlaceMode, Deinterlacer};
+#[cfg(all(feature = "downsample", not(target_arch = "wasm32")))]
+use ps1_downsample::DownsampleMode;
+#[cfg(feature = "truecolor")]
+use ps1_gpu::ColorPrecision;
+#[cfg(all(feature = "downsample", not(target_arch = "wasm32")))]
+use ps1_gpu::DisplayDownsample;
+use ps1_gpu::RenderConfig;
 #[cfg(not(target_arch = "wasm32"))]
-use ps1_gpu::{GpuBackend, RenderConfig, TexFilter};
+use ps1_gpu::{GpuBackend, TexFilter};
 #[cfg(not(target_arch = "wasm32"))]
 use ps1_gpu_vk::VulkanGpu;
+#[cfg(feature = "mdec_chroma")]
+use ps1_mdec_chroma::ChromaSmoothing;
+#[cfg(feature = "pgxp")]
+use ps1_pgxp::{PgxpConfig, PgxpMode, PgxpState};
 #[cfg(all(target_arch = "x86_64", unix))]
 use ps1_r3000_jit::R3000Jit;
+#[cfg(feature = "ram8m")]
+use ps1_ram8m::RamMode;
+#[cfg(all(feature = "texfilter", not(target_arch = "wasm32")))]
+use ps1_texfilter::ExtraTexFilter;
+#[cfg(feature = "truecolor")]
+use ps1_truecolor::ColorMode;
 use ps1emu_core::{
-    ControllerKind, MAIN_RAM_BYTES, PowerOn, Region, System, buttons, detect_disc_region,
-    disc_id_data,
+    ControllerKind, EXPANDED_RAM_BYTES, MAIN_RAM_BYTES, PowerOn, Region, System, buttons,
+    detect_disc_region, disc_id_data,
 };
 
 const fn btn(name: &'static str, pad: &'static str) -> Button {
@@ -77,9 +96,11 @@ static AXES: [Axis; 4] = [
     Axis { names: ["right_y_down", "right_y_up"], pad: "right_y", keys: i16::MAX },
 ];
 
-/// Memory regions exposed to tools and scripts.
+/// Memory regions exposed to tools and scripts (stock 2 MiB and expanded 8 MiB).
 static MEMORY: [Memory; 1] =
     [Memory { name: "ram", size: MAIN_RAM_BYTES as u64, about: "2 MiB Main RAM" }];
+static MEMORY_8M: [Memory; 1] =
+    [Memory { name: "ram", size: EXPANDED_RAM_BYTES as u64, about: "8 MiB Main RAM" }];
 
 const PORT1_DEVICES: Values = Values::Choice(&["DualShock (Analog)", "Digital Pad", "None"]);
 const PORT2_DEVICES: Values = Values::Choice(&["None", "DualShock (Analog)", "Digital Pad"]);
@@ -119,6 +140,15 @@ static SETTINGS: &[Setting] = &[
         false,
         false,
     ),
+    #[cfg(all(feature = "texfilter", not(target_arch = "wasm32")))]
+    setting(
+        ps1_texfilter::SETTING_NAME,
+        ps1_texfilter::SETTING_LABEL,
+        Values::Choice(ps1_texfilter::CHOICES),
+        0,
+        false,
+        false,
+    ),
     #[cfg(not(target_arch = "wasm32"))]
     setting(
         "anisotropy",
@@ -130,10 +160,52 @@ static SETTINGS: &[Setting] = &[
     ),
     #[cfg(not(target_arch = "wasm32"))]
     setting("fxaa", "Anti-aliasing (FXAA)", Values::Toggle, 0, false, false),
+    #[cfg(all(feature = "downsample", not(target_arch = "wasm32")))]
+    setting(
+        ps1_downsample::SETTING_NAME,
+        ps1_downsample::SETTING_LABEL,
+        Values::Choice(ps1_downsample::CHOICES),
+        0,
+        false,
+        false,
+    ),
+    #[cfg(feature = "truecolor")]
+    setting(
+        ps1_truecolor::SETTING_NAME,
+        ps1_truecolor::SETTING_LABEL,
+        Values::Choice(ps1_truecolor::CHOICES),
+        0,
+        false,
+        false,
+    ),
+    #[cfg(feature = "pgxp")]
+    setting("pgxp", "PGXP", Values::Choice(&PgxpMode::CHOICES), 0, false, false),
+    #[cfg(feature = "pgxp")]
+    setting("pgxp_perspective", "PGXP perspective correction", Values::Toggle, 0, false, false),
+    #[cfg(feature = "pgxp")]
+    setting("pgxp_culling", "PGXP culling correction", Values::Toggle, 0, false, false),
+    #[cfg(feature = "pgxp")]
+    setting(
+        "pgxp_depth_buffer",
+        "PGXP depth buffer (experimental)",
+        Values::Toggle,
+        0,
+        false,
+        false,
+    ),
     setting(
         "region",
         "Region",
         Values::Choice(&["Auto", "NTSC (60 Hz)", "PAL (50 Hz)"]),
+        0,
+        true,
+        false,
+    ),
+    #[cfg(feature = "ram8m")]
+    setting(
+        ps1_ram8m::SETTING_NAME,
+        ps1_ram8m::SETTING_LABEL,
+        Values::Choice(ps1_ram8m::CHOICES),
         0,
         true,
         false,
@@ -166,6 +238,24 @@ static SETTINGS: &[Setting] = &[
         "ntsc_blend",
         "NTSC / Composite blend",
         Values::Choice(forge_extra_ntsc::BLEED_CHOICES),
+        0,
+        false,
+        false,
+    ),
+    #[cfg(feature = "mdec_chroma")]
+    setting(
+        ps1_mdec_chroma::SETTING_NAME,
+        ps1_mdec_chroma::SETTING_LABEL,
+        Values::Choice(ps1_mdec_chroma::CHOICES),
+        0,
+        false,
+        false,
+    ),
+    #[cfg(feature = "deinterlace")]
+    setting(
+        ps1_deinterlace::SETTING_NAME,
+        ps1_deinterlace::SETTING_LABEL,
+        Values::Choice(ps1_deinterlace::CHOICES),
         0,
         false,
         false,
@@ -264,8 +354,11 @@ struct Game {
     cpu_mode: i32,
     #[cfg(not(target_arch = "wasm32"))]
     gpu_mode: i32,
-    #[cfg(not(target_arch = "wasm32"))]
     render_config: RenderConfig,
+    #[cfg(not(target_arch = "wasm32"))]
+    base_tex_filter: TexFilter,
+    #[cfg(all(feature = "texfilter", not(target_arch = "wasm32")))]
+    extra_tex_filter: ExtraTexFilter,
     #[cfg(not(target_arch = "wasm32"))]
     gpu_label: Option<String>,
     #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -276,12 +369,20 @@ struct Game {
     ntsc_mode: NtscMode,
     #[cfg(feature = "ntsc")]
     ntsc_filter: NtscFilter,
+    #[cfg(feature = "mdec_chroma")]
+    mdec_chroma: ChromaSmoothing,
+    #[cfg(feature = "deinterlace")]
+    deinterlacer: Deinterlacer,
     #[cfg(feature = "autofire")]
     turbo_cross: TurboRate,
     #[cfg(feature = "autofire")]
     turbo_circle: TurboRate,
     #[cfg(feature = "autofire")]
     autofire: [Autofire; PLAYERS],
+    #[cfg(feature = "ram8m")]
+    ram_mode: RamMode,
+    #[cfg(feature = "pgxp")]
+    pgxp_config: PgxpConfig,
 }
 
 impl Game {
@@ -320,8 +421,11 @@ impl Game {
             cpu_mode: -1,
             #[cfg(not(target_arch = "wasm32"))]
             gpu_mode: -1,
-            #[cfg(not(target_arch = "wasm32"))]
             render_config: RenderConfig::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            base_tex_filter: TexFilter::Nearest,
+            #[cfg(all(feature = "texfilter", not(target_arch = "wasm32")))]
+            extra_tex_filter: ExtraTexFilter::Off,
             #[cfg(not(target_arch = "wasm32"))]
             gpu_label: None,
             #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -332,12 +436,27 @@ impl Game {
             ntsc_mode: NtscMode::Off,
             #[cfg(feature = "ntsc")]
             ntsc_filter: NtscFilter::new(),
+            #[cfg(feature = "mdec_chroma")]
+            mdec_chroma: ChromaSmoothing::Off,
+            #[cfg(feature = "deinterlace")]
+            deinterlacer: Deinterlacer::new(),
             #[cfg(feature = "autofire")]
             turbo_cross: TurboRate::Off,
             #[cfg(feature = "autofire")]
             turbo_circle: TurboRate::Off,
             #[cfg(feature = "autofire")]
             autofire: [Autofire::new(); PLAYERS],
+            #[cfg(feature = "ram8m")]
+            ram_mode: Self::resolve_ram_mode(settings),
+            #[cfg(feature = "pgxp")]
+            pgxp_config: PgxpConfig {
+                mode: PgxpMode::Off,
+                perspective_correct: false,
+                culling_correction: false,
+                preserve_projection: true,
+                vertex_cache: false,
+                depth_buffer: false,
+            },
         };
         for (idx, s) in SETTINGS.iter().enumerate() {
             if !s.at_reset {
@@ -356,12 +475,32 @@ impl Game {
         }
     }
 
+    #[cfg(feature = "ram8m")]
+    fn resolve_ram_mode(settings: &[i32]) -> RamMode {
+        RamMode::from_index(
+            usize::try_from(setting_value(settings, ps1_ram8m::SETTING_NAME)).unwrap_or(0),
+        )
+    }
+
+    fn resolve_ram_bytes(settings: &[i32]) -> usize {
+        #[cfg(feature = "ram8m")]
+        {
+            Self::resolve_ram_mode(settings).bytes()
+        }
+        #[cfg(not(feature = "ram8m"))]
+        {
+            let _ = settings;
+            MAIN_RAM_BYTES
+        }
+    }
+
     fn load_disc(mut disc: forge_disc::Disc, start: &Start) -> Result<Box<dyn Console>, String> {
         let id_data = disc_id_data(&mut disc);
         let disc_region = detect_disc_region(&mut disc);
         let region = Self::resolve_region(start.settings(), start.game_name(), disc_region);
+        let ram_bytes = Self::resolve_ram_bytes(start.settings());
 
-        let mut system = System::new(region, PowerOn::default());
+        let mut system = System::new_with_ram(region, PowerOn::default(), ram_bytes);
         system.bus.cdrom.set_region(match region {
             Region::Ntsc => CdRegion::NtscU,
             Region::Pal => CdRegion::Pal,
@@ -372,7 +511,8 @@ impl Game {
 
     fn load_exe(game: &[u8], start: &Start) -> Result<Self, String> {
         let region = Self::resolve_region(start.settings(), start.game_name(), None);
-        let mut system = System::new(region, PowerOn::default());
+        let ram_bytes = Self::resolve_ram_bytes(start.settings());
+        let mut system = System::new_with_ram(region, PowerOn::default(), ram_bytes);
         system.load_psx_exe(game)?;
         Self::init_common(system, game.to_vec(), false, Some(game.to_vec()), start)
     }
@@ -388,6 +528,12 @@ impl Game {
     }
 
     fn video_postprocess_active(&self) -> bool {
+        #[cfg(feature = "deinterlace")]
+        if self.deinterlacer.mode().needs_postprocess()
+            && self.system.display_info().is_interlaced_480i()
+        {
+            return true;
+        }
         #[cfg(feature = "ntsc")]
         if !self.ntsc_mode.is_off() {
             return true;
@@ -397,6 +543,31 @@ impl Game {
             return true;
         }
         false
+    }
+
+    #[cfg(feature = "pgxp")]
+    fn apply_pgxp(&mut self) {
+        if self.pgxp_config.mode.is_off() {
+            if self.system.has_pgxp() {
+                self.system.set_pgxp(None);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.render_config.pgxp_perspective = false;
+                self.render_config.pgxp_depth_buffer = false;
+                self.system.set_render_config(self.render_config);
+            }
+        } else {
+            let mut pgxp = PgxpState::new(self.pgxp_config);
+            pgxp.set_ram_bytes(self.system.ram_bytes());
+            self.system.set_pgxp(Some(Box::new(pgxp)));
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.render_config.pgxp_perspective = self.pgxp_config.perspective_correct;
+                self.render_config.pgxp_depth_buffer = self.pgxp_config.depth_buffer;
+                self.system.set_render_config(self.render_config);
+            }
+        }
     }
 
     #[cfg(all(target_arch = "x86_64", unix))]
@@ -419,6 +590,20 @@ impl Game {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn sync_tex_filter(&mut self) {
+        #[cfg(feature = "texfilter")]
+        let filter = if self.extra_tex_filter.is_off() {
+            self.base_tex_filter
+        } else {
+            TexFilter::from_code(self.extra_tex_filter.filter_code())
+        };
+        #[cfg(not(feature = "texfilter"))]
+        let filter = self.base_tex_filter;
+        self.render_config.filter = filter;
+        self.system.set_render_config(self.render_config);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn apply_gpu_mode(&mut self, mode: i32) {
         if mode == self.gpu_mode {
             return;
@@ -430,6 +615,7 @@ impl Game {
         }
         if mode == 2 {
             self.system.set_gpu_backend(None);
+            self.system.set_render_config(self.render_config);
             self.gpu_label = None;
             return;
         }
@@ -449,6 +635,7 @@ impl Game {
             }
             None => {
                 self.system.set_gpu_backend(None);
+                self.system.set_render_config(self.render_config);
                 self.gpu_label = None;
             }
         }
@@ -466,6 +653,7 @@ impl Console for Game {
             Region::Pal => "PAL 50 Hz",
         };
         let media = if self.is_disc { "CD-ROM" } else { "PS-X EXE" };
+        let ram = if self.system.ram_bytes() > MAIN_RAM_BYTES { ", 8 MiB RAM" } else { "" };
         let cpu = if self.system.has_cpu_runner() { ", CPU: JIT" } else { "" };
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref gpu) = self.gpu_label {
@@ -479,10 +667,10 @@ impl Console for Game {
             let mode = "";
             return (
                 "System",
-                format!("PlayStation ({region}, {media}{cpu}, Vulkan: {gpu}{mode})"),
+                format!("PlayStation ({region}, {media}{ram}{cpu}, Vulkan: {gpu}{mode})"),
             );
         }
-        ("System", format!("PlayStation ({region}, {media}{cpu})"))
+        ("System", format!("PlayStation ({region}, {media}{ram}{cpu})"))
     }
 
     fn axes(&self) -> &'static [Axis] {
@@ -536,6 +724,14 @@ impl Console for Game {
     }
 
     fn reset(&mut self) -> bool {
+        #[cfg(feature = "ram8m")]
+        if self.system.ram_bytes() != self.ram_mode.bytes() {
+            self.system.set_ram_bytes(self.ram_mode.bytes());
+            #[cfg(feature = "pgxp")]
+            if !self.pgxp_config.mode.is_off() {
+                self.apply_pgxp();
+            }
+        }
         if let Some(exe) = self.exe_backup.as_deref() {
             let _ = self.system.load_psx_exe(exe);
         } else {
@@ -547,16 +743,23 @@ impl Console for Game {
         for af in &mut self.autofire {
             af.reset();
         }
+        #[cfg(feature = "deinterlace")]
+        self.deinterlacer.reset();
         true
     }
 
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
         if !self.video_postprocess_active() {
+            #[cfg(feature = "deinterlace")]
+            if self.deinterlacer.mode().needs_postprocess() {
+                // Left 480i mode: clear temporal field history so returning later starts fresh.
+                self.deinterlacer.reset();
+            }
             #[cfg(all(unix, not(target_arch = "wasm32")))]
             if self.sharing_state != 2
                 && let Some(sharing) = screen.sharing()
             {
-                let info = self.system.bus.gpu.display_info();
+                let info = self.system.display_info();
                 if let Some(backend) = self.system.bus.gpu.backend_mut()
                     && let Some(vk) = backend.as_any_mut().downcast_mut::<VulkanGpu>()
                 {
@@ -638,6 +841,22 @@ impl Console for Game {
 
         let (w, h) = self.system.present_rgba(&mut self.frame_buf);
 
+        #[cfg(feature = "deinterlace")]
+        {
+            let disp = self.system.display_info();
+            if self.deinterlacer.mode().needs_postprocess() {
+                let scale = h.checked_div(disp.height).unwrap_or(1).max(1);
+                self.deinterlacer.process_rgba8(
+                    &mut self.frame_buf,
+                    w,
+                    h,
+                    scale,
+                    disp.is_interlaced_480i(),
+                    disp.interlace_field,
+                );
+            }
+        }
+
         #[cfg(feature = "ntsc")]
         if !self.ntsc_mode.is_off() {
             self.ntsc_filter.apply_rgba(&mut self.frame_buf, w, h, self.ntsc_mode);
@@ -707,9 +926,15 @@ impl Console for Game {
             }
             #[cfg(not(target_arch = "wasm32"))]
             "tex_filter" => {
-                self.render_config.filter =
+                self.base_tex_filter =
                     if value == 1 { TexFilter::Bilinear } else { TexFilter::Nearest };
-                self.system.set_render_config(self.render_config);
+                self.sync_tex_filter();
+            }
+            #[cfg(all(feature = "texfilter", not(target_arch = "wasm32")))]
+            "tex_filter_extra" => {
+                self.extra_tex_filter =
+                    ExtraTexFilter::from_index(usize::try_from(value).unwrap_or(0));
+                self.sync_tex_filter();
             }
             #[cfg(not(target_arch = "wasm32"))]
             "anisotropy" => {
@@ -726,6 +951,65 @@ impl Console for Game {
             "fxaa" => {
                 self.render_config.fxaa = value != 0;
                 self.system.set_render_config(self.render_config);
+            }
+            #[cfg(all(feature = "downsample", not(target_arch = "wasm32")))]
+            ps1_downsample::SETTING_NAME => {
+                let mode = DownsampleMode::from_index(usize::try_from(value).unwrap_or(0));
+                self.render_config.downsample = match mode {
+                    DownsampleMode::Off => DisplayDownsample::Off,
+                    DownsampleMode::Box => DisplayDownsample::Box,
+                    DownsampleMode::Adaptive => DisplayDownsample::Adaptive,
+                };
+                self.system.set_render_config(self.render_config);
+            }
+            #[cfg(feature = "truecolor")]
+            ps1_truecolor::SETTING_NAME => {
+                let mode = ColorMode::from_index(usize::try_from(value).unwrap_or(0));
+                self.render_config.color_precision = match mode {
+                    ColorMode::Native15Bit => ColorPrecision::Native15Bit,
+                    ColorMode::ScaledDither => ColorPrecision::ScaledDither,
+                    ColorMode::NoDither15Bit => ColorPrecision::NoDither15Bit,
+                    ColorMode::TrueColor24Bit => ColorPrecision::TrueColor24Bit,
+                };
+                self.system.set_render_config(self.render_config);
+            }
+            #[cfg(feature = "pgxp")]
+            "pgxp" => {
+                let mode = PgxpMode::from_choice_index(usize::try_from(value).unwrap_or(0));
+                if self.pgxp_config.mode != mode {
+                    self.pgxp_config.mode = mode;
+                    self.apply_pgxp();
+                }
+            }
+            #[cfg(feature = "pgxp")]
+            "pgxp_perspective" => {
+                let on = value != 0;
+                if self.pgxp_config.perspective_correct != on {
+                    self.pgxp_config.perspective_correct = on;
+                    if !self.pgxp_config.mode.is_off() {
+                        self.apply_pgxp();
+                    }
+                }
+            }
+            #[cfg(feature = "pgxp")]
+            "pgxp_culling" => {
+                let on = value != 0;
+                if self.pgxp_config.culling_correction != on {
+                    self.pgxp_config.culling_correction = on;
+                    if !self.pgxp_config.mode.is_off() {
+                        self.apply_pgxp();
+                    }
+                }
+            }
+            #[cfg(feature = "pgxp")]
+            "pgxp_depth_buffer" => {
+                let on = value != 0;
+                if self.pgxp_config.depth_buffer != on {
+                    self.pgxp_config.depth_buffer = on;
+                    if !self.pgxp_config.mode.is_off() {
+                        self.apply_pgxp();
+                    }
+                }
             }
             "port_1" => {
                 self.port_kinds[0] = port1_kind(value);
@@ -779,6 +1063,26 @@ impl Console for Game {
                     self.ntsc_filter.reset();
                 }
             }
+            #[cfg(feature = "mdec_chroma")]
+            ps1_mdec_chroma::SETTING_NAME => {
+                self.mdec_chroma = ChromaSmoothing::from_index(usize::try_from(value).unwrap_or(0));
+                let hook = if self.mdec_chroma.is_enabled() {
+                    Some(ps1_mdec_chroma::yuv_to_rgb_bilinear as ps1emu_core::YuvToRgbHook)
+                } else {
+                    None
+                };
+                self.system.set_mdec_yuv_hook(hook);
+            }
+            #[cfg(feature = "deinterlace")]
+            ps1_deinterlace::SETTING_NAME => {
+                let mode = DeinterlaceMode::from_index(usize::try_from(value).unwrap_or(0));
+                self.deinterlacer.set_mode(mode);
+                self.system.set_force_progressive(mode.forces_progressive());
+            }
+            #[cfg(feature = "ram8m")]
+            ps1_ram8m::SETTING_NAME => {
+                self.ram_mode = RamMode::from_index(usize::try_from(value).unwrap_or(0));
+            }
             _ => {}
         }
     }
@@ -795,6 +1099,10 @@ impl Console for Game {
                 af.reset();
             }
         }
+        #[cfg(feature = "deinterlace")]
+        if res.is_ok() {
+            self.deinterlacer.reset();
+        }
         res
     }
 
@@ -807,7 +1115,7 @@ impl Console for Game {
     }
 
     fn memory(&self) -> &'static [Memory] {
-        &MEMORY
+        if self.system.ram_bytes() > MAIN_RAM_BYTES { &MEMORY_8M } else { &MEMORY }
     }
 
     fn read_memory(&mut self, region: usize, at: u64, into: &mut [u8]) -> Result<(), String> {
@@ -817,7 +1125,7 @@ impl Console for Game {
         let ram = self.system.ram();
         let start = usize::try_from(at).map_err(|_| "address out of range")?;
         let end = start.checked_add(into.len()).ok_or("address out of range")?;
-        let slice = ram.get(start..end).ok_or("read runs past 2 MiB Main RAM")?;
+        let slice = ram.get(start..end).ok_or("read runs past Main RAM")?;
         into.copy_from_slice(slice);
         Ok(())
     }
@@ -829,7 +1137,7 @@ impl Console for Game {
         let ram = self.system.ram_mut();
         let start = usize::try_from(at).map_err(|_| "address out of range")?;
         let end = start.checked_add(from.len()).ok_or("address out of range")?;
-        let slice = ram.get_mut(start..end).ok_or("write runs past 2 MiB Main RAM")?;
+        let slice = ram.get_mut(start..end).ok_or("write runs past Main RAM")?;
         slice.copy_from_slice(from);
         Ok(())
     }
@@ -961,11 +1269,67 @@ mod tests {
         game.present(&mut screen2).expect("present 2x");
         assert_eq!(screen2.pixels_put(), Some((256 * expected_scale, 240 * expected_scale)));
 
+        #[cfg(feature = "downsample")]
+        {
+            let ds_idx =
+                setting_index(ps1_downsample::SETTING_NAME).expect("downsample setting on native");
+            game.set(ds_idx, DownsampleMode::Box.to_index() as i32);
+            let mut screen_ssaa = Screen::in_memory(&mut mem, &mut scratch);
+            game.present(&mut screen_ssaa).expect("present 2x box ssaa");
+            assert_eq!(screen_ssaa.pixels_put(), Some((256, 240)));
+
+            game.set(ds_idx, DownsampleMode::Adaptive.to_index() as i32);
+            let mut screen_adaptive = Screen::in_memory(&mut mem, &mut scratch);
+            game.present(&mut screen_adaptive).expect("present 2x adaptive ssaa");
+            assert_eq!(screen_adaptive.pixels_put(), Some((256, 240)));
+
+            game.set(ds_idx, DownsampleMode::Off.to_index() as i32);
+            let mut screen_off = Screen::in_memory(&mut mem, &mut scratch);
+            game.present(&mut screen_off).expect("present 2x downsample off");
+            assert_eq!(screen_off.pixels_put(), Some((256 * expected_scale, 240 * expected_scale)));
+        }
+
         // Live switch back to 1x and CPU.
         game.set(scale_idx, 0);
         game.set(fxaa_idx, 0);
         game.set(gpu_idx, 2);
         assert!(!game.system.bus.gpu.has_backend());
+    }
+
+    #[cfg(all(feature = "texfilter", not(target_arch = "wasm32")))]
+    #[test]
+    fn native_advanced_texfilter_switches_live_and_restores_base_when_off() {
+        let mut game = Game::load_exe(&minimal_psx_exe(), &Start::for_tests(&default_values()))
+            .expect("loads");
+        let base_idx = setting_index("tex_filter").expect("tex_filter setting on native");
+        let extra_idx =
+            setting_index(ps1_texfilter::SETTING_NAME).expect("tex_filter_extra setting on native");
+        assert!(!SETTINGS[extra_idx].at_reset);
+        assert_eq!(SETTINGS[extra_idx].default, 0);
+        assert_eq!(game.render_config.filter, TexFilter::Nearest);
+
+        // With extra Off, base setting switches cleanly between Nearest and Bilinear.
+        game.set(base_idx, 1);
+        assert_eq!(game.render_config.filter, TexFilter::Bilinear);
+
+        // Enabling each advanced mode overrides base live.
+        let expected = [
+            (1, TexFilter::BilinearNoEdgeBleed),
+            (2, TexFilter::Bilinear3dOnly),
+            (3, TexFilter::ThreePoint),
+            (4, TexFilter::Xbr),
+            (5, TexFilter::Jinc2),
+        ];
+        for (choice, filter) in expected {
+            game.set(extra_idx, choice);
+            assert_eq!(game.render_config.filter, filter);
+        }
+
+        // Turning advanced filter back Off restores the active base setting (Bilinear).
+        game.set(extra_idx, 0);
+        assert_eq!(game.render_config.filter, TexFilter::Bilinear);
+        game.set(base_idx, 0);
+        assert_eq!(game.render_config.filter, TexFilter::Nearest);
     }
 
     #[cfg(all(target_arch = "x86_64", unix))]
@@ -988,5 +1352,233 @@ mod tests {
         game.set(cpu_idx, 1);
         assert!(game.system.has_cpu_runner());
         game.step(&input).expect("step jit again");
+    }
+
+    #[cfg(feature = "mdec_chroma")]
+    #[test]
+    fn mdec_chroma_setting_toggles_live_and_smooths_macroblock_edges() {
+        let mut game = Game::load_exe(&minimal_psx_exe(), &Start::for_tests(&default_values()))
+            .expect("loads");
+        let idx = setting_index(ps1_mdec_chroma::SETTING_NAME).expect("mdec_chroma setting");
+        assert!(!game.system.has_mdec_yuv_hook());
+        assert!(!game.video_postprocess_active());
+
+        // Upload flat quant tables and standard PS1 cosine scale table to MDEC.
+        let standard_scale: [i16; 64] = [
+            0x5A82, 0x5A82, 0x5A82, 0x5A82, 0x5A82, 0x5A82, 0x5A82, 0x5A82, 0x7D8A, 0x6A6D, 0x471C,
+            0x18F8, -0x18F8, -0x471C, -0x6A6D, -0x7D8A, 0x7641, 0x30FB, -0x30FB, -0x7641, -0x7641,
+            -0x30FB, 0x30FB, 0x7641, 0x6A6D, -0x18F8, -0x7D8A, -0x471C, 0x471C, 0x7D8A, 0x18F8,
+            -0x6A6D, 0x5A82, -0x5A82, -0x5A82, 0x5A82, 0x5A82, -0x5A82, -0x5A82, 0x5A82, 0x471C,
+            -0x7D8A, 0x18F8, 0x6A6D, -0x6A6D, -0x18F8, 0x7D8A, -0x471C, 0x30FB, -0x7641, 0x7641,
+            -0x30FB, -0x30FB, 0x7641, -0x7641, 0x30FB, 0x18F8, -0x471C, 0x6A6D, -0x7D8A, 0x7D8A,
+            -0x6A6D, 0x471C, -0x18F8,
+        ];
+        let decode_step_macroblock = |sys: &mut System| -> Vec<u8> {
+            let m = &mut sys.bus.mdec;
+            m.write_control(0x8000_0000);
+            m.write_command(0x4000_0001);
+            for _ in 0..32 {
+                m.write_command(0x0101_0101);
+            }
+            m.write_command(0x6000_0000);
+            for i in 0..32 {
+                let w = u32::from(standard_scale[i * 2] as u16)
+                    | (u32::from(standard_scale[i * 2 + 1] as u16) << 16);
+                m.write_command(w);
+            }
+            // Cr: q_scale=0, DC=0, horizontal AC (k=1) = +200 -> strong +69..-69 left-to-right gradient.
+            // Cb: q_scale=0, DC=0, horizontal AC (k=1) = -200 -> strong -69..+69 left-to-right gradient.
+            // Y1..Y4: flat DC=0.
+            // 24-bit unsigned macroblock: Cr(3) + Cb(3) + 4*Y(2) = 14 halfwords = 7 words.
+            let hws: [u16; 14] = [
+                0x0000, 0x00C8, 0xFE00, // Cr: q=0, dc=0; skip=0, ac=+200; EOB
+                0x0000, 0x0338, 0xFE00, // Cb: q=0, dc=0; skip=0, ac=-200; EOB
+                0x0000, 0xFE00, // Y1
+                0x0000, 0xFE00, // Y2
+                0x0000, 0xFE00, // Y3
+                0x0000, 0xFE00, // Y4
+            ];
+            m.write_command(0x3000_0007);
+            for pair in hws.as_chunks::<2>().0 {
+                m.write_command(u32::from(pair[0]) | (u32::from(pair[1]) << 16));
+            }
+            let mut rgb = Vec::with_capacity(768);
+            while m.has_output() {
+                rgb.extend_from_slice(&m.read_data().to_le_bytes());
+            }
+            rgb
+        };
+
+        let stock_rgb = decode_step_macroblock(&mut game.system);
+        assert_eq!(stock_rgb.len(), 768);
+        // Stock 2x2 nearest: px=6 and px=7 share identical chroma -> identical R channel.
+        assert_eq!(stock_rgb[6 * 3], stock_rgb[7 * 3]);
+
+        // Toggle ON live; postprocess remains inactive and reset preserves the hook.
+        game.set(idx, 1);
+        assert!(game.system.has_mdec_yuv_hook());
+        assert!(!game.video_postprocess_active());
+        assert!(game.reset());
+        assert!(game.system.has_mdec_yuv_hook());
+
+        let smooth_rgb = decode_step_macroblock(&mut game.system);
+        assert_eq!(smooth_rgb.len(), 768);
+        // Bilinear chroma produces distinct smoothly decreasing R values across px=6 -> px=7 -> px=8.
+        assert!(smooth_rgb[6 * 3] > smooth_rgb[7 * 3]);
+        assert!(smooth_rgb[7 * 3] > smooth_rgb[8 * 3]);
+
+        // Toggle OFF live restores bit-exact stock MDEC output.
+        game.set(idx, 0);
+        assert!(!game.system.has_mdec_yuv_hook());
+        assert_eq!(decode_step_macroblock(&mut game.system), stock_rgb);
+    }
+
+    #[cfg(feature = "deinterlace")]
+    #[test]
+    fn deinterlace_setting_preserves_fast_path_for_240p_and_force_progressive() {
+        let mut game = Game::load_exe(&minimal_psx_exe(), &Start::for_tests(&default_values()))
+            .expect("loads");
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(gpu_idx) = setting_index("gpu") {
+            game.set(gpu_idx, 2); // deterministic 1x CPU software readout
+        }
+        let deint_idx = setting_index(ps1_deinterlace::SETTING_NAME).expect("deinterlace setting");
+
+        // Configure 240p initially: Bob/Weave/Adaptive must stay off the CPU postprocess path.
+        assert!(!game.system.display_info().is_interlaced_480i());
+        game.set(deint_idx, DeinterlaceMode::Bob.to_index() as i32);
+        assert!(!game.video_postprocess_active(), "240p frames stay on fast path");
+
+        // Switch GPU into 640x480i with alternating red/black scanlines.
+        game.system.bus.gpu.write_gp1(0x0300_0000); // enable display
+        game.system.bus.gpu.write_gp1(0x0800_0027); // 640x480i
+        // Draw even row 0 = pure red, odd row 1 = black, even row 2 = pure red.
+        game.system.bus.gpu.write_gp0(0x0200_00FF);
+        game.system.bus.gpu.write_gp0(0);
+        game.system.bus.gpu.write_gp0((1 << 16) | 16);
+        game.system.bus.gpu.write_gp0(0x0200_00FF);
+        game.system.bus.gpu.write_gp0(2 << 16);
+        game.system.bus.gpu.write_gp0((1 << 16) | 16);
+
+        assert!(game.system.display_info().is_interlaced_480i());
+        assert!(game.video_postprocess_active(), "Bob activates postprocess on 480i frames");
+
+        let (mut mem, mut scratch) = (Vec::new(), Vec::new());
+        let mut screen = Screen::in_memory(&mut mem, &mut scratch);
+        game.present(&mut screen).expect("present bob 480i");
+        assert_eq!(screen.pixels_put(), Some((640, 480)));
+        // Even field active: odd row 1 is bob-interpolated from red row 0 and red row 2.
+        let row1_off = 640 * 4;
+        assert_eq!(&mem[row1_off..row1_off + 4], &[255, 0, 0, 255]);
+
+        // Force Progressive disables GPU interlace and stays on the zero-copy fast path.
+        game.set(deint_idx, DeinterlaceMode::ForceProgressive.to_index() as i32);
+        assert!(game.system.force_progressive());
+        assert!(!game.system.display_info().is_interlaced_480i());
+        assert!(!game.video_postprocess_active(), "Force Progressive stays on fast path");
+
+        // Off restores stock 480i behavior.
+        game.set(deint_idx, DeinterlaceMode::Off.to_index() as i32);
+        assert!(!game.system.force_progressive());
+        assert!(game.system.display_info().is_interlaced_480i());
+        assert!(!game.video_postprocess_active());
+    }
+
+    #[cfg(feature = "truecolor")]
+    #[test]
+    fn truecolor_setting_switches_live_across_all_modes() {
+        let mut game = Game::load_exe(&minimal_psx_exe(), &Start::for_tests(&default_values()))
+            .expect("loads");
+        let idx = setting_index(ps1_truecolor::SETTING_NAME).expect("true_color setting");
+        assert!(!SETTINGS[idx].at_reset, "true_color must be live-switchable");
+        assert_eq!(SETTINGS[idx].default, 0);
+        assert_eq!(game.system.render_config().color_precision, ColorPrecision::Native15Bit);
+
+        for (choice, expected) in [
+            (1, ColorPrecision::ScaledDither),
+            (2, ColorPrecision::NoDither15Bit),
+            (3, ColorPrecision::TrueColor24Bit),
+            (0, ColorPrecision::Native15Bit),
+        ] {
+            game.set(idx, choice);
+            assert_eq!(game.system.render_config().color_precision, expected);
+        }
+    }
+
+    #[cfg(feature = "ram8m")]
+    #[test]
+    fn ram8m_setting_defaults_to_stock_and_switches_at_reset() {
+        let ram_idx = setting_index(ps1_ram8m::SETTING_NAME).expect("ram_size setting");
+        assert!(SETTINGS[ram_idx].at_reset);
+        assert_eq!(SETTINGS[ram_idx].default, 0);
+
+        // Stock default: 2 MiB Main RAM.
+        let mut stock = Game::load_exe(&minimal_psx_exe(), &Start::for_tests(&default_values()))
+            .expect("loads stock");
+        assert_eq!(stock.system_ram().unwrap().len(), MAIN_RAM_BYTES);
+        assert_eq!(stock.memory()[0].size, MAIN_RAM_BYTES as u64);
+        assert!(!stock.about().1.contains("8 MiB RAM"));
+        assert!(stock.write_memory(0, 0x007F_FFFC, &[1, 2, 3, 4]).is_err());
+
+        // Expanded 8 MiB at boot.
+        let mut vals = default_values();
+        vals[ram_idx] = 1;
+        let mut expanded =
+            Game::load_exe(&minimal_psx_exe(), &Start::for_tests(&vals)).expect("loads 8 MiB");
+        assert_eq!(expanded.system_ram().unwrap().len(), EXPANDED_RAM_BYTES);
+        assert_eq!(expanded.memory()[0].size, EXPANDED_RAM_BYTES as u64);
+        assert!(expanded.about().1.contains("8 MiB RAM"));
+        expanded.write_memory(0, 0x007F_FFFC, &[0xDE, 0xAD, 0xBE, 0xEF]).expect("write top 8 MiB");
+        let mut buf = [0u8; 4];
+        expanded.read_memory(0, 0x007F_FFFC, &mut buf).expect("read top 8 MiB");
+        assert_eq!(buf, [0xDE, 0xAD, 0xBE, 0xEF]);
+
+        // Switching back to stock via set + reset shrinks to 2 MiB cleanly.
+        expanded.set(ram_idx, 0);
+        assert!(expanded.reset());
+        assert_eq!(expanded.system_ram().unwrap().len(), MAIN_RAM_BYTES);
+        assert_eq!(expanded.memory()[0].size, MAIN_RAM_BYTES as u64);
+        assert!(!expanded.about().1.contains("8 MiB RAM"));
+    }
+
+    #[cfg(feature = "pgxp")]
+    #[test]
+    fn pgxp_settings_switch_live_and_detach_when_off() {
+        let mut game = Game::load_exe(&minimal_psx_exe(), &Start::for_tests(&default_values()))
+            .expect("loads");
+        let pgxp_idx = setting_index("pgxp").expect("pgxp setting");
+        let persp_idx = setting_index("pgxp_perspective").expect("pgxp_perspective setting");
+        let cull_idx = setting_index("pgxp_culling").expect("pgxp_culling setting");
+        let depth_idx = setting_index("pgxp_depth_buffer").expect("pgxp_depth_buffer setting");
+
+        // Disabled by default: zero PGXP hook attached.
+        assert!(!game.system.has_pgxp());
+
+        // Switch live to Memory mode + perspective + culling + depth buffer.
+        game.set(pgxp_idx, 1);
+        assert!(game.system.has_pgxp());
+        game.set(persp_idx, 1);
+        game.set(cull_idx, 1);
+        game.set(depth_idx, 1);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            assert!(game.render_config.pgxp_perspective);
+            assert!(game.render_config.pgxp_depth_buffer);
+        }
+
+        // Switch live to Memory + CPU mode and step.
+        game.set(pgxp_idx, 2);
+        assert!(game.system.has_pgxp());
+        let input = [Input::default(); PLAYERS];
+        game.step(&input).expect("step pgxp memory+cpu");
+
+        // Switch back to Off: detaches hook completely.
+        game.set(pgxp_idx, 0);
+        assert!(!game.system.has_pgxp());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            assert!(!game.render_config.pgxp_perspective);
+            assert!(!game.render_config.pgxp_depth_buffer);
+        }
     }
 }
