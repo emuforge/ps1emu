@@ -24,6 +24,12 @@ pub trait PgxpBusHook: GtePrecisionHook + Send {
         0
     }
 
+    /// Raw pointer to the live 32-bit `gpr_shadow_mask` word inside this hook for zero-vtable
+    /// mask refresh inside JIT runtime helpers. Returns `null` if unavailable.
+    fn gpr_shadow_mask_ptr(&self) -> *const u32 {
+        core::ptr::null()
+    }
+
     /// Raw pointer and covered 32-bit word count of a packed Main RAM shadow-validity bitmap
     /// (`1 bit` per 32-bit Main RAM word, word `idx >> 6`, bit `idx & 63`) for zero-FFI JIT
     /// fast-path checks on Main RAM loads and stores. Returns `(null, 0)` if unavailable.

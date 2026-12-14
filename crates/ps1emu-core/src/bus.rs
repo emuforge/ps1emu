@@ -366,6 +366,12 @@ impl BusState {
         self.pgxp.as_deref().map_or(0, PgxpBusHook::gpr_shadow_mask)
     }
 
+    /// Raw pointer to the live PGXP `gpr_shadow_mask` word, or `null` when unavailable.
+    #[inline(always)]
+    pub fn pgxp_gpr_shadow_mask_ptr(&self) -> *const u32 {
+        self.pgxp.as_deref().map_or(core::ptr::null(), PgxpBusHook::gpr_shadow_mask_ptr)
+    }
+
     /// Raw pointer and covered 32-bit word count of the PGXP Main RAM shadow-validity bitmap,
     /// or `(null, 0)` when no PGXP hook or bitmap is attached.
     #[inline(always)]

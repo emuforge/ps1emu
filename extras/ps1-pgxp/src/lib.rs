@@ -790,6 +790,11 @@ impl PgxpBusHook for PgxpState {
     }
 
     #[inline]
+    fn gpr_shadow_mask_ptr(&self) -> *const u32 {
+        core::ptr::from_ref(&self.gpr_valid_mask)
+    }
+
+    #[inline]
     fn ram_valid_bitmap(&self) -> (*const u64, usize) {
         if self.ram_valid_bitmap.is_empty() {
             (core::ptr::null(), 0)
