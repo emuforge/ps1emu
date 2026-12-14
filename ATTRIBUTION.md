@@ -90,7 +90,8 @@ and no value of it is allowed yet (each would be listed here when allowed). Each
 
 | Crate | By | License | Used for |
 |---|---|---|---|
-| [forge](https://github.com/emuforge/forge) (`forge-app`, `forge-disc`, `forge-state`, `forge-sweep`, `forge-firmware`, `forge-libretro`, `forge-wasm` and the `forge-extra-*` crates) | emuforge | MPL-2.0. `forge-libretro` has libretro's types and numbers from `libretro.h` (MIT, the RetroArch team) | the app, discs, how state is saved, the lab, the firmware watch, the libretro core, WebAssembly and the extras |
+| [forge](https://github.com/emuforge/forge) (`forge-app`, `forge-disc`, `forge-state`, `forge-sweep`, `forge-firmware`, `forge-jit-memory`, `forge-libretro`, `forge-wasm` and the `forge-extra-*` crates) | emuforge | MPL-2.0. `forge-libretro` has libretro's types and numbers from `libretro.h` (MIT, the RetroArch team) | the app, discs, how state is saved, the lab, the firmware watch, executable JIT memory, the libretro core, WebAssembly and the extras |
+| [ash](https://github.com/ash-rs/ash) | the ash contributors | MIT or Apache-2.0 | Vulkan 1.1 loader and bindings for the optional native GPU backend (`crates/ps1-gpu-vk`, omitted on WebAssembly) |
 
 This software is based in part on the work of the Independent JPEG Group (through the `jpeg-encoder` crate, which writes
 screenshots).

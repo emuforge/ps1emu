@@ -17,6 +17,7 @@ verification can and cannot show. [The credits](../ATTRIBUTION.md) and
 | **2026-12-12:** The owner makes the first commit; agents commit milestones through approval | Landed incremental milestone commits across hardware bring-up, BIOS fixes, apps, and docs |
 | **2026-12-13:** Allowed three psx-spx hardware data tables (`GAUSS`, `REVERB_FIR`, `XA_ZIGZAG`) in a dedicated crate `crates/ps1-tables`, credited to psx-spx | Isolated the three tables in `crates/ps1-tables` and wired them into `ps1-spu` and `ps1-cdrom` |
 | **2026-12-13:** Allowed `ps1-bios` to rest on public docs (never kernel chapter code), observed boundary behavior, and agent guesses confirmed by tests or games | Built opt-in `forge-firmware` boundary tooling in `apps/ps1emu-dev` (`--features firmware`), investigated BIOS gaps, and added regression unit tests for each finding |
+| **2026-12-13:** Approved native-only Vulkan GPU backend (`ps1-gpu-vk`) and cycle-exact native x86_64 R3000A JIT (`ps1-r3000-jit`) as optional crates keeping the core and WebAssembly pure Rust | Added `GpuBackend` and `CpuRunner` seams, built `crates/ps1-gpu-vk` and `crates/ps1-r3000-jit`, wired live native settings and `ps1emu-dev` flags, and verified 100% byte-for-byte parity on real games |
 
 ## How it was built, in order
 
@@ -44,6 +45,10 @@ verification can and cannot show. [The credits](../ATTRIBUTION.md) and
    Versioned `forge-state` savestates (`PS10` v1) that keep memory card saves separate, standalone desktop app on
    `forge-app` with default-built extras, libretro and `forge-c` shared library, `forge-sweep` compatibility lab,
    `forge-wasm` WebAssembly core, and headless diagnostics in `ps1emu-dev`.
+9. **Portable optimization and native fast paths (`crates/ps1-gpu-vk`, `crates/ps1-r3000-jit`):**
+   Bit-exact pure-Rust optimizations across CPU, GPU, SPU, GTE, MDEC, and CD-ROM verified across a 145-disc sweep,
+   followed by optional native-only crates for Vulkan 1.1 compute rendering (1x bit-exact, 2x/4x upscaling, AF, FXAA,
+   zero-copy `Screen::share`) and cycle-exact x86_64 Unix R3000A dynamic recompilation on `forge-jit-memory`.
 
 ## Verification examples
 
@@ -55,6 +60,9 @@ verification can and cannot show. [The credits](../ATTRIBUTION.md) and
   - `dma/otc-test`: **15 / 15** passed.
   - `spu/memory-transfer`: **9 / 9** passed (running with `ps1-bios` `HookEntryInt` and `ReturnFromException`).
   - `mdec/4bit` and `mdec/8bit`: **99.99% exact**; `mdec/frame-15bit-dma`: **100% within 1 LSB**.
+- **Native JIT and Vulkan 1x parity:** All 4 integration parity tests in `crates/ps1-r3000-jit/tests/parity.rs` pass,
+  and real-game runs on *Crash Bandicoot*, *Tekken 3*, *Spyro the Dragon*, and *Chrono Cross* produce 100%
+  byte-for-byte identical screen PPM and 44.1 kHz WAV output between `JIT + Vulkan 1x` and `Interpreter + CPU GPU`.
 - **BIOS boundary findings (`forge-firmware` and `ps1-bios` unit tests):** Comparing observable behavior at the BIOS
   boundary caught concrete kernel requirements that are now documented in [the BIOS](hw/bios.md) and locked in by
   `cargo test -p ps1-bios` unit tests, including `HookEntryInt` returning `$v0 = 1`, `OpenThread`/`ChangeThread` `SR`

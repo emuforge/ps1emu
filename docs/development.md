@@ -29,7 +29,7 @@ cargo build --release -p ps1emu
 No PlayStation BIOS file is required: `ps1emu` boots discs with its built-in `ps1-bios` implementation.
 
 - **Controls:** Gamepad maps standard D-pad, Left/Right analog sticks, Cross (south), Circle (east), Square (west), Triangle (north), L1/R1/L2/R2, L3/R3, Select, and Start. Every button and axis can be remapped from the menu overlay (`Esc`).
-- **Settings:** Region (`Auto`, `NTSC (60 Hz)`, `PAL (50 Hz)`), Port 1/2 device (`DualShock (Analog)`, `Digital Pad`, `None`), analog mode override, and default-built optional extras (`Turbo Cross`, `Turbo Circle`, `Overscan`, `NTSC / Composite blend`, all off by default).
+- **Settings:** Region (`Auto`, `NTSC (60 Hz)`, `PAL (50 Hz)`), Port 1/2 device (`DualShock (Analog)`, `Digital Pad`, `None`), analog mode override, and default-built optional extras (`Turbo Cross`, `Turbo Circle`, `Overscan`, `NTSC / Composite blend`, all off by default). Native builds also expose live-switchable `CPU` (`Automatic`, `JIT`, `Interpreter` on x86_64 Unix), `GPU` (`Automatic`, `Vulkan`, `CPU (Software)`), `Render scale` (`1x`, `2x`, `4x`), `Texture filtering` (`Nearest`, `Bilinear`), `Anisotropic filtering` (`Off`, `2x`, `4x`, `8x`, `16x`), and `FXAA`; these native-only settings are omitted on WebAssembly.
 - **Saves and savestates:** Two 128 KiB memory card slots (`bu00:` and `bu10:`) persist per game under the app data directory, alongside 10 savestate slots (`slot0.state` through `slot9.state`). Loading a savestate never overwrites memory card saves.
 - **Libretro / C API core:** Build the shared library (`libps1emu_libretro.so`, `.dylib`, or `.dll`) with:
 
@@ -70,8 +70,10 @@ cargo build --release -p ps1emu-dev
   --dump-wav /tmp/audio.wav
 ```
 
-Useful debugging flags:
+Useful debugging and backend flags (on `boot-disc` and `run-exe`):
 
+- `--cpu interp|jit|auto` selects the CPU runner (default `interp`; `jit` and `auto` enable the cycle-exact native x86_64 Unix JIT and print a `jit:` diagnostic summary).
+- `--gpu cpu|vulkan|auto` selects the GPU backend (default `cpu`), paired with `--scale 1|2|4`, `--filter nearest|bilinear`, `--anisotropy 1|2|4|8|16`, and `--fxaa` when using Vulkan.
 - `--state <file.state>` loads a standalone `forge-state` savestate (such as a playtest `slot0.state`) before stepping `--frames` frames with `--press` inputs, making playtest bugs directly reproducible offline.
 - `--press <start:dur:btn1+btn2>` schedules active-low button holds (repeatable; buttons: `up`, `down`, `left`, `right`, `cross`/`x`, `circle`/`o`, `square`/`sq`, `triangle`/`tri`, `start`, `select`, `l1`, `r1`, `l2`, `r2`).
 - `--trace-bios` prints the A0/B0/C0 call histogram, exception counts, final registers, instruction disassembly around `PC` and `RA`, and any kernel table patches. Combine with `--dump-addr 0xADDR` (repeatable) to inspect specific RAM locations.

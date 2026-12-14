@@ -28,6 +28,14 @@ Verified against `JaCzekanski/ps1-tests/gpu/*` (`build-158`):
   - 4x4 Bayer dithering (`[-4..+3]`), 4 semi-transparency blend modes (`B/2+F/2`, `B+F`, `B-F`, `B+F/4`), texel `0x0000` transparency, and bit-15 semi-transparency / mask-bit rules.
 - **Display readout:** 15-bit (`RGB555`) and 24-bit (`RGB888`) framebuffer extraction with horizontal dotclock divider reporting to Timer 0 and scanline/field `GPUSTAT` bit 31 / bit 13 updates.
 
+## Pluggable Vulkan 1.1 compute backend (`ps1-gpu-vk`)
+
+`crates/ps1-gpu` exposes a zero-cost `GpuBackend` seam that forwards GP0/GP1 commands and synchronizes VRAM readbacks and savestates cleanly. On native targets (omitted on WebAssembly), `crates/ps1-gpu-vk` implements `GpuBackend` using Vulkan 1.1 compute shaders via `ash`, providing:
+
+- **1x bit-exact mode:** reproduces the exact 1024x512 software rasterizer rules (dithering, mask bits, 4 semi-transparency modes, and VRAM readbacks).
+- **Upscaling and filtering:** live-switchable 2x and 4x internal resolution scaling, nearest or bilinear texture filtering, 2x to 16x anisotropic filtering, and optional FXAA.
+- **Low-overhead submission and presentation:** 64x16 tile hazard tracking (so 240p CLUT rows do not split draw batches), 2-frame async submission, ReBAR host-upload buffers, and Unix zero-copy `Screen::share` buffer sharing with the standalone app.
+
 ## Known gaps and guesses
 
 - **CLUT cache staleness (`clut-cache` 99.824%):** CLUT entries are currently read directly from VRAM rather than cached across primitives until invalidated by `GP0(01h)` or a CLUT address change.

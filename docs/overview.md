@@ -40,9 +40,15 @@ If somebody is missing or something is wrong, please say so: that comes first.
   across every subsystem run active 3D PlayStation gameplay at 545 to 777 fps headless single-threaded on desktop
   x86_64 (over 2.5x original throughput on heavy 3D titles, cutting total emulation CPU time by 71.1% across a
   145-disc boot sweep with zero behavioral drift; [performance](performance.md)).
-- **Standalone, libretro/C API, and WebAssembly:** desktop app with DualShock/Digital controls, two 128 KiB per-game
-  memory cards, ten savestate slots, and default-built optional extras (overscan, NTSC blend, autofire), alongside a
-  libretro/C API shared library and a zero-import WebAssembly core ([features](features.md), [status](status.md)).
+- **Native fast paths (`ps1-r3000-jit` and `ps1-gpu-vk`):** optional native-only crates that plug into the pure-Rust
+  core without touching WebAssembly: a cycle-exact x86_64 Unix R3000A dynamic recompiler on `forge-jit-memory` (100%
+  byte-for-byte identical screen and audio output to the interpreter) and a Vulkan 1.1 compute GPU backend with 1x
+  bit-exact rendering, 2x/4x upscaling, nearest/bilinear/anisotropic texture filtering, FXAA, and Unix zero-copy
+  `Screen::share` presentation ([performance](performance.md)).
+- **Standalone, libretro/C API, and WebAssembly:** desktop app with DualShock/Digital controls, live-switchable native
+  CPU/GPU backends and upscaling, two 128 KiB per-game memory cards, ten savestate slots, and default-built optional
+  extras (overscan, NTSC blend, autofire), alongside a libretro/C API shared library and a zero-import WebAssembly core
+  ([features](features.md), [status](status.md)).
 - **Documented build and verification:** how owner decisions, agent work, hardware test suites, and BIOS boundary
   observations built the emulator from scratch ([how it was made](how-it-was-made.md)).
 

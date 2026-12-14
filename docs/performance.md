@@ -1,6 +1,6 @@
 # Performance
 
-ps1emu does as little work as possible per frame while keeping **the exact same output to the last bit**. Every optimization is pure safe Rust (`#![forbid(unsafe_code)]`), deterministic, portable across desktop, mobile, and WebAssembly (`wasm32-unknown-unknown` + `simd128`), and uses the single standard build with no game-specific detection or speed flags.
+ps1emu does as little work as possible per frame while keeping **the exact same output to the last bit**. The entire console core (`crates/ps1-r3000`, `ps1-gte`, `ps1-gpu`, `ps1-spu`, `ps1-mdec`, `ps1-cdrom`, `ps1-bios`, `ps1emu-core`) is pure safe Rust (`#![forbid(unsafe_code)]`), deterministic, and portable across desktop, mobile, and WebAssembly (`wasm32-unknown-unknown` + `simd128`), with no game-specific detection or speed flags. On native hosts, two optional accelerator crates plug cleanly into the core: a cycle-exact x86_64 Unix R3000A dynamic recompiler (`crates/ps1-r3000-jit`) and a Vulkan 1.1 compute GPU backend (`crates/ps1-gpu-vk`). Both preserve bit-exact 1x output and are completely omitted from WebAssembly builds.
 
 All derived caches (pre-decoded instruction lines, reverb work-area offset tables, and MDEC shifted scale tables) live outside `forge-state` serialization and rebuild automatically on `reset` and `load_state`, so savestate formats remain byte-for-byte compatible.
 
@@ -40,6 +40,15 @@ All derived caches (pre-decoded instruction lines, reverb work-area offset table
 | **Unity-ATV, mono, and 32-lane XA-ADPCM resampling + bulk CD DMA** | Fast-paths unity ATV `[0x80, 0, 0x80, 0]` mixing, skips duplicate right-channel filtering on mono XA sectors, uses a 32-lane zero-padded zigzag FIR kernel, and adds bulk `read_dma_slice`. |
 | **Release profile `lto = "thin"` + `codegen-units = 1`** | Enables full intra-crate IPO across the hot CPU/GPU/SPU modules while keeping fast build times. |
 
+### Native fast paths (`ps1-r3000-jit`, `ps1-gpu-vk`, native builds only)
+
+| Change | Why output is bit-exact |
+|---|---|
+| **Cycle-exact native x86_64 R3000A JIT (`ps1-r3000-jit`)** | Compiles `KUSEG`/`KSEG0` Main RAM basic blocks via `forge-jit-memory` while preserving exact MIPS load-delay slots (including `LWL`/`LWR` merging and delay-slot cancellations), branch delay slots, 4 KiB L1 instruction cache refill penalties, `MULT`/`DIV` stalls, COP0 exceptions, and GTE latencies. Unmapped, isolated-cache, and exception edge cases step cleanly through `ps1-r3000::Cpu`. |
+| **2-level SMC tracking + fine-grained `BusState` dirty ranges** | Maintains a 4 KiB L1 bitmap of 64-byte code lines inline in `JitContext` (tested on every RAM store) backed by an exact 64 KiB 4-byte instruction word bitmap checked in `ColdStub::SmcHit`. Data writes sharing a 4 KiB page or 64-byte line with compiled code (common in engines such as *Crash Bandicoot*) resume immediately with zero invalidations or JIT exits, while true instruction overwrites invalidate the exact affected block. `BusState` records up to 16 exact `(start, len)` DMA/BIOS dirty ranges before falling back to 4 KiB pages. |
+| **Inline x86_64 L1 I-cache refill, in-JIT load-delay helper, and coalesced cycles** | `ColdStub::ICacheMiss` refills exact 4-word L1 cache lines directly in x86_64 and marks a per-line `decoded_dirty` bit so `ps1-r3000::ICache::sync_line_if_dirty` only decodes lines actually executed by the interpreter on fallback. Adds an in-JIT `jit_step_load_delay` helper for consecutive branch-delay loads, coalesces `pending_cycles` across straight-line ALU/branch ops, emits direct relative self-loop back-edges, fast-forwards mathematically proven pure-polling self-loops up to `limit - 1`, and defers `CodeMemory::reset()` safely outside native execution. |
+| **Vulkan 1.1 compute GPU backend (`ps1-gpu-vk`)** | Implements the exact 1x PlayStation GPU pipeline in SPIR-V compute shaders (matching `ps1-gpu`'s 1024x512 VRAM, half-space fill rule, dithering, mask bits, and 4 semi-transparency modes) plus optional 2x/4x upscaling, nearest/bilinear/anisotropic filtering, and FXAA. Uses a 64x16 `TileMask` hazard tracker (so 240p CLUT rows at `y=240..255` do not shatter draw batches), 2-frame async submission, ReBAR host-upload buffers, coalesced bounding-box culling, and Unix zero-copy `Screen::share` presentation. |
+
 ## Measured results
 
 Measured on **2026-12-13** on an **AMD Ryzen 9 5950X** (16 cores / 32 threads, Linux x86_64) using release builds of `ps1emu-dev` (`cargo build --release -p ps1emu-dev`). Round 1 compared `16ea653` to `f2d1344`; Round 2 compared `41500d2` (post-Round-1 `main`) to `4867e7e` / `1c5d661`.
@@ -53,7 +62,28 @@ Sustained 3D gameplay spends far less time in VSync wait loops than boot-from-re
 | Stationary (N. Sanity Beach) | 597.3 fps | **717.6 fps** | **1.20x** | -16.5% | -28.6% |
 | Active movement (Up + Jump/Spin) | 613.8 fps | **777.4 fps** | **1.27x** | -20.7% | -30.8% |
 
-On sustained 3D gameplay, ~49% of core time is `Cpu::run_until` (interpreter dispatch) and ~31% is software textured triangle rasterization (`draw_triangle_tex_unmasked` + `draw_triangle`). Real-time desktop play at 60 fps also includes OpenGL presentation, audio output, and frame pacing on top of core emulation.
+On sustained 3D gameplay, ~49% of pure-interpreter core time is `Cpu::run_until` (interpreter dispatch) and ~31% is software textured triangle rasterization (`draw_triangle_tex_unmasked` + `draw_triangle`). Real-time desktop play at 60 fps also includes OpenGL presentation, audio output, and frame pacing on top of core emulation.
+
+### Native fast paths: x86_64 R3000A JIT + Vulkan 1.1 GPU (`ps1emu-dev` + `perf stat`)
+
+Measured on **2026-12-13** on the same **AMD Ryzen 9 5950X** (Linux x86_64, release build of `ps1emu-dev` at commit `2f6be3b`), comparing all four combinations on the active 3D *Crash Bandicoot (USA)* N. Sanity Beach `slot0.state` savestate (1,200 frames, `--press 60:1140:up --press 200:30:cross`):
+
+| Mode (`Crash Bandicoot`, N. Sanity Beach, 1,200f) | CPU task-clock | `cycles:u` | `instructions:u` | Headless FPS | Parity vs Interp+CPU |
+|---|---:|---:|---:|---:|---|
+| Interpreter + CPU GPU | 1,646 ms | 7,990M | 25,830M | 738.6 fps | baseline |
+| Interpreter + Vulkan 1x | 1,318 ms (-19.9%) | 6,060M (-24.2%) | 20,256M (-21.6%) | 691.8 fps | 100% byte-for-byte PPM & WAV |
+| JIT + CPU GPU | 1,156 ms (-29.8%) | 5,564M (-30.4%) | 15,290M (-40.8%) | **1,050.8 fps** | 100% byte-for-byte PPM & WAV |
+| **JIT + Vulkan 1x** | **939 ms (-43.0%)** | **4,108M (-48.6%)** | **9,756M (-62.2%)** | **922.6 fps** | **100% byte-for-byte PPM & WAV** |
+
+Note: headless `ps1emu-dev --gpu vulkan` waits on a per-frame Vulkan fence (0.662 CPU utilization), so its wall-clock FPS is lower than JIT+CPU GPU even though host CPU time drops from 1,156 ms to 939 ms (~4.7% of one Ryzen 5950X core at 60 fps). In the windowed `ps1emu` app with Unix zero-copy `Screen::share`, GPU compute and presentation overlap cleanly.
+
+Additional 1,800-frame real-game verification runs (all 100% byte-for-byte identical on final screen PPM, full WAV audio, and final CPU/hardware state, with `smc=0`):
+
+| Disc (1,800 frames, `boot-disc`) | Interp + CPU GPU | JIT + Vulkan 1x | Speedup | Parity (`cmp -s` PPM & WAV) |
+|---|---:|---:|---:|---|
+| *Tekken 3 (USA).zip* | 942.4 fps | **1,130.6 fps** | **1.20x** | 100% byte-for-byte identical |
+| *Spyro the Dragon (USA).chd* | 936.4 fps | **1,021.7 fps** | **1.09x** | 100% byte-for-byte identical |
+| *Chrono Cross (USA) (disc 1).chd* | 767.4 fps | **1,178.3 fps** | **1.54x** | 100% byte-for-byte identical |
 
 ### Single-threaded boot-from-reset (`ps1emu-dev boot-disc` + `perf stat`)
 
@@ -112,7 +142,10 @@ Verified with `forge/release/build-wasm.sh` (`wasm32-unknown-unknown`, `-C targe
 
 1. **Per-frame video hashes and WAV audio parity:** On 9 diverse discs (*Bloody Roar II*, *Tobal 2*, *Castlevania: Symphony of the Night*, *Spyro the Dragon*, *Crash Bandicoot: Warped*, *Tekken 3*, *Chrono Cross*, *Gran Turismo 2*, and *Metal Gear Solid*; 25,200 frames total), `boot-disc --trace-frames --dump-wav` produced zero diff on every frame's display hash/PC/IRQ trace and byte-for-byte identical PCM WAV audio after every single commit.
 2. **145-disc library parity:** All 145 discs in the 16-thread `sweep-compare` run matched baseline `41500d2` (and original `16ea653`) on every reported metric (`nb`, `uq`, `tu`, `ta`, `si`, `aud`, `flt`, `to`, `pc`, and health status).
-3. **Hardware and randomized reference unit tests:**
+3. **Native JIT and Vulkan 1x parity:**
+   - All 4 integration parity tests in `crates/ps1-r3000-jit/tests/parity.rs` verify full register, COP0, I-cache, RAM, GTE, timer IRQ, SMC/DMA invalidation, and savestate roundtrip equality against `ps1-r3000::Cpu`.
+   - On 4 real PlayStation games (*Crash Bandicoot*, *Tekken 3*, *Spyro the Dragon*, and *Chrono Cross*), `ps1emu-dev --cpu jit --gpu vulkan --scale 1` matched `--cpu interp --gpu cpu` byte-for-byte (`cmp -s`) on both final screen PPM and full 44.1 kHz WAV audio as well as final `pc`, `sp`, `sr`, `istat`, `imask`, `non_black`, `vram_nz`, and `audio_last_frame`.
+4. **Hardware and randomized reference unit tests:**
    - All 55,000 `SingleStepTests/r3000` hardware instruction tests plus unit tests for `run_until` vs `step`, idle-loop and linear-counter fast-forwarding (including mid-wait IRQ counter updates and exact timeout triggers), L2 self-modifying-code validation, intra-line misalignment/control exits, GTE-at-IRQ quirk, and `ICache` savestate reload.
    - Exhaustive and randomized verbatim-reference equivalence tests in `ps1-gpu` (span math, 1,000+ randomized triangles/rects, all 65,536 RGB555 values, all `32 x 256 x 8` modulation/dither inputs), `ps1-spu` (voices, ADPCM, noise, chained PMON, reverb, capture, IRQ9, randomized fuzzing), `ps1-gte` (all 22 commands, all 256 `MVMVA` variants, all 65,536 `UNR` divide inputs, all 20 `FLAG` bits), `ps1-mdec` (all 4 output depths, symmetric/DC IDCT, tables, mid-stream savestates), and `ps1-cdrom` (sector pool cycling, XA-ADPCM modes, and legacy `forge-state` wire-format parity).
 

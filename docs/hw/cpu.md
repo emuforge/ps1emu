@@ -16,6 +16,10 @@ Hardware facts rest on `psx-spx` (`stable` commit `6d7d1bc1`, CPU Specifications
 - **4 KiB Instruction Cache (`icache.rs`):** 256 direct-mapped 4-word lines indexed by physical address bits `[11:4]` with per-word valid bits, sequential miss refill to end-of-line, internal `0xFFFE_0130` BIU/Cache Control register, and `SR.IsC` (Isolate Cache) tag/word reads and writes for `FlushCache`.
 - **Address translation:** Branchless 8-entry mask lookup across `KUSEG`, `KSEG0`, `KSEG1`, and `KSEG2`, enforcing alignment checks and user-mode `KUSEG` bounds.
 
+## Native x86_64 JIT (`ps1-r3000-jit`)
+
+On x86_64 Unix hosts, `crates/ps1-r3000-jit` provides an optional cycle-exact dynamic recompiler built on `forge-jit-memory` that plugs into `ps1emu-core::System` through the `CpuRunner` trait (and is omitted from WebAssembly and unsupported hosts). It translates `KUSEG`/`KSEG0` Main RAM basic blocks into native x86_64 machine code while preserving every R3000A behavior listed above: load-delay slots (including `LWL`/`LWR` merging), branch delay slots, 4 KiB L1 instruction cache refill timing, multiply/divide stalls, GTE latencies, COP0 exceptions, and 2-level self-modifying code / DMA invalidation. Both unit parity tests (`crates/ps1-r3000-jit/tests/parity.rs`) and real-game runs verify 100% byte-for-byte identical output against `ps1-r3000::Cpu`.
+
 ## Known gaps and guesses
 
 - **Bus wait-states and write queue:** Fetch costs currently model cache hit (1 cycle), uncached fetch (4 cycles), and cache miss fill (`3 + filled_words`), without yet modeling full DRAM page-hit/miss wait-states or the 4-entry CPU write queue stall timing.
