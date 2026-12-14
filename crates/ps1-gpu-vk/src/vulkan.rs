@@ -10,6 +10,7 @@
 //! - Compute shaders are embedded SPIR-V binaries validated by `spirv-val` at build time.
 #![allow(unsafe_code)]
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
@@ -245,6 +246,68 @@ impl Buffer {
     }
 }
 
+/// Owned Vulkan 2D image with its image view and backing device-local memory.
+pub(crate) struct Image2D {
+    pub handle: vk::Image,
+    pub view: vk::ImageView,
+    pub memory: vk::DeviceMemory,
+    pub width: u32,
+    pub height: u32,
+}
+
+// SAFETY: `Image2D` is only accessed exclusively through `&mut VkContext` / `&mut VulkanGpu`.
+unsafe impl Send for Image2D {}
+
+impl Image2D {
+    /// Null placeholder used during teardown.
+    pub(crate) fn null() -> Self {
+        Self {
+            handle: vk::Image::null(),
+            view: vk::ImageView::null(),
+            memory: vk::DeviceMemory::null(),
+            width: 0,
+            height: 0,
+        }
+    }
+}
+
+/// Descriptor resource binding for mixed storage-buffer / storage-image descriptor sets.
+#[derive(Clone, Copy)]
+pub(crate) enum DescResource<'a> {
+    Buffer(&'a Buffer),
+    StorageImage(&'a Image2D),
+}
+
+/// Graphics pipeline state key for the hardware upscaled PlayStation rasterizer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct HwPipelineKey {
+    /// `0` = opaque, `1..=4` = PS1 semi-transparency modes `0..=3`.
+    pub blend: u8,
+    /// `0` = off, `1` = test+write (reversed-Z GEQ), `2` = test-only (GEQ), `3` = clear-write (ALWAYS).
+    pub depth: u8,
+    /// `0` = off, `1` = check mask==0 (KEEP), `2` = check mask==0 and set mask=1 (INC_CLAMP).
+    pub stencil: u8,
+}
+
+/// Hardware graphics rasterizer pipeline cache sharing one descriptor layout, pipeline layout,
+/// render pass, and compiled vertex/fragment shader modules.
+pub(crate) struct GraphicsPipelineSet {
+    pub desc_layout: vk::DescriptorSetLayout,
+    pub layout: vk::PipelineLayout,
+    pub render_pass: vk::RenderPass,
+    vert_module: vk::ShaderModule,
+    frag_module: vk::ShaderModule,
+    pipelines: HashMap<HwPipelineKey, vk::Pipeline>,
+}
+
+/// Depth/stencil-only fullscreen pass initializing the hardware stencil buffer from `vram_hi.a`.
+pub(crate) struct MaskInitPipeline {
+    pub desc_layout: vk::DescriptorSetLayout,
+    pub layout: vk::PipelineLayout,
+    pub render_pass: vk::RenderPass,
+    pub pipeline: vk::Pipeline,
+}
+
 /// Compiled Vulkan compute pipeline and its descriptor set layout.
 pub(crate) struct ComputePipeline {
     pub layout: vk::PipelineLayout,
@@ -273,13 +336,15 @@ pub(crate) struct ExportedHandles {
     pub released_fd: OwnedFd,
 }
 
-/// Logical Vulkan 1.1 compute device, queue, command pool, and descriptor pool.
+/// Logical Vulkan 1.1 graphics/compute device, queue, command pool, and descriptor pool.
 pub(crate) struct VkContext {
     _entry: ash::Entry,
     instance: ash::Instance,
     device: ash::Device,
     queue: vk::Queue,
     queue_family: u32,
+    has_graphics: bool,
+    depth_stencil_format: Option<vk::Format>,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     cmd_pool: vk::CommandPool,
     cmd_buf: vk::CommandBuffer,
@@ -305,16 +370,26 @@ impl VkContext {
         let phys_list = unsafe { instance.enumerate_physical_devices() }
             .map_err(|e| format!("vkEnumeratePhysicalDevices failed: {e:?}"))?;
 
-        let mut candidates: Vec<(vk::PhysicalDevice, DeviceInfo, u32)> = Vec::new();
+        let mut candidates: Vec<(vk::PhysicalDevice, DeviceInfo, u32, bool)> = Vec::new();
         for (idx, &phys) in phys_list.iter().enumerate() {
             // SAFETY: `phys` belongs to `instance`.
             let queues = unsafe { instance.get_physical_device_queue_family_properties(phys) };
-            if let Some((q_idx, _)) = queues
+            let chosen = queues
                 .iter()
                 .enumerate()
-                .find(|(_, q)| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
-            {
-                candidates.push((phys, query_device_info(&instance, phys, idx), q_idx as u32));
+                .find(|(_, q)| {
+                    q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+                })
+                .map(|(q_idx, _)| (q_idx as u32, true))
+                .or_else(|| {
+                    queues
+                        .iter()
+                        .enumerate()
+                        .find(|(_, q)| q.queue_flags.contains(vk::QueueFlags::COMPUTE))
+                        .map(|(q_idx, _)| (q_idx as u32, false))
+                });
+            if let Some((q_idx, gfx)) = chosen {
+                candidates.push((phys, query_device_info(&instance, phys, idx), q_idx, gfx));
             }
         }
         if candidates.is_empty() {
@@ -323,16 +398,32 @@ impl VkContext {
             return Err("no Vulkan compute device found".into());
         }
 
-        let (phys, info, queue_family) = match device_index {
+        let (phys, info, queue_family, mut has_graphics) = match device_index {
             Some(wanted) => candidates
                 .into_iter()
-                .find(|(_, d, _)| d.index == wanted)
+                .find(|(_, d, _, _)| d.index == wanted)
                 .ok_or_else(|| format!("Vulkan device index {wanted} not found"))?,
             None => candidates
                 .into_iter()
-                .max_by_key(|(_, d, _)| d.auto_priority())
+                .max_by_key(|(_, d, _, gfx)| (d.auto_priority(), u8::from(*gfx)))
                 .expect("non-empty candidates"),
         };
+
+        let depth_stencil_format = if has_graphics {
+            let candidates_ds = [vk::Format::D32_SFLOAT_S8_UINT, vk::Format::D24_UNORM_S8_UINT];
+            candidates_ds.into_iter().find(|&fmt| {
+                // SAFETY: `phys` belongs to `instance`.
+                let props = unsafe { instance.get_physical_device_format_properties(phys, fmt) };
+                props
+                    .optimal_tiling_features
+                    .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
+            })
+        } else {
+            None
+        };
+        if depth_stencil_format.is_none() {
+            has_graphics = false;
+        }
 
         // SAFETY: querying available device extensions on `phys`.
         let avail_exts =
@@ -399,11 +490,16 @@ impl VkContext {
         let fence = unsafe { device.create_fence(&fence_info, None) }
             .map_err(|e| format!("vkCreateFence failed: {e:?}"))?;
 
-        let pool_sizes = [vk::DescriptorPoolSize::default()
-            .ty(vk::DescriptorType::STORAGE_BUFFER)
-            .descriptor_count(256)];
+        let pool_sizes = [
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(256),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(128),
+        ];
         let dp_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(64)
+            .max_sets(128)
             .pool_sizes(&pool_sizes)
             .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET);
         // SAFETY: `device` is valid.
@@ -426,6 +522,8 @@ impl VkContext {
             device,
             queue,
             queue_family,
+            has_graphics,
+            depth_stencil_format,
             mem_props,
             cmd_pool,
             cmd_buf,
@@ -437,6 +535,18 @@ impl VkContext {
             #[cfg(unix)]
             ext_sem_fd,
         })
+    }
+
+    /// Returns `true` when this device supports hardware graphics rasterization with depth+stencil.
+    #[inline]
+    pub(crate) const fn has_graphics(&self) -> bool {
+        self.has_graphics
+    }
+
+    /// Selected depth+stencil attachment format (`D32_SFLOAT_S8_UINT` or `D24_UNORM_S8_UINT`).
+    #[inline]
+    pub(crate) const fn depth_stencil_format(&self) -> Option<vk::Format> {
+        self.depth_stencil_format
     }
 
     /// Returns `true` if Linux/Unix opaque-FD external memory and semaphore sharing is enabled.
@@ -672,6 +782,114 @@ impl VkContext {
         Ok((buffer, handles))
     }
 
+    /// Create a device-local 2D image and its default 2D view.
+    pub(crate) fn create_image_2d(
+        &self,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+    ) -> Result<Image2D, String> {
+        let width = width.max(1);
+        let height = height.max(1);
+        let img_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D { width, height, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: `device` is valid.
+        let handle = unsafe { self.device.create_image(&img_info, None) }
+            .map_err(|e| format!("vkCreateImage({width}x{height}) failed: {e:?}"))?;
+        // SAFETY: `handle` belongs to `self.device`.
+        let req = unsafe { self.device.get_image_memory_requirements(handle) };
+        let mem_type = self.find_memory_type(
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::empty(),
+        )?;
+        let alloc_info =
+            vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mem_type);
+        // SAFETY: `alloc_info` satisfies `req`.
+        let memory = unsafe { self.device.allocate_memory(&alloc_info, None) }.map_err(|e| {
+            // SAFETY: clean up image on allocation failure.
+            unsafe { self.device.destroy_image(handle, None) };
+            format!("vkAllocateMemory(image) failed: {e:?}")
+        })?;
+        // SAFETY: `memory` is newly allocated and satisfies `req`.
+        if let Err(e) = unsafe { self.device.bind_image_memory(handle, memory, 0) } {
+            // SAFETY: clean up image and memory on bind failure.
+            unsafe {
+                self.device.destroy_image(handle, None);
+                self.device.free_memory(memory, None);
+            }
+            return Err(format!("vkBindImageMemory failed: {e:?}"));
+        }
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(handle)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(aspect)
+                    .base_mip_level(0)
+                    .level_count(1)
+                    .base_array_layer(0)
+                    .layer_count(1),
+            );
+        // SAFETY: `handle` is bound to memory and belongs to `self.device`.
+        let view = unsafe { self.device.create_image_view(&view_info, None) }.map_err(|e| {
+            // SAFETY: clean up image and memory on view creation failure.
+            unsafe {
+                self.device.destroy_image(handle, None);
+                self.device.free_memory(memory, None);
+            }
+            format!("vkCreateImageView failed: {e:?}")
+        })?;
+        Ok(Image2D { handle, view, memory, width, height })
+    }
+
+    /// Destroy a 2D image, its view, and its backing memory (caller must ensure GPU is idle).
+    pub(crate) fn destroy_image_2d(&self, img: Image2D) {
+        // SAFETY: caller guarantees no in-flight GPU work references `img`.
+        unsafe {
+            self.device.destroy_image_view(img.view, None);
+            self.device.destroy_image(img.handle, None);
+            self.device.free_memory(img.memory, None);
+        }
+    }
+
+    /// Create a framebuffer from `render_pass` and attachment image views.
+    pub(crate) fn create_framebuffer(
+        &self,
+        render_pass: vk::RenderPass,
+        attachments: &[vk::ImageView],
+        width: u32,
+        height: u32,
+    ) -> Result<vk::Framebuffer, String> {
+        let fb_info = vk::FramebufferCreateInfo::default()
+            .render_pass(render_pass)
+            .attachments(attachments)
+            .width(width.max(1))
+            .height(height.max(1))
+            .layers(1);
+        // SAFETY: `render_pass` and all attachment views belong to `self.device`.
+        unsafe { self.device.create_framebuffer(&fb_info, None) }
+            .map_err(|e| format!("vkCreateFramebuffer failed: {e:?}"))
+    }
+
+    /// Destroy a framebuffer (caller must ensure GPU is idle).
+    pub(crate) fn destroy_framebuffer(&self, fb: vk::Framebuffer) {
+        // SAFETY: caller guarantees no in-flight GPU work references `fb`.
+        unsafe { self.device.destroy_framebuffer(fb, None) };
+    }
+
     /// Destroy a buffer and free its memory (caller must ensure GPU is idle for this buffer).
     pub(crate) fn destroy_buffer(&self, buf: Buffer) {
         // SAFETY: caller guarantees no in-flight GPU work references `buf`.
@@ -697,6 +915,16 @@ impl VkContext {
         let _ = unsafe { self.device.device_wait_idle() };
     }
 
+    fn create_shader_module(&self, spv_bytes: &[u8]) -> Result<vk::ShaderModule, String> {
+        assert_eq!(spv_bytes.len() % 4, 0, "SPIR-V byte length must be a multiple of 4");
+        let words: Vec<u32> =
+            spv_bytes.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
+        let mod_info = vk::ShaderModuleCreateInfo::default().code(&words);
+        // SAFETY: `words` is a valid aligned SPIR-V module.
+        unsafe { self.device.create_shader_module(&mod_info, None) }
+            .map_err(|e| format!("vkCreateShaderModule failed: {e:?}"))
+    }
+
     /// Create a compute pipeline from aligned SPIR-V bytes with `storage_bindings` storage buffer
     /// bindings (`0..storage_bindings`) and `push_bytes` push constants.
     pub(crate) fn create_compute_pipeline(
@@ -705,19 +933,26 @@ impl VkContext {
         storage_bindings: u32,
         push_bytes: u32,
     ) -> Result<ComputePipeline, String> {
-        assert_eq!(spv_bytes.len() % 4, 0, "SPIR-V byte length must be a multiple of 4");
-        let words: Vec<u32> =
-            spv_bytes.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
-        let mod_info = vk::ShaderModuleCreateInfo::default().code(&words);
-        // SAFETY: `words` is a valid aligned SPIR-V module.
-        let module = unsafe { self.device.create_shader_module(&mod_info, None) }
-            .map_err(|e| format!("vkCreateShaderModule failed: {e:?}"))?;
+        let types = vec![vk::DescriptorType::STORAGE_BUFFER; storage_bindings as usize];
+        self.create_compute_pipeline_mixed(spv_bytes, &types, push_bytes)
+    }
 
-        let bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = (0..storage_bindings)
-            .map(|i| {
+    /// Create a compute pipeline with explicit per-binding descriptor types (`STORAGE_BUFFER` / `STORAGE_IMAGE`).
+    pub(crate) fn create_compute_pipeline_mixed(
+        &self,
+        spv_bytes: &[u8],
+        binding_types: &[vk::DescriptorType],
+        push_bytes: u32,
+    ) -> Result<ComputePipeline, String> {
+        let module = self.create_shader_module(spv_bytes)?;
+
+        let bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = binding_types
+            .iter()
+            .enumerate()
+            .map(|(i, &ty)| {
                 vk::DescriptorSetLayoutBinding::default()
-                    .binding(i)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .binding(i as u32)
+                    .descriptor_type(ty)
                     .descriptor_count(1)
                     .stage_flags(vk::ShaderStageFlags::COMPUTE)
             })
@@ -773,6 +1008,430 @@ impl VkContext {
         Ok(ComputePipeline { layout, desc_layout, pipeline })
     }
 
+    /// Create the hardware upscaled graphics rasterizer pipeline cache (`R8G8B8A8_UNORM` + depth/stencil).
+    pub(crate) fn create_hw_graphics_pipelines(
+        &self,
+        vert_spv: &[u8],
+        frag_spv: &[u8],
+        ds_format: vk::Format,
+    ) -> Result<GraphicsPipelineSet, String> {
+        let vert_module = self.create_shader_module(vert_spv)?;
+        let frag_module = match self.create_shader_module(frag_spv) {
+            Ok(m) => m,
+            Err(e) => {
+                // SAFETY: clean up vertex shader module on failure.
+                unsafe { self.device.destroy_shader_module(vert_module, None) };
+                return Err(e);
+            }
+        };
+
+        let bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(3)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        ];
+        let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        // SAFETY: `device` is valid.
+        let desc_layout = unsafe { self.device.create_descriptor_set_layout(&dsl_info, None) }
+            .map_err(|e| format!("vkCreateDescriptorSetLayout(hw) failed: {e:?}"))?;
+
+        let push_ranges = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+            .offset(0)
+            .size(20)];
+        let set_layouts = [desc_layout];
+        let pl_info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(&set_layouts)
+            .push_constant_ranges(&push_ranges);
+        // SAFETY: `device` and `desc_layout` are valid.
+        let layout = unsafe { self.device.create_pipeline_layout(&pl_info, None) }
+            .map_err(|e| format!("vkCreatePipelineLayout(hw) failed: {e:?}"))?;
+
+        let attachments = [
+            vk::AttachmentDescription::default()
+                .format(vk::Format::R8G8B8A8_UNORM)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+            vk::AttachmentDescription::default()
+                .format(ds_format)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .stencil_load_op(vk::AttachmentLoadOp::LOAD)
+                .stencil_store_op(vk::AttachmentStoreOp::STORE)
+                .initial_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+        ];
+        let color_ref = [vk::AttachmentReference::default()
+            .attachment(0)
+            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let ds_ref = vk::AttachmentReference::default()
+            .attachment(1)
+            .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        let subpass = [vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&color_ref)
+            .depth_stencil_attachment(&ds_ref)];
+        let rp_info =
+            vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpass);
+        // SAFETY: `device` is valid.
+        let render_pass = unsafe { self.device.create_render_pass(&rp_info, None) }
+            .map_err(|e| format!("vkCreateRenderPass(hw) failed: {e:?}"))?;
+
+        let mut set = GraphicsPipelineSet {
+            desc_layout,
+            layout,
+            render_pass,
+            vert_module,
+            frag_module,
+            pipelines: HashMap::new(),
+        };
+        // Pre-warm the 5 base pipelines (opaque + 4 PS1 semi-trans modes, depth/stencil off).
+        for blend in 0..=4u8 {
+            let key = HwPipelineKey { blend, depth: 0, stencil: 0 };
+            let _ = self.get_or_create_hw_pipeline(&mut set, key)?;
+        }
+        Ok(set)
+    }
+
+    /// Look up or lazily compile the hardware graphics pipeline matching `key`.
+    pub(crate) fn get_or_create_hw_pipeline(
+        &self,
+        set: &mut GraphicsPipelineSet,
+        key: HwPipelineKey,
+    ) -> Result<vk::Pipeline, String> {
+        if let Some(&p) = set.pipelines.get(&key) {
+            return Ok(p);
+        }
+        let entry = CString::new("main").expect("static cstr");
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(set.vert_module)
+                .name(&entry),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(set.frag_module)
+                .name(&entry),
+        ];
+        let v_bindings = [vk::VertexInputBindingDescription::default()
+            .binding(0)
+            .stride(40)
+            .input_rate(vk::VertexInputRate::VERTEX)];
+        let v_attrs = [
+            vk::VertexInputAttributeDescription::default()
+                .location(0)
+                .binding(0)
+                .format(vk::Format::R32G32B32A32_SFLOAT)
+                .offset(0),
+            vk::VertexInputAttributeDescription::default()
+                .location(1)
+                .binding(0)
+                .format(vk::Format::R32G32B32A32_SFLOAT)
+                .offset(16),
+            vk::VertexInputAttributeDescription::default()
+                .location(2)
+                .binding(0)
+                .format(vk::Format::R32_SFLOAT)
+                .offset(32),
+            vk::VertexInputAttributeDescription::default()
+                .location(3)
+                .binding(0)
+                .format(vk::Format::R32_UINT)
+                .offset(36),
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&v_bindings)
+            .vertex_attribute_descriptions(&v_attrs);
+        let input_asm = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let viewport_state =
+            vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+        let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::CLOCKWISE)
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+
+        let (depth_test, depth_write, depth_op) = match key.depth {
+            1 => (true, true, vk::CompareOp::GREATER_OR_EQUAL),
+            2 => (true, false, vk::CompareOp::GREATER_OR_EQUAL),
+            3 => (true, true, vk::CompareOp::ALWAYS),
+            _ => (false, false, vk::CompareOp::ALWAYS),
+        };
+        let (stencil_test, stencil_pass) = match key.stencil {
+            1 => (true, vk::StencilOp::KEEP),
+            2 => (true, vk::StencilOp::INCREMENT_AND_CLAMP),
+            _ => (false, vk::StencilOp::KEEP),
+        };
+        let stencil_op = vk::StencilOpState::default()
+            .fail_op(vk::StencilOp::KEEP)
+            .pass_op(stencil_pass)
+            .depth_fail_op(vk::StencilOp::KEEP)
+            .compare_op(vk::CompareOp::EQUAL)
+            .compare_mask(1)
+            .write_mask(1)
+            .reference(0);
+        let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(depth_test)
+            .depth_write_enable(depth_write)
+            .depth_compare_op(depth_op)
+            .stencil_test_enable(stencil_test)
+            .front(stencil_op)
+            .back(stencil_op);
+
+        let (blend_att, blend_consts) = match key.blend {
+            1 => (
+                // Mode 0: 0.5*B + 0.5*F
+                vk::PipelineColorBlendAttachmentState::default()
+                    .blend_enable(true)
+                    .src_color_blend_factor(vk::BlendFactor::CONSTANT_COLOR)
+                    .dst_color_blend_factor(vk::BlendFactor::CONSTANT_COLOR)
+                    .color_blend_op(vk::BlendOp::ADD)
+                    .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                    .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                    .alpha_blend_op(vk::BlendOp::ADD)
+                    .color_write_mask(vk::ColorComponentFlags::RGBA),
+                [0.5f32, 0.5, 0.5, 1.0],
+            ),
+            2 => (
+                // Mode 1: B + F
+                vk::PipelineColorBlendAttachmentState::default()
+                    .blend_enable(true)
+                    .src_color_blend_factor(vk::BlendFactor::ONE)
+                    .dst_color_blend_factor(vk::BlendFactor::ONE)
+                    .color_blend_op(vk::BlendOp::ADD)
+                    .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                    .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                    .alpha_blend_op(vk::BlendOp::ADD)
+                    .color_write_mask(vk::ColorComponentFlags::RGBA),
+                [0.0f32; 4],
+            ),
+            3 => (
+                // Mode 2: B - F
+                vk::PipelineColorBlendAttachmentState::default()
+                    .blend_enable(true)
+                    .src_color_blend_factor(vk::BlendFactor::ONE)
+                    .dst_color_blend_factor(vk::BlendFactor::ONE)
+                    .color_blend_op(vk::BlendOp::REVERSE_SUBTRACT)
+                    .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                    .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                    .alpha_blend_op(vk::BlendOp::ADD)
+                    .color_write_mask(vk::ColorComponentFlags::RGBA),
+                [0.0f32; 4],
+            ),
+            4 => (
+                // Mode 3: B + 0.25*F
+                vk::PipelineColorBlendAttachmentState::default()
+                    .blend_enable(true)
+                    .src_color_blend_factor(vk::BlendFactor::CONSTANT_COLOR)
+                    .dst_color_blend_factor(vk::BlendFactor::ONE)
+                    .color_blend_op(vk::BlendOp::ADD)
+                    .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                    .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                    .alpha_blend_op(vk::BlendOp::ADD)
+                    .color_write_mask(vk::ColorComponentFlags::RGBA),
+                [0.25f32, 0.25, 0.25, 1.0],
+            ),
+            _ => (
+                vk::PipelineColorBlendAttachmentState::default()
+                    .blend_enable(false)
+                    .color_write_mask(vk::ColorComponentFlags::RGBA),
+                [0.0f32; 4],
+            ),
+        };
+        let blend_atts = [blend_att];
+        let color_blend = vk::PipelineColorBlendStateCreateInfo::default()
+            .attachments(&blend_atts)
+            .blend_constants(blend_consts);
+        let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+
+        let gp_info = [vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_asm)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&rasterizer)
+            .multisample_state(&multisample)
+            .depth_stencil_state(&depth_stencil)
+            .color_blend_state(&color_blend)
+            .dynamic_state(&dynamic)
+            .layout(set.layout)
+            .render_pass(set.render_pass)
+            .subpass(0)];
+        // SAFETY: all shader modules, layout, and render pass belong to `self.device`.
+        let pipeline = unsafe {
+            self.device.create_graphics_pipelines(vk::PipelineCache::null(), &gp_info, None)
+        }
+        .map_err(|(_, e)| format!("vkCreateGraphicsPipelines({key:?}) failed: {e:?}"))?[0];
+        set.pipelines.insert(key, pipeline);
+        Ok(pipeline)
+    }
+
+    /// Destroy all pipelines, modules, render pass, and layouts owned by `set`.
+    pub(crate) fn destroy_hw_graphics_pipelines(&self, mut set: GraphicsPipelineSet) {
+        // SAFETY: caller guarantees GPU is idle before destroying pipelines.
+        unsafe {
+            for (_, p) in set.pipelines.drain() {
+                self.device.destroy_pipeline(p, None);
+            }
+            self.device.destroy_shader_module(set.vert_module, None);
+            self.device.destroy_shader_module(set.frag_module, None);
+            self.device.destroy_render_pass(set.render_pass, None);
+            self.device.destroy_pipeline_layout(set.layout, None);
+            self.device.destroy_descriptor_set_layout(set.desc_layout, None);
+        }
+    }
+
+    /// Create the stencil-only fullscreen mask-init pass (copies `vram_hi.a >= 0.5` into stencil=1).
+    pub(crate) fn create_mask_init_pipeline(
+        &self,
+        vert_spv: &[u8],
+        frag_spv: &[u8],
+        ds_format: vk::Format,
+    ) -> Result<MaskInitPipeline, String> {
+        let vert_module = self.create_shader_module(vert_spv)?;
+        let frag_module = self.create_shader_module(frag_spv)?;
+
+        let bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+        let dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        // SAFETY: `device` is valid.
+        let desc_layout = unsafe { self.device.create_descriptor_set_layout(&dsl_info, None) }
+            .map_err(|e| format!("vkCreateDescriptorSetLayout(mask_init) failed: {e:?}"))?;
+
+        let set_layouts = [desc_layout];
+        let pl_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+        // SAFETY: `device` and `desc_layout` are valid.
+        let layout = unsafe { self.device.create_pipeline_layout(&pl_info, None) }
+            .map_err(|e| format!("vkCreatePipelineLayout(mask_init) failed: {e:?}"))?;
+
+        let attachments = [vk::AttachmentDescription::default()
+            .format(ds_format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::CLEAR)
+            .stencil_store_op(vk::AttachmentStoreOp::STORE)
+            .initial_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)];
+        let ds_ref = vk::AttachmentReference::default()
+            .attachment(0)
+            .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        let subpass = [vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .depth_stencil_attachment(&ds_ref)];
+        let rp_info =
+            vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpass);
+        // SAFETY: `device` is valid.
+        let render_pass = unsafe { self.device.create_render_pass(&rp_info, None) }
+            .map_err(|e| format!("vkCreateRenderPass(mask_init) failed: {e:?}"))?;
+
+        let entry = CString::new("main").expect("static cstr");
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vert_module)
+                .name(&entry),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(frag_module)
+                .name(&entry),
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let input_asm = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let viewport_state =
+            vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+        let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let stencil_op = vk::StencilOpState::default()
+            .fail_op(vk::StencilOp::KEEP)
+            .pass_op(vk::StencilOp::REPLACE)
+            .depth_fail_op(vk::StencilOp::KEEP)
+            .compare_op(vk::CompareOp::ALWAYS)
+            .compare_mask(1)
+            .write_mask(1)
+            .reference(1);
+        let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(false)
+            .depth_write_enable(false)
+            .stencil_test_enable(true)
+            .front(stencil_op)
+            .back(stencil_op);
+        let color_blend = vk::PipelineColorBlendStateCreateInfo::default();
+        let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+
+        let gp_info = [vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_asm)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&rasterizer)
+            .multisample_state(&multisample)
+            .depth_stencil_state(&depth_stencil)
+            .color_blend_state(&color_blend)
+            .dynamic_state(&dynamic)
+            .layout(layout)
+            .render_pass(render_pass)
+            .subpass(0)];
+        // SAFETY: all shader modules, layout, and render pass belong to `self.device`.
+        let pipeline = unsafe {
+            self.device.create_graphics_pipelines(vk::PipelineCache::null(), &gp_info, None)
+        }
+        .map_err(|(_, e)| format!("vkCreateGraphicsPipelines(mask_init) failed: {e:?}"))?[0];
+        // SAFETY: shader modules are no longer needed after pipeline creation.
+        unsafe {
+            self.device.destroy_shader_module(vert_module, None);
+            self.device.destroy_shader_module(frag_module, None);
+        }
+        Ok(MaskInitPipeline { desc_layout, layout, render_pass, pipeline })
+    }
+
+    /// Destroy a [`MaskInitPipeline`] and its owned render pass and layouts.
+    pub(crate) fn destroy_mask_init_pipeline(&self, p: MaskInitPipeline) {
+        // SAFETY: caller guarantees GPU is idle.
+        unsafe {
+            self.device.destroy_pipeline(p.pipeline, None);
+            self.device.destroy_render_pass(p.render_pass, None);
+            self.device.destroy_pipeline_layout(p.layout, None);
+            self.device.destroy_descriptor_set_layout(p.desc_layout, None);
+        }
+    }
+
     /// Destroy a compute pipeline and its layouts.
     pub(crate) fn destroy_pipeline(&self, p: ComputePipeline) {
         // SAFETY: caller guarantees GPU is idle before destroying pipelines.
@@ -798,6 +1457,66 @@ impl VkContext {
             .map_err(|e| format!("vkAllocateDescriptorSets failed: {e:?}"))?[0];
         self.update_descriptor_set(set, buffers);
         Ok(set)
+    }
+
+    /// Allocate a descriptor set for `desc_layout` and bind mixed buffers / storage images.
+    pub(crate) fn alloc_and_update_descriptor_set_mixed(
+        &self,
+        desc_layout: vk::DescriptorSetLayout,
+        resources: &[DescResource<'_>],
+    ) -> Result<vk::DescriptorSet, String> {
+        let layouts = [desc_layout];
+        let alloc = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(self.desc_pool)
+            .set_layouts(&layouts);
+        // SAFETY: `desc_pool` and `desc_layout` belong to `self.device`.
+        let set = unsafe { self.device.allocate_descriptor_sets(&alloc) }
+            .map_err(|e| format!("vkAllocateDescriptorSets failed: {e:?}"))?[0];
+        self.update_descriptor_set_mixed(set, resources);
+        Ok(set)
+    }
+
+    /// Rebind mixed storage buffers / storage images on an existing descriptor set (up to 8 bindings).
+    pub(crate) fn update_descriptor_set_mixed(
+        &self,
+        set: vk::DescriptorSet,
+        resources: &[DescResource<'_>],
+    ) {
+        assert!(resources.len() <= 8, "at most 8 descriptor bindings supported");
+        let mut buf_infos = [vk::DescriptorBufferInfo::default(); 8];
+        let mut img_infos = [vk::DescriptorImageInfo::default(); 8];
+        for (i, r) in resources.iter().enumerate() {
+            match *r {
+                DescResource::Buffer(b) => {
+                    buf_infos[i] = vk::DescriptorBufferInfo::default()
+                        .buffer(b.handle)
+                        .offset(0)
+                        .range(b.size);
+                }
+                DescResource::StorageImage(img) => {
+                    img_infos[i] = vk::DescriptorImageInfo::default()
+                        .image_view(img.view)
+                        .image_layout(vk::ImageLayout::GENERAL);
+                }
+            }
+        }
+        let mut writes = [vk::WriteDescriptorSet::default(); 8];
+        for (i, (w, r)) in writes.iter_mut().zip(resources.iter()).enumerate() {
+            *w = match *r {
+                DescResource::Buffer(_) => vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(i as u32)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(slice::from_ref(&buf_infos[i])),
+                DescResource::StorageImage(_) => vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(i as u32)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(slice::from_ref(&img_infos[i])),
+            };
+        }
+        // SAFETY: `set` and all handles belong to `self.device` and GPU is idle for `set`.
+        unsafe { self.device.update_descriptor_sets(&writes[..resources.len()], &[]) };
     }
 
     /// Rebind storage buffers on an existing descriptor set (up to 8 bindings, zero heap alloc).
@@ -890,7 +1609,7 @@ impl VkContext {
 
             let cmds = [cmd_buf];
             let wait_sems = wait_sem.map(|s| [s]);
-            let wait_stages = [vk::PipelineStageFlags::COMPUTE_SHADER];
+            let wait_stages = [vk::PipelineStageFlags::ALL_COMMANDS];
             let sig_sems = signal_sem.map(|s| [s]);
             let mut sub = vk::SubmitInfo::default().command_buffers(&cmds);
             if let Some(ref ws) = wait_sems {
@@ -1017,6 +1736,279 @@ impl CmdRecorder<'_> {
                 &[],
             );
         }
+    }
+
+    /// Full graphics+compute+transfer memory barrier.
+    pub(crate) fn full_barrier(&self) {
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(
+                vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                    | vk::AccessFlags::TRANSFER_WRITE,
+            )
+            .dst_access_mask(
+                vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::COLOR_ATTACHMENT_READ
+                    | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                    | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::TRANSFER_WRITE,
+            );
+        // SAFETY: `cmd` is in recording state.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.cmd,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
+            );
+        }
+    }
+
+    /// Transition an image layout with explicit stage and access masks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn transition_image(
+        &self,
+        img: &Image2D,
+        aspect: vk::ImageAspectFlags,
+        old_layout: vk::ImageLayout,
+        new_layout: vk::ImageLayout,
+        src_stage: vk::PipelineStageFlags,
+        dst_stage: vk::PipelineStageFlags,
+        src_access: vk::AccessFlags,
+        dst_access: vk::AccessFlags,
+    ) {
+        let b = vk::ImageMemoryBarrier::default()
+            .old_layout(old_layout)
+            .new_layout(new_layout)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(img.handle)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(aspect)
+                    .base_mip_level(0)
+                    .level_count(1)
+                    .base_array_layer(0)
+                    .layer_count(1),
+            )
+            .src_access_mask(src_access)
+            .dst_access_mask(dst_access);
+        // SAFETY: `cmd` is in recording state and `img` belongs to `device`.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                self.cmd,
+                src_stage,
+                dst_stage,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[b],
+            );
+        }
+    }
+
+    /// Copy full 2D color image `src` (in `TRANSFER_SRC_OPTIMAL`) to `dst` (`TRANSFER_DST_OPTIMAL`).
+    pub(crate) fn copy_image_2d(&self, src: &Image2D, dst: &Image2D) {
+        let sub = vk::ImageSubresourceLayers::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .mip_level(0)
+            .base_array_layer(0)
+            .layer_count(1);
+        let region = vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(
+            vk::Extent3D {
+                width: src.width.min(dst.width),
+                height: src.height.min(dst.height),
+                depth: 1,
+            },
+        );
+        // SAFETY: `cmd` is recording and both images are in transfer layouts.
+        unsafe {
+            self.device.cmd_copy_image(
+                self.cmd,
+                src.handle,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                dst.handle,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+        }
+    }
+
+    /// Clear a depth/stencil image (in `TRANSFER_DST_OPTIMAL`) to `(depth, stencil)`.
+    pub(crate) fn clear_depth_stencil_image(&self, img: &Image2D, depth: f32, stencil: u32) {
+        let val = vk::ClearDepthStencilValue { depth, stencil };
+        let range = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
+            .base_mip_level(0)
+            .level_count(1)
+            .base_array_layer(0)
+            .layer_count(1);
+        // SAFETY: `cmd` is recording and `img` is in `TRANSFER_DST_OPTIMAL`.
+        unsafe {
+            self.device.cmd_clear_depth_stencil_image(
+                self.cmd,
+                img.handle,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &val,
+                &[range],
+            );
+        }
+    }
+
+    /// Inline command-buffer update for small buffers (<= 65,536 bytes, multiple of 4).
+    pub(crate) fn update_buffer(&self, dst: &Buffer, dst_off: u64, data: &[u8]) {
+        assert!(
+            dst_off.is_multiple_of(4)
+                && data.len().is_multiple_of(4)
+                && data.len() <= 65_536
+                && dst_off + (data.len() as u64) <= dst.size
+        );
+        // SAFETY: `cmd` is recording and range is aligned and bounds-checked.
+        unsafe { self.device.cmd_update_buffer(self.cmd, dst.handle, dst_off, data) };
+    }
+
+    /// Begin a Vulkan graphics render pass over `[0..width, 0..height]`.
+    pub(crate) fn begin_render_pass(
+        &self,
+        render_pass: vk::RenderPass,
+        framebuffer: vk::Framebuffer,
+        width: u32,
+        height: u32,
+        clear_values: &[vk::ClearValue],
+    ) {
+        let info = vk::RenderPassBeginInfo::default()
+            .render_pass(render_pass)
+            .framebuffer(framebuffer)
+            .render_area(vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D { width, height },
+            })
+            .clear_values(clear_values);
+        // SAFETY: `cmd` is recording and `render_pass`/`framebuffer` belong to `device`.
+        unsafe {
+            self.device.cmd_begin_render_pass(self.cmd, &info, vk::SubpassContents::INLINE);
+        }
+    }
+
+    /// End the active Vulkan graphics render pass.
+    pub(crate) fn end_render_pass(&self) {
+        // SAFETY: `cmd` has an active render pass begun via `begin_render_pass`.
+        unsafe { self.device.cmd_end_render_pass(self.cmd) };
+    }
+
+    /// Bind a graphics pipeline, its descriptor set, and fragment push constants.
+    pub(crate) fn bind_graphics(
+        &self,
+        pipeline: vk::Pipeline,
+        layout: vk::PipelineLayout,
+        desc_set: vk::DescriptorSet,
+        push_words: &[u32],
+    ) {
+        let mut push_buf = [0u8; 64];
+        let push_len = push_words.len() * 4;
+        assert!(push_len <= push_buf.len(), "push constants exceed 64 bytes");
+        for (chunk, &w) in push_buf[..push_len].as_chunks_mut::<4>().0.iter_mut().zip(push_words) {
+            *chunk = w.to_ne_bytes();
+        }
+        // SAFETY: `cmd` is inside an active render pass and handles belong to `device`.
+        unsafe {
+            self.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            self.device.cmd_bind_descriptor_sets(
+                self.cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                layout,
+                0,
+                &[desc_set],
+                &[],
+            );
+            if push_len > 0 {
+                self.device.cmd_push_constants(
+                    self.cmd,
+                    layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    &push_buf[..push_len],
+                );
+            }
+        }
+    }
+
+    /// Push updated fragment push constants without rebinding pipeline or descriptor sets.
+    pub(crate) fn push_fragment_constants(&self, layout: vk::PipelineLayout, push_words: &[u32]) {
+        let mut push_buf = [0u8; 64];
+        let push_len = push_words.len() * 4;
+        assert!(push_len <= push_buf.len(), "push constants exceed 64 bytes");
+        for (chunk, &w) in push_buf[..push_len].as_chunks_mut::<4>().0.iter_mut().zip(push_words) {
+            *chunk = w.to_ne_bytes();
+        }
+        // SAFETY: `cmd` is recording and `layout` belongs to `device`.
+        unsafe {
+            self.device.cmd_push_constants(
+                self.cmd,
+                layout,
+                vk::ShaderStageFlags::FRAGMENT,
+                0,
+                &push_buf[..push_len],
+            );
+        }
+    }
+
+    /// Bind a single vertex buffer at binding 0.
+    pub(crate) fn bind_vertex_buffer(&self, buf: &Buffer) {
+        // SAFETY: `cmd` is recording and `buf` was created with `VERTEX_BUFFER` usage.
+        unsafe { self.device.cmd_bind_vertex_buffers(self.cmd, 0, &[buf.handle], &[0]) };
+    }
+
+    /// Set dynamic viewport `(0, 0, vp_w, vp_h)` and dynamic scissor rect.
+    pub(crate) fn set_viewport_scissor(
+        &self,
+        vp_w: u32,
+        vp_h: u32,
+        sc_x: i32,
+        sc_y: i32,
+        sc_w: u32,
+        sc_h: u32,
+    ) {
+        let vp = [vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: vp_w as f32,
+            height: vp_h as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }];
+        let sc = [vk::Rect2D {
+            offset: vk::Offset2D { x: sc_x.max(0), y: sc_y.max(0) },
+            extent: vk::Extent2D { width: sc_w, height: sc_h },
+        }];
+        // SAFETY: `cmd` is recording.
+        unsafe {
+            self.device.cmd_set_viewport(self.cmd, 0, &vp);
+            self.device.cmd_set_scissor(self.cmd, 0, &sc);
+        }
+    }
+
+    /// Update only dynamic scissor rect inside an active render pass.
+    pub(crate) fn set_scissor(&self, sc_x: i32, sc_y: i32, sc_w: u32, sc_h: u32) {
+        let sc = [vk::Rect2D {
+            offset: vk::Offset2D { x: sc_x.max(0), y: sc_y.max(0) },
+            extent: vk::Extent2D { width: sc_w, height: sc_h },
+        }];
+        // SAFETY: `cmd` is recording.
+        unsafe { self.device.cmd_set_scissor(self.cmd, 0, &sc) };
+    }
+
+    /// Issue a non-indexed hardware draw call.
+    pub(crate) fn draw(&self, vertex_count: u32, first_vertex: u32) {
+        // SAFETY: `cmd` is inside an active render pass with a bound graphics pipeline.
+        unsafe { self.device.cmd_draw(self.cmd, vertex_count, 1, first_vertex, 0) };
     }
 
     /// Copy `size` bytes from `src` at `src_off` to `dst` at `dst_off`.

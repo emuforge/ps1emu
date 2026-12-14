@@ -1264,3 +1264,116 @@ fn vulkan_4x_diagonal_nearest_and_bilinear_triangles_clamp_uv_to_prevent_transpa
         }
     }
 }
+
+#[test]
+fn vulkan_4x_hw_semi_trans_mask_bit_and_hires_rtt_work() {
+    let Some((_sw, mut vk)) = open_pair() else { return };
+
+    // 320x240 display at (0, 0), full VRAM draw area for RTT page at (512, 0).
+    vk.write_gp1(0x0300_0000);
+    vk.write_gp1(0x0800_0001);
+    vk.write_gp1(0x0500_0000);
+    vk.write_gp0(0xE300_0000);
+    vk.write_gp0(0xE400_0000 | (511 << 10) | 1023);
+    vk.write_gp0(0xE500_0000);
+    vk.set_render_config(RenderConfig {
+        scale: 4,
+        color_precision: ColorPrecision::TrueColor24Bit,
+        ..RenderConfig::default()
+    });
+
+    // 1. Textured semi-transparency STP split:
+    //    Left half (u=0..8) has STP=0 pure red; right half (u=8..16) has STP=1 pure red.
+    //    Drawn semi-transparent (mode 0: 0.5*B + 0.5*F) over pure blue (0, 0, 200):
+    //    - STP=0 half must stay opaque red (~255, 0, 0).
+    //    - STP=1 half must blend to purple (~128, 0, 100).
+    let red_opaque: u16 = 31;
+    let red_stp: u16 = 31 | 0x8000;
+    let mut tex = [0u16; 16 * 16];
+    for v in 0..16 {
+        for u in 0..8 {
+            tex[v * 16 + u] = red_opaque;
+        }
+        for u in 8..16 {
+            tex[v * 16 + u] = red_stp;
+        }
+    }
+    vk.write_gp0(0xE600_0000);
+    vk.write_gp0(0xA000_0000);
+    vk.write_gp0(512);
+    vk.write_gp0((16 << 16) | 16);
+    for pair in tex.as_chunks::<2>().0 {
+        vk.write_gp0(u32::from(pair[0]) | (u32::from(pair[1]) << 16));
+    }
+
+    // Clear framebuffer to blue (0, 0, 200) via untextured rect.
+    vk.write_gp0(0x60C8_0000);
+    vk.write_gp0(0);
+    vk.write_gp0((240 << 16) | 320);
+
+    // Draw textured semi-transparent raw 16x16 sprite at (16, 16), mode 0 (tpage bits 5..6 = 0).
+    let tpage_15bpp = 8u32 | (2u32 << 7);
+    vk.write_gp0(0xE100_0000 | tpage_15bpp);
+    vk.write_gp0(0xE200_0000);
+    vk.write_gp0(0x6700_0000); // Textured raw semi-transparent variable-size rect
+    vk.write_gp0((16 << 16) | 16);
+    vk.write_gp0(0); // u=0, v=0
+    vk.write_gp0((16 << 16) | 16);
+
+    // 2. Mask bit (set_mask_bit + check_mask_bit):
+    //    Draw a bright green rect at (60..92, 16..48) with set_mask_bit=1, then draw a full
+    //    white rect over (50..102, 10..54) with check_mask_bit=1.
+    //    Masked interior (60..92, 16..48) must stay green; unmasked border (52, 12) must turn white.
+    vk.write_gp0(0xE600_0001); // set_mask=1, check_mask=0
+    vk.write_gp0(0x6000_FF00);
+    vk.write_gp0((16 << 16) | 60);
+    vk.write_gp0((32 << 16) | 32);
+    vk.write_gp0(0xE600_0002); // set_mask=0, check_mask=1
+    vk.write_gp0(0x60FF_FFFF);
+    vk.write_gp0((10 << 16) | 50);
+    vk.write_gp0((44 << 16) | 52);
+    vk.write_gp0(0xE600_0000);
+
+    // 3. High-res 15bpp render-to-texture at 4x:
+    //    Draw a bright cyan rect into VRAM (576..608, 0..32) (tpage x=576, y=0 -> page 9),
+    //    then sample it as a 15bpp texture onto (120..152, 16..48).
+    vk.write_gp0(0x60FF_FF00); // BGR = cyan (R=0, G=255, B=255)
+    vk.write_gp0(576);
+    vk.write_gp0((32 << 16) | 32);
+    let tpage_rtt = 9u32 | (2u32 << 7);
+    vk.write_gp0(0xE100_0000 | tpage_rtt);
+    vk.write_gp0(0x6500_0000); // Textured raw rect
+    vk.write_gp0((16 << 16) | 120);
+    vk.write_gp0(0);
+    vk.write_gp0((32 << 16) | 32);
+
+    let mut rgba = Vec::new();
+    let (w, _h) = vk.present_rgba(&mut rgba);
+    let px = |x1x: usize, y1x: usize| -> (u8, u8, u8) {
+        let i = ((y1x * 4 + 2) * w + (x1x * 4 + 2)) * 4;
+        (rgba[i], rgba[i + 1], rgba[i + 2])
+    };
+
+    // Check STP=0 opaque red vs STP=1 blended purple.
+    let p_opaque = px(20, 24);
+    assert!(
+        p_opaque.0 > 240 && p_opaque.1 < 8 && p_opaque.2 < 8,
+        "STP=0 must draw opaque red, got {p_opaque:?}"
+    );
+    let p_blend = px(28, 24);
+    assert!(
+        (p_blend.0 as i32 - 128).abs() <= 4 && p_blend.1 < 8 && (p_blend.2 as i32 - 100).abs() <= 4,
+        "STP=1 must blend 0.5*blue + 0.5*red, got {p_blend:?}"
+    );
+
+    // Check mask bit protection.
+    assert_eq!(px(76, 32), (0, 255, 0), "check_mask_bit must preserve masked green interior");
+    assert_eq!(px(52, 12), (255, 255, 255), "check_mask_bit must allow writing unmasked pixels");
+
+    // Check 4x high-res 15bpp RTT sampling.
+    assert_eq!(
+        px(136, 32),
+        (0, 255, 255),
+        "4x hires 15bpp render-to-texture must sample rendered cyan"
+    );
+}

@@ -28,13 +28,13 @@ Verified against `JaCzekanski/ps1-tests/gpu/*` (`build-158`):
   - 4x4 Bayer dithering (`[-4..+3]`), 4 semi-transparency blend modes (`B/2+F/2`, `B+F`, `B-F`, `B+F/4`), texel `0x0000` transparency, and bit-15 semi-transparency / mask-bit rules.
 - **Display readout:** 15-bit (`RGB555`) and 24-bit (`RGB888`) framebuffer extraction with horizontal dotclock divider reporting to Timer 0 and scanline/field `GPUSTAT` bit 31 / bit 13 updates.
 
-## Pluggable Vulkan 1.1 compute backend (`ps1-gpu-vk`)
+## Pluggable Vulkan 1.1 GPU backend (`ps1-gpu-vk`)
 
-`crates/ps1-gpu` exposes a zero-cost `GpuBackend` seam that forwards GP0/GP1 commands and synchronizes VRAM readbacks and savestates cleanly. On native targets (omitted on WebAssembly), `crates/ps1-gpu-vk` implements `GpuBackend` using Vulkan 1.1 compute shaders via `ash`, providing:
+`crates/ps1-gpu` exposes a zero-cost `GpuBackend` seam that forwards GP0/GP1 commands and synchronizes VRAM readbacks and savestates cleanly. On native targets (omitted on WebAssembly), `crates/ps1-gpu-vk` implements `GpuBackend` via `ash`, providing:
 
-- **1x bit-exact mode:** reproduces the exact 1024x512 software rasterizer rules (dithering, mask bits, 4 semi-transparency modes, and VRAM readbacks).
-- **Upscaling and filtering:** live-switchable 2x and 4x internal resolution scaling, nearest or bilinear texture filtering, 2x to 16x anisotropic filtering, and optional FXAA.
-- **Low-overhead submission and presentation:** 64x16 tile hazard tracking (so 240p CLUT rows do not split draw batches), 2-frame async submission, ReBAR host-upload buffers, and Unix zero-copy `Screen::share` buffer sharing with the standalone app.
+- **1x bit-exact compute mode (`raster_1x.comp`):** reproduces the exact 1024x512 software rasterizer rules (dithering, mask bits, 4 semi-transparency modes, and VRAM readbacks).
+- **Hardware upscaled graphics rasterizer (`raster_hw.vert` + `raster_hw.frag`):** renders 2x/4x upscaled and 24-bit True Color frames directly into an `R8G8B8A8_UNORM` high-res VRAM color attachment with hardware triangle setup, dynamic `draw_area` scissor, fixed-function blending for all 4 PS1 semi-transparency modes (plus 2-pass STP splitting for textured semi-transparency), reversed-Z hardware depth buffer for PGXP, hardware stencil for `check_mask_bit`, hardware `dFdx`/`dFdy` 2x-16x anisotropy, all 7 texture filters (Nearest, Bilinear, Bilinear No Edge Bleed, Bilinear 3D Only, 3-Point, xBR, JINC2), high-res 15bpp render-to-texture sampling, and automatic fallback to `raster_hi.comp` on compute-only devices.
+- **Low-overhead submission and presentation:** coalesced hardware draw runs, 64x16 tile hazard tracking (so 240p CLUT rows do not split draw batches), 2-frame async submission, ReBAR host-upload buffers, optional FXAA / SSAA downsampling, and Unix zero-copy `Screen::share` buffer sharing with the standalone app (including zero-copy overscan cropping).
 
 ## Known gaps and guesses
 

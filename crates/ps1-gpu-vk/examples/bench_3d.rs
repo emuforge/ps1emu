@@ -121,6 +121,9 @@ fn main() {
         let mut gpu = Gpu::new();
         if let Some(c) = cfg {
             let mut vk = VulkanGpu::new(None).expect("open Vulkan GPU");
+            if name.starts_with("Vulkan 1x") {
+                println!("Vulkan device: {} ({:?})", vk.device_info().name, vk.device_info().kind);
+            }
             gpu.set_backend(Some(Box::new({
                 ps1_gpu::GpuBackend::set_config(&mut vk, c);
                 vk
@@ -184,10 +187,24 @@ fn main() {
                 }),
             );
             run(
+                "Vulkan 4x Nearest (host copy)",
+                Some(RenderConfig { scale: 4, ..RenderConfig::default() }),
+            );
+            run(
                 "Vulkan 4x Bilinear+16xAF+FXAA",
                 Some(RenderConfig {
                     scale: 4,
                     filter: TexFilter::Bilinear,
+                    anisotropy: 16,
+                    fxaa: true,
+                    ..RenderConfig::default()
+                }),
+            );
+            run(
+                "Vulkan 4x JINC2+16xAF+FXAA",
+                Some(RenderConfig {
+                    scale: 4,
+                    filter: TexFilter::Jinc2,
                     anisotropy: 16,
                     fxaa: true,
                     ..RenderConfig::default()

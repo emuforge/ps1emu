@@ -14,9 +14,7 @@ layout(set = 0, binding = 0, std430) readonly buffer Vram1xBuf {
     uint vram_1x[];
 };
 
-layout(set = 0, binding = 1, std430) buffer VramHiBuf {
-    uint vram_hi[];
-};
+layout(set = 0, binding = 1, rgba8) uniform image2D vram_hi_img;
 
 layout(set = 0, binding = 2, std430) readonly buffer PrimBuf {
     GpuPrim prims[];
@@ -92,6 +90,17 @@ uint sample_texel_1x_raw(GpuPrim p, int u, int v) {
     }
 }
 
+uint img_rgba_to_tc24(vec4 c) {
+    ivec3 rgb8 = clamp(ivec3(round(c.rgb * 255.0)), ivec3(0), ivec3(255));
+    return pack_tc24(rgb8.r, rgb8.g, rgb8.b, c.a >= 0.5);
+}
+
+vec4 vram_hi_word_to_rgba(uint px) {
+    ivec3 rgb8 = unpack_vram_hi_rgb8(px);
+    float a = vram_hi_mask_set(px) ? 1.0 : 0.0;
+    return vec4(vec3(rgb8) * (1.0 / 255.0), a);
+}
+
 // Check if a 15bpp texel lies inside a hires-rendered 8x8 block; if so, sample vram_hi directly.
 bool try_sample_hires_15bpp(GpuPrim p, float uf, float vf, out uint out_px) {
     uint depth = (p.flags >> 11u) & 3u;
@@ -116,12 +125,12 @@ bool try_sample_hires_15bpp(GpuPrim p, float uf, float vf, out uint out_px) {
     if ((hires_mask[bit >> 5u] & (1u << (bit & 31u))) == 0u) {
         return false;
     }
-    uint s = pc.scale;
+    int s = int(pc.scale);
     float frac_u = clamp(fract(uf), 0.0, 0.999);
     float frac_v = clamp(fract(vf), 0.0, 0.999);
-    uint hx = vx * s + uint(frac_u * float(s));
-    uint hy = vy * s + uint(frac_v * float(s));
-    out_px = vram_hi[hy * (VRAM_WIDTH * s) + hx];
+    int hx = int(vx) * s + int(frac_u * float(s));
+    int hy = int(vy) * s + int(frac_v * float(s));
+    out_px = img_rgba_to_tc24(imageLoad(vram_hi_img, ivec2(hx, hy)));
     return true;
 }
 
@@ -706,7 +715,7 @@ void main() {
     int y_hi = tile_y0 + int(gl_LocalInvocationID.y);
     bool in_vram = (x_hi >= 0 && x_hi < hi_w && y_hi >= 0 && y_hi < hi_h);
     uint hi_idx = uint(y_hi) * uint(hi_w) + uint(x_hi);
-    uint cur_px = in_vram ? vram_hi[hi_idx] : 0u;
+    uint cur_px = in_vram ? img_rgba_to_tc24(imageLoad(vram_hi_img, ivec2(x_hi, y_hi))) : 0u;
     bool touched = false;
     bool depth_enabled = (pc.pgxp_flags & 1u) != 0u;
     float cur_depth = (in_vram && depth_enabled) ? uintBitsToFloat(depth_hi[hi_idx]) : uintBitsToFloat(0x7F7FFFFFu);
@@ -1059,7 +1068,7 @@ void main() {
     }
 
     if (in_vram && touched) {
-        vram_hi[hi_idx] = cur_px;
+        imageStore(vram_hi_img, ivec2(x_hi, y_hi), vram_hi_word_to_rgba(cur_px));
         uint vx1 = uint(x_hi) / pc.scale;
         uint vy1 = uint(y_hi) / pc.scale;
         uint bit = ((vy1 >> 3u) << 7u) | (vx1 >> 3u);

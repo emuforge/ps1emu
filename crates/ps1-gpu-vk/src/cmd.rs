@@ -33,6 +33,10 @@ pub(crate) const GPU_PRIM_BYTES: usize = GPU_PRIM_WORDS * 4;
 pub(crate) const GPU_BBOX_BYTES: usize = 8;
 /// Size in bytes of one packed `GpuPgxpPrim` (16 x 32-bit words = 64 bytes).
 pub(crate) const GPU_PGXP_BYTES: usize = 64;
+/// Size in bytes of one hardware graphics vertex (`HwVertex`: 10 x 32-bit words = 40 bytes).
+pub(crate) const HW_VERTEX_BYTES: usize = 40;
+/// Size in bytes of one hardware per-primitive metadata record (`HwPrimMeta`: 6 x 32-bit words = 24 bytes).
+pub(crate) const HW_META_BYTES: usize = 24;
 
 /// 16x32 bitmask of 64x16-pixel tiles across 1024x512 VRAM (64 bytes = `[u64; 8]`).
 ///
@@ -966,6 +970,737 @@ pub(crate) fn pack_draw_cmd_into(
                 src_tiles.set_tex_source(&tex);
             }
             Some(PackedMeta { count: 1, min_x, min_y, max_x, max_y, dst_tiles, src_tiles })
+        }
+        GpuDrawCmd::VramCopy { .. } => None,
+    }
+}
+
+/// Metadata produced by directly packing a [`GpuDrawCmd`] into hardware vertex + meta buffers.
+pub(crate) struct HwPackedMeta {
+    pub vertex_count: u32,
+    pub meta_count: u32,
+    pub min_x: i32,
+    pub min_y: i32,
+    pub max_x: i32,
+    pub max_y: i32,
+    /// Scissor rectangle in 1x VRAM pixels `[x0, y0, x1_incl, y1_incl]`.
+    pub scissor_1x: [i32; 4],
+    pub blend_mode: u8,
+    pub semi_trans: bool,
+    pub textured: bool,
+    pub is_quick_fill: bool,
+    pub is_pgxp_depth: bool,
+    pub set_mask: bool,
+    pub check_mask: bool,
+    pub is_15bpp_tex: bool,
+    pub dst_tiles: TileMask,
+    pub src_tiles: TileMask,
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn write_hw_vertex(
+    dst: &mut [u8],
+    vert_idx: usize,
+    x: f32,
+    y: f32,
+    z: f32,
+    persp: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    u: f32,
+    v: f32,
+    meta_idx: u32,
+) {
+    let base = vert_idx * HW_VERTEX_BYTES;
+    let words = [
+        x.to_bits(),
+        y.to_bits(),
+        z.to_bits(),
+        persp.to_bits(),
+        r.to_bits(),
+        g.to_bits(),
+        b.to_bits(),
+        u.to_bits(),
+        v.to_bits(),
+        meta_idx,
+    ];
+    let out = &mut dst[base..base + HW_VERTEX_BYTES];
+    for (chunk, &w) in out.as_chunks_mut::<4>().0.iter_mut().zip(words.iter()) {
+        *chunk = w.to_ne_bytes();
+    }
+}
+
+#[inline(always)]
+fn write_hw_meta(dst: &mut [u8], meta_slot: usize, words: &[u32; 6]) {
+    let base = meta_slot * HW_META_BYTES;
+    let out = &mut dst[base..base + HW_META_BYTES];
+    for (chunk, &w) in out.as_chunks_mut::<4>().0.iter_mut().zip(words.iter()) {
+        *chunk = w.to_ne_bytes();
+    }
+}
+
+/// Pack a [`GpuDrawCmd`] directly into mapped hardware vertex (`dst_verts`, room for up to 24
+/// vertices) and per-primitive metadata (`dst_metas`, room for 1 record) buffers.
+///
+/// Avoids all software edge-equation and 64-bit gradient divisions on the CPU.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pack_hw_draw_cmd_into(
+    cmd: &GpuDrawCmd,
+    dst_verts: &mut [u8],
+    dst_metas: &mut [u8],
+    meta_idx: u32,
+    scale: u32,
+    pgxp_perspective: bool,
+    pgxp_depth_buffer: bool,
+) -> Option<HwPackedMeta> {
+    match *cmd {
+        GpuDrawCmd::QuickFill { x, y, w, h, color15 } => {
+            if w == 0 || h == 0 {
+                return None;
+            }
+            let x0 = usize::from(x) & (VRAM_WIDTH - 1);
+            let y0 = usize::from(y) & (VRAM_HEIGHT - 1);
+            let wu = usize::from(w);
+            let hu = usize::from(h);
+            let x_spans: [(usize, usize); 2] = if x0 + wu <= VRAM_WIDTH {
+                [(x0, x0 + wu - 1), (1, 0)]
+            } else {
+                [(x0, VRAM_WIDTH - 1), (0, (x0 + wu - 1) & (VRAM_WIDTH - 1))]
+            };
+            let y_spans: [(usize, usize); 2] = if y0 + hu <= VRAM_HEIGHT {
+                [(y0, y0 + hu - 1), (1, 0)]
+            } else {
+                [(y0, VRAM_HEIGHT - 1), (0, (y0 + hu - 1) & (VRAM_HEIGHT - 1))]
+            };
+
+            let r5 = color15 & 31;
+            let g5 = (color15 >> 5) & 31;
+            let b5 = (color15 >> 10) & 31;
+            let rf = f32::from(((r5 << 3) | (r5 >> 2)) as u8);
+            let gf = f32::from(((g5 << 3) | (g5 >> 2)) as u8);
+            let bf = f32::from(((b5 << 3) | (b5 >> 2)) as u8);
+
+            write_hw_meta(dst_metas, 0, &[PRIM_QUICK_FILL << 24, 0, 0, 0, 0, 0]);
+
+            let mut vcount = 0usize;
+            let mut min_x = i32::MAX;
+            let mut min_y = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut max_y = i32::MIN;
+            let mut dst_tiles = TileMask::default();
+            for (ys, ye) in y_spans {
+                if ys > ye {
+                    continue;
+                }
+                for (xs, xe) in x_spans {
+                    if xs > xe {
+                        continue;
+                    }
+                    let fx0 = xs as f32;
+                    let fy0 = ys as f32;
+                    let fx1 = (xe + 1) as f32;
+                    let fy1 = (ye + 1) as f32;
+                    write_hw_vertex(
+                        dst_verts, vcount, fx0, fy0, 0.0, 0.0, rf, gf, bf, 0.0, 0.0, meta_idx,
+                    );
+                    write_hw_vertex(
+                        dst_verts,
+                        vcount + 1,
+                        fx1,
+                        fy0,
+                        0.0,
+                        0.0,
+                        rf,
+                        gf,
+                        bf,
+                        0.0,
+                        0.0,
+                        meta_idx,
+                    );
+                    write_hw_vertex(
+                        dst_verts,
+                        vcount + 2,
+                        fx0,
+                        fy1,
+                        0.0,
+                        0.0,
+                        rf,
+                        gf,
+                        bf,
+                        0.0,
+                        0.0,
+                        meta_idx,
+                    );
+                    write_hw_vertex(
+                        dst_verts,
+                        vcount + 3,
+                        fx1,
+                        fy0,
+                        0.0,
+                        0.0,
+                        rf,
+                        gf,
+                        bf,
+                        0.0,
+                        0.0,
+                        meta_idx,
+                    );
+                    write_hw_vertex(
+                        dst_verts,
+                        vcount + 4,
+                        fx1,
+                        fy1,
+                        0.0,
+                        0.0,
+                        rf,
+                        gf,
+                        bf,
+                        0.0,
+                        0.0,
+                        meta_idx,
+                    );
+                    write_hw_vertex(
+                        dst_verts,
+                        vcount + 5,
+                        fx0,
+                        fy1,
+                        0.0,
+                        0.0,
+                        rf,
+                        gf,
+                        bf,
+                        0.0,
+                        0.0,
+                        meta_idx,
+                    );
+                    vcount += 6;
+                    min_x = min_x.min(xs as i32);
+                    min_y = min_y.min(ys as i32);
+                    max_x = max_x.max(xe as i32);
+                    max_y = max_y.max(ye as i32);
+                    dst_tiles.set_rect(xs as i32, ys as i32, xe as i32, ye as i32);
+                }
+            }
+            (vcount > 0).then_some(HwPackedMeta {
+                vertex_count: vcount as u32,
+                meta_count: 1,
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+                scissor_1x: [0, 0, (VRAM_WIDTH - 1) as i32, (VRAM_HEIGHT - 1) as i32],
+                blend_mode: 0,
+                semi_trans: false,
+                textured: false,
+                is_quick_fill: true,
+                is_pgxp_depth: false,
+                set_mask: false,
+                check_mask: false,
+                is_15bpp_tex: false,
+                dst_tiles,
+                src_tiles: TileMask::default(),
+            })
+        }
+        GpuDrawCmd::Triangle {
+            v,
+            gouraud,
+            textured,
+            raw_tex,
+            semi_trans,
+            dither,
+            semi_trans_mode,
+            set_mask_bit,
+            check_mask_bit,
+            draw_area,
+            tex,
+            pgxp,
+        } => {
+            let clip_x1 = draw_area[0].max(0);
+            let clip_y1 = draw_area[1].max(0);
+            let clip_x2 = draw_area[2].min((VRAM_WIDTH - 1) as i32);
+            let clip_y2 = draw_area[3].min((VRAM_HEIGHT - 1) as i32);
+            if clip_x1 > clip_x2 || clip_y1 > clip_y2 {
+                return None;
+            }
+
+            let int_min_x = v[0].x.min(v[1].x).min(v[2].x);
+            let int_max_x = v[0].x.max(v[1].x).max(v[2].x);
+            let int_min_y = v[0].y.min(v[1].y).min(v[2].y);
+            let int_max_y = v[0].y.max(v[1].y).max(v[2].y);
+            if (int_max_x - int_min_x) >= 1024 || (int_max_y - int_min_y) >= 512 {
+                return None;
+            }
+
+            let (px, py, pz, all_valid_z, has_pgxp) = if let Some(mut pv) = pgxp {
+                let mut any_valid = false;
+                let mut all_z = true;
+                let mut ok = true;
+                for (i, p) in pv.iter_mut().enumerate() {
+                    if p.valid {
+                        if !p.x.is_finite() || !p.y.is_finite() {
+                            ok = false;
+                            break;
+                        }
+                        any_valid = true;
+                        if !p.z.is_finite() || p.z <= 0.0 {
+                            all_z = false;
+                        }
+                    } else {
+                        all_z = false;
+                        p.x = v[i].x as f32;
+                        p.y = v[i].y as f32;
+                        p.z = 1.0;
+                    }
+                }
+                if ok && any_valid {
+                    if !all_z {
+                        for p in &mut pv {
+                            p.z = 1.0;
+                        }
+                    }
+                    (
+                        [pv[0].x, pv[1].x, pv[2].x],
+                        [pv[0].y, pv[1].y, pv[2].y],
+                        [pv[0].z, pv[1].z, pv[2].z],
+                        all_z,
+                        true,
+                    )
+                } else {
+                    (
+                        [v[0].x as f32, v[1].x as f32, v[2].x as f32],
+                        [v[0].y as f32, v[1].y as f32, v[2].y as f32],
+                        [1.0; 3],
+                        false,
+                        false,
+                    )
+                }
+            } else {
+                (
+                    [v[0].x as f32, v[1].x as f32, v[2].x as f32],
+                    [v[0].y as f32, v[1].y as f32, v[2].y as f32],
+                    [1.0; 3],
+                    false,
+                    false,
+                )
+            };
+
+            let f_area = (px[1] - px[0]) * (py[2] - py[0]) - (py[1] - py[0]) * (px[2] - px[0]);
+            if has_pgxp {
+                if f_area.abs() < 1e-6 {
+                    return None;
+                }
+            } else if edge_i32(v[0].x, v[0].y, v[1].x, v[1].y, v[2].x, v[2].y) == 0 {
+                return None;
+            }
+
+            let raw_min_x = if has_pgxp {
+                px[0].min(px[1]).min(px[2]).floor().clamp(-16384.0, 16384.0) as i32
+            } else {
+                int_min_x
+            };
+            let raw_max_x = if has_pgxp {
+                px[0].max(px[1]).max(px[2]).ceil().clamp(-16384.0, 16384.0) as i32
+            } else {
+                int_max_x
+            };
+            let raw_min_y = if has_pgxp {
+                py[0].min(py[1]).min(py[2]).floor().clamp(-16384.0, 16384.0) as i32
+            } else {
+                int_min_y
+            };
+            let raw_max_y = if has_pgxp {
+                py[0].max(py[1]).max(py[2]).ceil().clamp(-16384.0, 16384.0) as i32
+            } else {
+                int_max_y
+            };
+            let min_x = raw_min_x.max(clip_x1);
+            let max_x = raw_max_x.min(clip_x2);
+            let min_y = raw_min_y.max(clip_y1);
+            let max_y = raw_max_y.min(clip_y2);
+            if min_x > max_x || min_y > max_y {
+                return None;
+            }
+
+            let eff_dither = dither && (gouraud || (textured && !raw_tex));
+            let blend_mode = if textured { tex.blend_mode } else { semi_trans_mode } & 3;
+            let (tpage_xy, clut_xy, texwin, has_texwin) =
+                if textured { pack_tex_fields(&tex) } else { (0, 0, 0, false) };
+
+            let mut flags = (PRIM_TRIANGLE << 24)
+                | (u32::from(blend_mode) << 9)
+                | (u32::from(tex.depth & 3) << 11);
+            if gouraud {
+                flags |= FLAG_GOURAUD;
+            }
+            if textured {
+                flags |= FLAG_TEXTURED;
+            }
+            if raw_tex {
+                flags |= FLAG_RAW_TEX;
+            }
+            if semi_trans {
+                flags |= FLAG_SEMI_TRANS;
+            }
+            if eff_dither {
+                flags |= FLAG_DITHER;
+            }
+            if set_mask_bit {
+                flags |= FLAG_SET_MASK;
+            }
+            if check_mask_bit {
+                flags |= FLAG_CHECK_MASK;
+            }
+            if has_texwin {
+                flags |= FLAG_HAS_TEXWIN;
+            }
+
+            let (uv_bounds, u_const_off, v_const_off) = if textured {
+                let u_min = v[0].u.min(v[1].u).min(v[2].u).clamp(0, 255);
+                let v_min = v[0].v.min(v[1].v).min(v[2].v).clamp(0, 255);
+                let raw_u_max = v[0].u.max(v[1].u).max(v[2].u).clamp(0, 255);
+                let raw_v_max = v[0].v.max(v[1].v).max(v[2].v).clamp(0, 255);
+                let half_area = 0.5 * f_area.abs();
+                let u0f = v[0].u as f32;
+                let u1f = v[1].u as f32;
+                let u2f = v[2].u as f32;
+                let v0f = v[0].v as f32;
+                let v1f = v[1].v as f32;
+                let v2f = v[2].v as f32;
+                let du_step = ((u0f - u2f) * (py[1] - py[2]) + (u1f - u2f) * (py[2] - py[0]))
+                    .abs()
+                    .max(((u0f - u2f) * (px[2] - px[1]) + (u1f - u2f) * (px[0] - px[2])).abs());
+                let dv_step = ((v0f - v2f) * (py[1] - py[2]) + (v1f - v2f) * (py[2] - py[0]))
+                    .abs()
+                    .max(((v0f - v2f) * (px[2] - px[1]) + (v1f - v2f) * (px[0] - px[2])).abs());
+                let u_max = if raw_u_max > u_min && du_step > half_area {
+                    raw_u_max - 1
+                } else {
+                    raw_u_max
+                };
+                let v_max = if raw_v_max > v_min && dv_step > half_area {
+                    raw_v_max - 1
+                } else {
+                    raw_v_max
+                };
+                let bounds = (u_min as u32)
+                    | ((v_min as u32) << 8)
+                    | ((u_max as u32) << 16)
+                    | ((v_max as u32) << 24);
+                let u_off = if scale > 1 && u_min == raw_u_max { 0.5f32 } else { 0.0f32 };
+                let v_off = if scale > 1 && v_min == raw_v_max { 0.5f32 } else { 0.0f32 };
+                (bounds, u_off, v_off)
+            } else {
+                (0, 0.0, 0.0)
+            };
+
+            write_hw_meta(dst_metas, 0, &[flags, tpage_xy, clut_xy, texwin, uv_bounds, 0]);
+
+            let persp_f = if all_valid_z && pgxp_perspective { 1.0f32 } else { 0.0f32 };
+            let use_gouraud = gouraud && (!textured || !raw_tex);
+            for i in 0..3 {
+                let cv = if use_gouraud { v[i] } else { v[0] };
+                let uf = if textured { (v[i].u as f32) + u_const_off } else { 0.0 };
+                let vf = if textured { (v[i].v as f32) + v_const_off } else { 0.0 };
+                write_hw_vertex(
+                    dst_verts,
+                    i,
+                    px[i],
+                    py[i],
+                    pz[i],
+                    persp_f,
+                    cv.r as f32,
+                    cv.g as f32,
+                    cv.b as f32,
+                    uf,
+                    vf,
+                    meta_idx,
+                );
+            }
+
+            let mut dst_tiles = TileMask::default();
+            dst_tiles.set_rect(min_x, min_y, max_x, max_y);
+            let mut src_tiles = TileMask::default();
+            if textured {
+                src_tiles.set_tex_source(&tex);
+            }
+            Some(HwPackedMeta {
+                vertex_count: 3,
+                meta_count: 1,
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+                scissor_1x: [clip_x1, clip_y1, clip_x2, clip_y2],
+                blend_mode,
+                semi_trans,
+                textured,
+                is_quick_fill: false,
+                is_pgxp_depth: all_valid_z && pgxp_depth_buffer,
+                set_mask: set_mask_bit,
+                check_mask: check_mask_bit,
+                is_15bpp_tex: textured && tex.depth >= 2,
+                dst_tiles,
+                src_tiles,
+            })
+        }
+        GpuDrawCmd::Line {
+            v0,
+            v1,
+            gouraud,
+            semi_trans,
+            dither,
+            semi_trans_mode,
+            set_mask_bit,
+            check_mask_bit,
+            draw_area,
+        } => {
+            let dx = (v1.x - v0.x).abs();
+            let dy = (v1.y - v0.y).abs();
+            if dx >= 1024 || dy >= 512 {
+                return None;
+            }
+            let clip_x1 = draw_area[0].max(0);
+            let clip_y1 = draw_area[1].max(0);
+            let clip_x2 = draw_area[2].min((VRAM_WIDTH - 1) as i32);
+            let clip_y2 = draw_area[3].min((VRAM_HEIGHT - 1) as i32);
+            if clip_x1 > clip_x2 || clip_y1 > clip_y2 {
+                return None;
+            }
+            let min_x = v0.x.min(v1.x).max(clip_x1);
+            let max_x = v0.x.max(v1.x).min(clip_x2);
+            let min_y = v0.y.min(v1.y).max(clip_y1);
+            let max_y = v0.y.max(v1.y).min(clip_y2);
+            if min_x > max_x || min_y > max_y {
+                return None;
+            }
+
+            let blend_mode = semi_trans_mode & 3;
+            let mut flags = (PRIM_LINE << 24) | (u32::from(blend_mode) << 9);
+            if gouraud {
+                flags |= FLAG_GOURAUD;
+            }
+            if semi_trans {
+                flags |= FLAG_SEMI_TRANS;
+            }
+            if dither {
+                flags |= FLAG_DITHER;
+            }
+            if set_mask_bit {
+                flags |= FLAG_SET_MASK;
+            }
+            if check_mask_bit {
+                flags |= FLAG_CHECK_MASK;
+            }
+            write_hw_meta(dst_metas, 0, &[flags, 0, 0, 0, 0, 0]);
+
+            let c0 = [v0.r as f32, v0.g as f32, v0.b as f32];
+            let c1 = if gouraud { [v1.r as f32, v1.g as f32, v1.b as f32] } else { c0 };
+            let (p0, p1, p2, p3) = if dx == 0 && dy == 0 {
+                let x = v0.x as f32;
+                let y = v0.y as f32;
+                ((x, y), (x + 1.0, y), (x, y + 1.0), (x + 1.0, y + 1.0))
+            } else {
+                let ax = v0.x as f32 + 0.5;
+                let ay = v0.y as f32 + 0.5;
+                let bx = v1.x as f32 + 0.5;
+                let by = v1.y as f32 + 0.5;
+                let vx = bx - ax;
+                let vy = by - ay;
+                let inv_len = 1.0 / (vx * vx + vy * vy).sqrt();
+                let ux = vx * inv_len * 0.5;
+                let uy = vy * inv_len * 0.5;
+                let nx = -uy;
+                let ny = ux;
+                let sx = ax - ux;
+                let sy = ay - uy;
+                let ex = bx + ux;
+                let ey = by + uy;
+                ((sx - nx, sy - ny), (ex - nx, ey - ny), (sx + nx, sy + ny), (ex + nx, ey + ny))
+            };
+            write_hw_vertex(
+                dst_verts, 0, p0.0, p0.1, 1.0, 0.0, c0[0], c0[1], c0[2], 0.0, 0.0, meta_idx,
+            );
+            write_hw_vertex(
+                dst_verts, 1, p1.0, p1.1, 1.0, 0.0, c1[0], c1[1], c1[2], 0.0, 0.0, meta_idx,
+            );
+            write_hw_vertex(
+                dst_verts, 2, p2.0, p2.1, 1.0, 0.0, c0[0], c0[1], c0[2], 0.0, 0.0, meta_idx,
+            );
+            write_hw_vertex(
+                dst_verts, 3, p1.0, p1.1, 1.0, 0.0, c1[0], c1[1], c1[2], 0.0, 0.0, meta_idx,
+            );
+            write_hw_vertex(
+                dst_verts, 4, p3.0, p3.1, 1.0, 0.0, c1[0], c1[1], c1[2], 0.0, 0.0, meta_idx,
+            );
+            write_hw_vertex(
+                dst_verts, 5, p2.0, p2.1, 1.0, 0.0, c0[0], c0[1], c0[2], 0.0, 0.0, meta_idx,
+            );
+
+            let mut dst_tiles = TileMask::default();
+            dst_tiles.set_rect(min_x, min_y, max_x, max_y);
+            Some(HwPackedMeta {
+                vertex_count: 6,
+                meta_count: 1,
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+                scissor_1x: [clip_x1, clip_y1, clip_x2, clip_y2],
+                blend_mode,
+                semi_trans,
+                textured: false,
+                is_quick_fill: false,
+                is_pgxp_depth: false,
+                set_mask: set_mask_bit,
+                check_mask: check_mask_bit,
+                is_15bpp_tex: false,
+                dst_tiles,
+                src_tiles: TileMask::default(),
+            })
+        }
+        GpuDrawCmd::Rect {
+            x0,
+            y0,
+            w,
+            h,
+            r,
+            g,
+            b,
+            u0,
+            v0,
+            textured,
+            raw_tex,
+            semi_trans,
+            tex_x_flip,
+            tex_y_flip,
+            semi_trans_mode,
+            set_mask_bit,
+            check_mask_bit,
+            draw_area,
+            tex,
+        } => {
+            if w <= 0 || h <= 0 {
+                return None;
+            }
+            let clip_x1 = draw_area[0].max(0);
+            let clip_y1 = draw_area[1].max(0);
+            let clip_x2 = draw_area[2].min((VRAM_WIDTH - 1) as i32);
+            let clip_y2 = draw_area[3].min((VRAM_HEIGHT - 1) as i32);
+            if clip_x1 > clip_x2 || clip_y1 > clip_y2 {
+                return None;
+            }
+            let min_x = x0.max(clip_x1);
+            let max_x = (x0 + w - 1).min(clip_x2);
+            let min_y = y0.max(clip_y1);
+            let max_y = (y0 + h - 1).min(clip_y2);
+            if min_x > max_x || min_y > max_y {
+                return None;
+            }
+
+            let (tpage_xy, clut_xy, texwin, has_texwin) =
+                if textured { pack_tex_fields(&tex) } else { (0, 0, 0, false) };
+            let blend_mode = if textured { tex.blend_mode } else { semi_trans_mode } & 3;
+            let mut flags =
+                (PRIM_RECT << 24) | (u32::from(blend_mode) << 9) | (u32::from(tex.depth & 3) << 11);
+            if textured {
+                flags |= FLAG_TEXTURED;
+            }
+            if raw_tex {
+                flags |= FLAG_RAW_TEX;
+            }
+            if semi_trans {
+                flags |= FLAG_SEMI_TRANS;
+            }
+            if set_mask_bit {
+                flags |= FLAG_SET_MASK;
+            }
+            if check_mask_bit {
+                flags |= FLAG_CHECK_MASK;
+            }
+            if has_texwin {
+                flags |= FLAG_HAS_TEXWIN;
+            }
+
+            let u_start = if tex_x_flip { u0 + 1 } else { u0 };
+            let uv_bounds = if textured {
+                let (raw_u_min, raw_u_max) = if tex_x_flip {
+                    (u_start - (w - 1), u_start)
+                } else {
+                    (u_start, u_start + (w - 1))
+                };
+                let (raw_v_min, raw_v_max) =
+                    if tex_y_flip { (v0 - (h - 1), v0) } else { (v0, v0 + (h - 1)) };
+                let (u_min, u_max) = if raw_u_min >= 0 && raw_u_max <= 255 {
+                    (raw_u_min as u32, raw_u_max as u32)
+                } else {
+                    (0, 255)
+                };
+                let (v_min, v_max) = if raw_v_min >= 0 && raw_v_max <= 255 {
+                    (raw_v_min as u32, raw_v_max as u32)
+                } else {
+                    (0, 255)
+                };
+                u_min | (v_min << 8) | (u_max << 16) | (v_max << 24)
+            } else {
+                0
+            };
+            write_hw_meta(dst_metas, 0, &[flags, tpage_xy, clut_xy, texwin, uv_bounds, 0]);
+
+            let fx0 = min_x as f32;
+            let fy0 = min_y as f32;
+            let fx1 = (max_x + 1) as f32;
+            let fy1 = (max_y + 1) as f32;
+            let du = if tex_x_flip { -1.0f32 } else { 1.0f32 };
+            let dv = if tex_y_flip { -1.0f32 } else { 1.0f32 };
+            let u_off = if scale > 1 && tex_x_flip { 1.0f32 } else { 0.0f32 };
+            let v_off = if scale > 1 && tex_y_flip { 1.0f32 } else { 0.0f32 };
+            let u_at = |x: f32| -> f32 {
+                if textured { (u_start as f32) + u_off + (x - (x0 as f32)) * du } else { 0.0 }
+            };
+            let v_at = |y: f32| -> f32 {
+                if textured { (v0 as f32) + v_off + (y - (y0 as f32)) * dv } else { 0.0 }
+            };
+            let rf = f32::from(r);
+            let gf = f32::from(g);
+            let bf = f32::from(b);
+            let ua0 = u_at(fx0);
+            let ua1 = u_at(fx1);
+            let va0 = v_at(fy0);
+            let va1 = v_at(fy1);
+            write_hw_vertex(dst_verts, 0, fx0, fy0, 1.0, 0.0, rf, gf, bf, ua0, va0, meta_idx);
+            write_hw_vertex(dst_verts, 1, fx1, fy0, 1.0, 0.0, rf, gf, bf, ua1, va0, meta_idx);
+            write_hw_vertex(dst_verts, 2, fx0, fy1, 1.0, 0.0, rf, gf, bf, ua0, va1, meta_idx);
+            write_hw_vertex(dst_verts, 3, fx1, fy0, 1.0, 0.0, rf, gf, bf, ua1, va0, meta_idx);
+            write_hw_vertex(dst_verts, 4, fx1, fy1, 1.0, 0.0, rf, gf, bf, ua1, va1, meta_idx);
+            write_hw_vertex(dst_verts, 5, fx0, fy1, 1.0, 0.0, rf, gf, bf, ua0, va1, meta_idx);
+
+            let mut dst_tiles = TileMask::default();
+            dst_tiles.set_rect(min_x, min_y, max_x, max_y);
+            let mut src_tiles = TileMask::default();
+            if textured {
+                src_tiles.set_tex_source(&tex);
+            }
+            Some(HwPackedMeta {
+                vertex_count: 6,
+                meta_count: 1,
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+                scissor_1x: [clip_x1, clip_y1, clip_x2, clip_y2],
+                blend_mode,
+                semi_trans,
+                textured,
+                is_quick_fill: false,
+                is_pgxp_depth: false,
+                set_mask: set_mask_bit,
+                check_mask: check_mask_bit,
+                is_15bpp_tex: textured && tex.depth >= 2,
+                dst_tiles,
+                src_tiles,
+            })
         }
         GpuDrawCmd::VramCopy { .. } => None,
     }

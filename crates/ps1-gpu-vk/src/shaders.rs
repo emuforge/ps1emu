@@ -11,6 +11,10 @@ macro_rules! shader {
 
 shader!(RASTER_1X, "raster_1x");
 shader!(RASTER_HI, "raster_hi");
+shader!(RASTER_HW_VERT, "raster_hw_vert");
+shader!(RASTER_HW_FRAG, "raster_hw_frag");
+shader!(MASK_INIT_VERT, "mask_init_vert");
+shader!(MASK_INIT_FRAG, "mask_init_frag");
 shader!(VRAM_OPS, "vram_ops");
 shader!(DOWNSAMPLE, "downsample");
 shader!(DISPLAY, "display");

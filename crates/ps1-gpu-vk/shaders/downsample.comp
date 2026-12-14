@@ -11,9 +11,7 @@ layout(set = 0, binding = 0, std430) buffer Vram1xBuf {
     uint vram_1x[];
 };
 
-layout(set = 0, binding = 1, std430) readonly buffer VramHiBuf {
-    uint vram_hi[];
-};
+layout(set = 0, binding = 1, rgba8) uniform readonly image2D vram_hi_img;
 
 layout(set = 0, binding = 2, std430) readonly buffer HiresMaskBuf {
     uint hires_mask[];
@@ -35,27 +33,25 @@ void main() {
         return;
     }
 
-    uint s = pc.scale;
-    uint hi_w = VRAM_WIDTH * s;
-    uint base_x = vx * s;
-    uint base_y = vy * s;
-    // Box-filter RGB555 across S x S subpixels (decoding both bit-31 tagged 24-bit and
-    // legacy RGB555 words); take bit-15 mask from center sample.
+    int s = int(pc.scale);
+    int base_x = int(vx) * s;
+    int base_y = int(vy) * s;
+    // Box-filter RGB555 across S x S subpixels; take bit-15 mask from center sample alpha.
     uint sum_r = 0u;
     uint sum_g = 0u;
     uint sum_b = 0u;
-    uint center_px = vram_hi[(base_y + (s >> 1u)) * hi_w + (base_x + (s >> 1u))];
-    uint center_mask = vram_hi_mask_set(center_px) ? 0x8000u : 0u;
-    for (uint sy = 0u; sy < s; sy++) {
-        uint row = (base_y + sy) * hi_w + base_x;
-        for (uint sx = 0u; sx < s; sx++) {
-            ivec3 c5 = unpack_vram_hi_rgb5(vram_hi[row + sx]);
-            sum_r += uint(c5.x);
-            sum_g += uint(c5.y);
-            sum_b += uint(c5.z);
+    vec4 center_px = imageLoad(vram_hi_img, ivec2(base_x + (s >> 1), base_y + (s >> 1)));
+    uint center_mask = (center_px.a >= 0.5) ? 0x8000u : 0u;
+    for (int sy = 0; sy < s; sy++) {
+        for (int sx = 0; sx < s; sx++) {
+            vec4 px = imageLoad(vram_hi_img, ivec2(base_x + sx, base_y + sy));
+            uvec3 c5 = uvec3(round(px.rgb * 255.0)) >> 3u;
+            sum_r += c5.r;
+            sum_g += c5.g;
+            sum_b += c5.b;
         }
     }
-    uint area = s * s;
+    uint area = pc.scale * pc.scale;
     uint half_area = area >> 1u;
     uint r5 = (sum_r + half_area) / area;
     uint g5 = (sum_g + half_area) / area;

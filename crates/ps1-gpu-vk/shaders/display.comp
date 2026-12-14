@@ -11,9 +11,7 @@ layout(set = 0, binding = 0, std430) readonly buffer Vram1xBuf {
     uint vram_1x[];
 };
 
-layout(set = 0, binding = 1, std430) readonly buffer VramHiBuf {
-    uint vram_hi[];
-};
+layout(set = 0, binding = 1, rgba8) uniform readonly image2D vram_hi_img;
 
 layout(set = 0, binding = 2, std430) writeonly buffer OutBuf {
     uint out_rgba[];
@@ -69,26 +67,25 @@ void main() {
         uint vy = (pc.base_y + oy) & VRAM_MASK_Y;
         out_rgba[dst_idx] = rgb555_to_rgba8(vram_1x[(vy << 10u) | vx]);
     } else if (do_downsample) {
-        // Box-filter S x S sub-pixels in RGB8 space (supports both 15-bit and 24-bit True Color).
-        uint s = pc.scale;
-        uint hi_w = VRAM_WIDTH * s;
+        // Box-filter S x S sub-pixels in RGB8 space.
+        int s = int(pc.scale);
         uint vx1 = (pc.base_x + ox) & VRAM_MASK_X;
         uint vy1 = (pc.base_y + oy) & VRAM_MASK_Y;
-        uint hi_x = vx1 * s;
-        uint hi_y = vy1 * s;
+        int hi_x = int(vx1) * s;
+        int hi_y = int(vy1) * s;
         uint sum_r = 0u;
         uint sum_g = 0u;
         uint sum_b = 0u;
-        for (uint sy = 0u; sy < s; sy++) {
-            uint row = (hi_y + sy) * hi_w + hi_x;
-            for (uint sx = 0u; sx < s; sx++) {
-                ivec3 rgb8 = unpack_vram_hi_rgb8(vram_hi[row + sx]);
-                sum_r += uint(rgb8.r);
-                sum_g += uint(rgb8.g);
-                sum_b += uint(rgb8.b);
+        for (int sy = 0; sy < s; sy++) {
+            for (int sx = 0; sx < s; sx++) {
+                vec4 px = imageLoad(vram_hi_img, ivec2(hi_x + sx, hi_y + sy));
+                uvec3 rgb8 = uvec3(round(px.rgb * 255.0));
+                sum_r += rgb8.r;
+                sum_g += rgb8.g;
+                sum_b += rgb8.b;
             }
         }
-        uint area = s * s;
+        uint area = pc.scale * pc.scale;
         uint half_area = area >> 1u;
         uint r = (sum_r + half_area) / area;
         uint g = (sum_g + half_area) / area;
@@ -100,6 +97,7 @@ void main() {
         uint hi_h = VRAM_HEIGHT * s;
         uint vx = (pc.base_x * s + ox) % hi_w;
         uint vy = (pc.base_y * s + oy) % hi_h;
-        out_rgba[dst_idx] = vram_hi_to_rgba8(vram_hi[vy * hi_w + vx]);
+        vec4 px = imageLoad(vram_hi_img, ivec2(int(vx), int(vy)));
+        out_rgba[dst_idx] = packUnorm4x8(vec4(px.rgb, 1.0));
     }
 }

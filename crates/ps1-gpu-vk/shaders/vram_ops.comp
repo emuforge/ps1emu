@@ -14,9 +14,7 @@ layout(set = 0, binding = 0, std430) buffer Vram1xBuf {
     uint vram_1x[];
 };
 
-layout(set = 0, binding = 1, std430) buffer VramHiBuf {
-    uint vram_hi[];
-};
+layout(set = 0, binding = 1, rgba8) uniform image2D vram_hi_img;
 
 layout(set = 0, binding = 2, std430) readonly buffer UploadBuf {
     uint upload_data[];
@@ -47,15 +45,25 @@ void clear_hires_bit(uint vx, uint vy) {
     atomicAnd(hires_mask[bit >> 5u], ~(1u << (bit & 31u)));
 }
 
+vec4 rgb555_to_hi_vec4(uint px) {
+    uint r5 = px & 31u;
+    uint g5 = (px >> 5u) & 31u;
+    uint b5 = (px >> 10u) & 31u;
+    uint r8 = (r5 << 3u) | (r5 >> 2u);
+    uint g8 = (g5 << 3u) | (g5 >> 2u);
+    uint b8 = (b5 << 3u) | (b5 >> 2u);
+    float a = ((px & 0x8000u) != 0u) ? 1.0 : 0.0;
+    return vec4(float(r8), float(g8), float(b8), a * 255.0) * (1.0 / 255.0);
+}
+
 void write_hi_replicated(uint vx, uint vy, uint px15) {
-    uint s = pc.scale;
-    uint hi_w = VRAM_WIDTH * s;
-    uint base_x = vx * s;
-    uint base_y = vy * s;
-    for (uint sy = 0u; sy < s; sy++) {
-        uint row = (base_y + sy) * hi_w + base_x;
-        for (uint sx = 0u; sx < s; sx++) {
-            vram_hi[row + sx] = px15;
+    int s = int(pc.scale);
+    int base_x = int(vx) * s;
+    int base_y = int(vy) * s;
+    vec4 c = rgb555_to_hi_vec4(px15);
+    for (int sy = 0; sy < s; sy++) {
+        for (int sx = 0; sx < s; sx++) {
+            imageStore(vram_hi_img, ivec2(base_x + sx, base_y + sy), c);
         }
     }
 }
@@ -86,15 +94,15 @@ void main() {
             vram_1x[idx] = out_px;
         }
         if (use_hi) {
-            uint s = pc.scale;
-            uint hi_w = VRAM_WIDTH * s;
-            uint base_x = vx * s;
-            uint base_y = vy * s;
-            for (uint sy = 0u; sy < s; sy++) {
-                uint row = (base_y + sy) * hi_w + base_x;
-                for (uint sx = 0u; sx < s; sx++) {
-                    if (!check_mask || !vram_hi_mask_set(vram_hi[row + sx])) {
-                        vram_hi[row + sx] = out_px;
+            int s = int(pc.scale);
+            int base_x = int(vx) * s;
+            int base_y = int(vy) * s;
+            vec4 c = rgb555_to_hi_vec4(out_px);
+            for (int sy = 0; sy < s; sy++) {
+                for (int sx = 0; sx < s; sx++) {
+                    ivec2 pos = ivec2(base_x + sx, base_y + sy);
+                    if (!check_mask || imageLoad(vram_hi_img, pos).a < 0.5) {
+                        imageStore(vram_hi_img, pos, c);
                     }
                 }
             }
@@ -120,15 +128,17 @@ void main() {
         }
 
         if (use_hi) {
-            uint s = pc.scale;
-            uint hi_w = VRAM_WIDTH * s;
-            for (uint ry = 0u; ry < s; ry++) {
-                uint s_row = (sy * s + ry) * hi_w + sx * s;
-                uint t_row = (ty * s + ry) * hi_w + tx * s;
-                for (uint rx = 0u; rx < s; rx++) {
-                    uint spx = vram_hi[s_row + rx];
-                    if (!check_mask || !vram_hi_mask_set(vram_hi[t_row + rx])) {
-                        vram_hi[t_row + rx] = vram_hi_set_mask(spx, force_mask);
+            int s = int(pc.scale);
+            for (int ry = 0; ry < s; ry++) {
+                for (int rx = 0; rx < s; rx++) {
+                    ivec2 spos = ivec2(int(sx) * s + rx, int(sy) * s + ry);
+                    ivec2 tpos = ivec2(int(tx) * s + rx, int(ty) * s + ry);
+                    vec4 spx = imageLoad(vram_hi_img, spos);
+                    if (force_mask) {
+                        spx.a = 1.0;
+                    }
+                    if (!check_mask || imageLoad(vram_hi_img, tpos).a < 0.5) {
+                        imageStore(vram_hi_img, tpos, spx);
                     }
                 }
             }
@@ -144,8 +154,7 @@ void main() {
         if (gl_GlobalInvocationID.x != 0u || gl_GlobalInvocationID.y != 0u) {
             return;
         }
-        uint s = pc.scale;
-        uint hi_w = VRAM_WIDTH * s;
+        int s = int(pc.scale);
         for (uint dy = 0u; dy < pc.h; dy++) {
             uint sy = (pc.src_y + dy) & VRAM_MASK_Y;
             uint ty = (pc.dst_y + dy) & VRAM_MASK_Y;
@@ -158,13 +167,16 @@ void main() {
                     vram_1x[t_idx] = px | set_mask;
                 }
                 if (use_hi) {
-                    for (uint ry = 0u; ry < s; ry++) {
-                        uint s_row = (sy * s + ry) * hi_w + sx * s;
-                        uint t_row = (ty * s + ry) * hi_w + tx * s;
-                        for (uint rx = 0u; rx < s; rx++) {
-                            uint spx = vram_hi[s_row + rx];
-                            if (!check_mask || !vram_hi_mask_set(vram_hi[t_row + rx])) {
-                                vram_hi[t_row + rx] = vram_hi_set_mask(spx, force_mask);
+                    for (int ry = 0; ry < s; ry++) {
+                        for (int rx = 0; rx < s; rx++) {
+                            ivec2 spos = ivec2(int(sx) * s + rx, int(sy) * s + ry);
+                            ivec2 tpos = ivec2(int(tx) * s + rx, int(ty) * s + ry);
+                            vec4 spx = imageLoad(vram_hi_img, spos);
+                            if (force_mask) {
+                                spx.a = 1.0;
+                            }
+                            if (!check_mask || imageLoad(vram_hi_img, tpos).a < 0.5) {
+                                imageStore(vram_hi_img, tpos, spx);
                             }
                         }
                     }

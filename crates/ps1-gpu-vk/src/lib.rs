@@ -1,16 +1,22 @@
-//! Vulkan 1.1 compute-shader PlayStation GPU backend implementing [`ps1_gpu::GpuBackend`].
+//! Vulkan 1.1 hardware graphics + bit-exact compute PlayStation GPU backend implementing
+//! [`ps1_gpu::GpuBackend`].
 //!
 //! Features:
-//! - **1x bit-exact mode:** exact integer half-space edge equations, 20.12 fixed-point
-//!   RGB/UV gradients, 4bpp/8bpp/15bpp CLUT + texture window, 4x4 Bayer dithering, bit-15
-//!   mask bit, and all 4 semi-transparency blend modes over canonical 1024x512 VRAM.
-//! - **2x / 4x upscaling:** crack-free scaled geometry into a high-res VRAM buffer with
-//!   Nearest, Bilinear, and Anisotropic texture filtering, high-res render-to-texture
-//!   sampling, and automatic downsampling on `GP0(C0h)` CPU readbacks and savestates.
-//! - **FXAA:** optional compute-shader anti-aliasing pass on the presented display image.
+//! - **1x bit-exact mode:** compute shader with exact integer half-space edge equations,
+//!   20.12 fixed-point RGB/UV gradients, 4bpp/8bpp/15bpp CLUT + texture window, 4x4 Bayer
+//!   dithering, bit-15 mask bit, and all 4 semi-transparency blend modes over canonical
+//!   1024x512 VRAM.
+//! - **Hardware upscaled graphics rasterizer (`2x` / `4x` and `TrueColor24Bit`):** Vulkan
+//!   graphics pipeline rendering directly into an `R8G8B8A8_UNORM` high-res VRAM color
+//!   attachment with hardware triangle setup, dynamic `draw_area` scissor, hardware blending
+//!   for all 4 PS1 semi-transparency modes, reversed-Z hardware depth buffer for PGXP,
+//!   hardware stencil for `check_mask_bit`, hardware `dFdx`/`dFdy` anisotropy, all 7 texture
+//!   filters, and high-res 15bpp render-to-texture sampling (with automatic fallback to
+//!   `raster_hi.comp` on compute-only Vulkan devices).
+//! - **FXAA & SSAA:** optional compute-shader anti-aliasing and box/adaptive downsampling.
 //! - **Zero-copy async presentation:** 2-frames-in-flight command/staging ring writing
-//!   primitives and `GP0(A0h)` uploads directly into persistently mapped GPU buffers, with
-//!   non-blocking Unix external-memory sharing matching `forge-app`'s `Screen::share` protocol.
+//!   vertices/primitives and `GP0(A0h)` uploads directly into persistently mapped GPU buffers,
+//!   with non-blocking Unix external-memory sharing matching `forge-app`'s `Screen::share`.
 #![deny(unsafe_code)]
 
 mod cmd;
@@ -20,6 +26,7 @@ pub mod share;
 mod vulkan;
 
 use core::any::Any;
+use core::cell::Cell;
 
 use ash::vk;
 use ps1_gpu::{
@@ -28,26 +35,45 @@ use ps1_gpu::{
 };
 
 use crate::cmd::{
-    GPU_BBOX_BYTES, GPU_PGXP_BYTES, GPU_PRIM_BYTES, TileMask, pack_draw_cmd_into,
-    vram_rects_overlap,
+    GPU_BBOX_BYTES, GPU_PGXP_BYTES, GPU_PRIM_BYTES, HW_META_BYTES, HW_VERTEX_BYTES, TileMask,
+    pack_draw_cmd_into, pack_hw_draw_cmd_into, vram_rects_overlap,
 };
 #[cfg(unix)]
 use crate::share::SharedRing;
 #[cfg(unix)]
 pub use crate::share::{SharedBufferExport, SharedFrame, SharedPresent};
-use crate::vulkan::{Buffer, BufferMem, CmdRecorder, ComputePipeline, VkContext};
+use crate::vulkan::{
+    Buffer, BufferMem, CmdRecorder, ComputePipeline, DescResource, GraphicsPipelineSet,
+    HwPipelineKey, Image2D, MaskInitPipeline, VkContext,
+};
 pub use crate::vulkan::{DeviceInfo, DeviceKind, enumerate_devices};
 
 /// Number of overlapping frames in flight for non-blocking GPU submission.
 const FRAMES_IN_FLIGHT: usize = 2;
-/// Capacity of each per-frame primitive staging buffer (16,384 primitives = 2.5 MiB).
+/// Capacity of each per-frame primitive / hardware-meta staging buffer (16,384 primitives).
 const INITIAL_PRIM_CAP: usize = 16_384;
+/// Capacity of each per-frame hardware vertex staging buffer (65,536 vertices = 2.5 MiB).
+const INITIAL_HW_VERT_CAP: usize = 65_536;
 /// Capacity of each per-frame `GP0(A0h)` upload buffer (524,288 halfwords = 1 MiB).
 const INITIAL_UPLOAD_HALFS: usize = VRAM_HALFWORD_COUNT;
 /// Size of `vram_1x` storage buffer (`1024 * 512` `u32` words = 2 MiB).
 const VRAM_1X_BYTES: u64 = (VRAM_HALFWORD_COUNT * 4) as u64;
 /// Size of `hires_mask` storage buffer (`128 * 64` bits = 256 `u32`s = 1 KiB).
 const HIRES_MASK_BYTES: u64 = 256 * 4;
+
+/// IEEE-754 bit pattern of `f32::MAX` used to clear `depth_hi` on compute-only fallback.
+const DEPTH_CLEAR_BITS: u32 = 0x7F7F_FFFF;
+
+#[derive(Clone, Copy)]
+struct HwDrawRun {
+    first_vertex: u32,
+    vertex_count: u32,
+    scissor_1x: [i32; 4],
+    key: HwPipelineKey,
+    stp_filter: u32,
+    check_mask: bool,
+    invalidates_stencil: bool,
+}
 
 enum QueuedOp {
     DrawBatch {
@@ -57,6 +83,11 @@ enum QueuedOp {
         min_y: i32,
         max_x: i32,
         max_y: i32,
+    },
+    HwDrawBatch {
+        run_start: usize,
+        run_count: usize,
+        needs_rtt_copy: bool,
     },
     CpuUpload {
         dst_x: u16,
@@ -78,9 +109,6 @@ enum QueuedOp {
     },
 }
 
-/// IEEE-754 bit pattern of `f32::MAX` used to clear `depth_hi` via `vkCmdFillBuffer`.
-const DEPTH_CLEAR_BITS: u32 = 0x7F7F_FFFF;
-
 /// Per-frame GPU command/staging slot allowing frame `N+1` CPU recording while frame `N` executes.
 struct FrameSlot {
     cmd_buf: vk::CommandBuffer,
@@ -89,14 +117,17 @@ struct FrameSlot {
     bbox_buf: Buffer,
     pgxp_buf: Buffer,
     pgxp_allocated: bool,
+    hw_vert_buf: Buffer,
+    hw_meta_buf: Buffer,
     upload_buf: Buffer,
     ds_raster_1x: vk::DescriptorSet,
     ds_raster_hi: vk::DescriptorSet,
+    ds_raster_hw: vk::DescriptorSet,
     ds_vram_ops: vk::DescriptorSet,
     in_flight: bool,
 }
 
-/// Active PlayStation Vulkan 1.1 compute GPU backend.
+/// Active PlayStation Vulkan 1.1 GPU backend.
 pub struct VulkanGpu {
     vk: VkContext,
     config: RenderConfig,
@@ -109,14 +140,32 @@ pub struct VulkanGpu {
     pipe_display: ComputePipeline,
     pipe_fxaa: ComputePipeline,
 
-    // Device-local VRAM buffers.
+    // Hardware graphics pipelines (present whenever the Vulkan device exposes a graphics queue).
+    hw_pipes: Option<GraphicsPipelineSet>,
+    mask_init_pipe: Option<MaskInitPipeline>,
+    ds_mask_init: vk::DescriptorSet,
+
+    // Device-local VRAM buffers & high-res images.
     vram_1x: Buffer,
-    vram_hi: Buffer,
+    vram_hi: Image2D,
+    vram_hi_layout: Cell<vk::ImageLayout>,
     vram_hi_scale: u32,
     vram_hi_active: bool,
+    vram_hi_rtt: Image2D,
+    vram_hi_rtt_layout: Cell<vk::ImageLayout>,
+    vram_hi_rtt_scale: u32,
+    ds_img: Option<Image2D>,
+    ds_img_layout: Cell<vk::ImageLayout>,
+    fb_hw: vk::Framebuffer,
+    fb_mask_init: vk::Framebuffer,
     depth_hi: Buffer,
     depth_hi_scale: u32,
     hires_mask: Buffer,
+
+    // CPU-side mirror of 8x8 hires_mask bits + 64x16 tile summary for zero-atomic HW rendering.
+    hires_mask_cpu: [u32; 256],
+    hires_tiles_cpu: TileMask,
+    hires_mask_dirty: Cell<bool>,
 
     // Host-visible staging/readback buffers.
     vram_staging: Buffer,
@@ -128,6 +177,7 @@ pub struct VulkanGpu {
     frames: [FrameSlot; FRAMES_IN_FLIGHT],
     cur_frame: usize,
     prim_cap: usize,
+    hw_vert_cap: usize,
     upload_cap_halfs: usize,
 
     // Persistent display/downsample descriptor sets.
@@ -138,6 +188,9 @@ pub struct VulkanGpu {
 
     // Active frame's queued GPU operations (payload bytes live directly in `frames[cur_frame]`).
     prim_count: u32,
+    hw_vert_count: u32,
+    hw_meta_count: u32,
+    hw_runs: Vec<HwDrawRun>,
     upload_halfs_used: usize,
     ops: Vec<QueuedOp>,
     cur_batch_written: TileMask,
@@ -149,27 +202,122 @@ pub struct VulkanGpu {
 }
 
 impl VulkanGpu {
-    /// Open a Vulkan 1.1 compute backend on `device_index` (`None` picks the highest-priority
+    /// Open a Vulkan 1.1 GPU backend on `device_index` (`None` picks the highest-priority
     /// discrete/integrated GPU available).
     ///
     /// # Errors
-    /// Returns an error if Vulkan cannot be loaded or no compatible compute device exists.
+    /// Returns an error if Vulkan cannot be loaded or no compatible device exists.
     pub fn new(device_index: Option<usize>) -> Result<Self, String> {
         let vk = VkContext::open(device_index)?;
+        let has_gfx = vk.has_graphics();
         let storage_rw = vk::BufferUsageFlags::STORAGE_BUFFER
             | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST;
         let storage_ro = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
+        let vert_usage = vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
 
         let pipe_raster_1x = vk.create_compute_pipeline(shaders::RASTER_1X, 3, 20)?;
-        let pipe_raster_hi = vk.create_compute_pipeline(shaders::RASTER_HI, 7, 36)?;
-        let pipe_vram_ops = vk.create_compute_pipeline(shaders::VRAM_OPS, 4, 40)?;
-        let pipe_downsample = vk.create_compute_pipeline(shaders::DOWNSAMPLE, 3, 4)?;
-        let pipe_display = vk.create_compute_pipeline(shaders::DISPLAY, 3, 28)?;
+        let pipe_raster_hi = vk.create_compute_pipeline_mixed(
+            shaders::RASTER_HI,
+            &[
+                vk::DescriptorType::STORAGE_BUFFER,
+                vk::DescriptorType::STORAGE_IMAGE,
+                vk::DescriptorType::STORAGE_BUFFER,
+                vk::DescriptorType::STORAGE_BUFFER,
+                vk::DescriptorType::STORAGE_BUFFER,
+                vk::DescriptorType::STORAGE_BUFFER,
+                vk::DescriptorType::STORAGE_BUFFER,
+            ],
+            36,
+        )?;
+        let pipe_vram_ops = vk.create_compute_pipeline_mixed(
+            shaders::VRAM_OPS,
+            &[
+                vk::DescriptorType::STORAGE_BUFFER,
+                vk::DescriptorType::STORAGE_IMAGE,
+                vk::DescriptorType::STORAGE_BUFFER,
+                vk::DescriptorType::STORAGE_BUFFER,
+            ],
+            40,
+        )?;
+        let pipe_downsample = vk.create_compute_pipeline_mixed(
+            shaders::DOWNSAMPLE,
+            &[
+                vk::DescriptorType::STORAGE_BUFFER,
+                vk::DescriptorType::STORAGE_IMAGE,
+                vk::DescriptorType::STORAGE_BUFFER,
+            ],
+            4,
+        )?;
+        let pipe_display = vk.create_compute_pipeline_mixed(
+            shaders::DISPLAY,
+            &[
+                vk::DescriptorType::STORAGE_BUFFER,
+                vk::DescriptorType::STORAGE_IMAGE,
+                vk::DescriptorType::STORAGE_BUFFER,
+            ],
+            28,
+        )?;
         let pipe_fxaa = vk.create_compute_pipeline(shaders::FXAA, 2, 16)?;
 
+        let (hw_pipes, mask_init_pipe) = if let Some(ds_fmt) = vk.depth_stencil_format() {
+            let hp = vk.create_hw_graphics_pipelines(
+                shaders::RASTER_HW_VERT,
+                shaders::RASTER_HW_FRAG,
+                ds_fmt,
+            )?;
+            let mp = vk.create_mask_init_pipeline(
+                shaders::MASK_INIT_VERT,
+                shaders::MASK_INIT_FRAG,
+                ds_fmt,
+            )?;
+            (Some(hp), Some(mp))
+        } else {
+            (None, None)
+        };
+
         let vram_1x = vk.create_buffer(VRAM_1X_BYTES, storage_rw, BufferMem::DeviceLocal)?;
-        let vram_hi = vk.create_buffer(256, storage_rw, BufferMem::DeviceLocal)?;
+        let vram_hi_usage = if has_gfx {
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::STORAGE
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST
+        } else {
+            vk::ImageUsageFlags::STORAGE
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST
+        };
+        let vram_hi = vk.create_image_2d(
+            1,
+            1,
+            vk::Format::R8G8B8A8_UNORM,
+            vram_hi_usage,
+            vk::ImageAspectFlags::COLOR,
+        )?;
+        let vram_hi_rtt = vk.create_image_2d(
+            1,
+            1,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST,
+            vk::ImageAspectFlags::COLOR,
+        )?;
+        let (ds_img, fb_hw, fb_mask_init) = if let (Some(ds_fmt), Some(hp), Some(mp)) =
+            (vk.depth_stencil_format(), hw_pipes.as_ref(), mask_init_pipe.as_ref())
+        {
+            let ds = vk.create_image_2d(
+                1,
+                1,
+                ds_fmt,
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST,
+                vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+            )?;
+            let fb1 = vk.create_framebuffer(hp.render_pass, &[vram_hi.view, ds.view], 1, 1)?;
+            let fb2 = vk.create_framebuffer(mp.render_pass, &[ds.view], 1, 1)?;
+            (Some(ds), fb1, fb2)
+        } else {
+            (None, vk::Framebuffer::null(), vk::Framebuffer::null())
+        };
+
         let depth_hi = vk.create_buffer(64, storage_rw, BufferMem::DeviceLocal)?;
         let hires_mask = vk.create_buffer(HIRES_MASK_BYTES, storage_rw, BufferMem::DeviceLocal)?;
 
@@ -182,6 +330,15 @@ impl VulkanGpu {
         let init_disp_bytes = (640 * 512 * 4) as u64;
         let display_out = vk.create_buffer(init_disp_bytes, storage_rw, BufferMem::HostReadback)?;
         let fxaa_tmp = vk.create_buffer(init_disp_bytes, storage_rw, BufferMem::DeviceLocal)?;
+
+        let ds_mask_init = if let Some(mp) = mask_init_pipe.as_ref() {
+            vk.alloc_and_update_descriptor_set_mixed(
+                mp.desc_layout,
+                &[DescResource::StorageImage(&vram_hi)],
+            )?
+        } else {
+            vk::DescriptorSet::null()
+        };
 
         let make_slot = || -> Result<FrameSlot, String> {
             let cmd_buf = vk.alloc_command_buffer()?;
@@ -198,6 +355,12 @@ impl VulkanGpu {
             )?;
             let pgxp_buf =
                 vk.create_buffer(GPU_PGXP_BYTES as u64, storage_ro, BufferMem::HostUpload)?;
+            let hw_vert_bytes =
+                if has_gfx { (INITIAL_HW_VERT_CAP * HW_VERTEX_BYTES) as u64 } else { 64 };
+            let hw_meta_bytes =
+                if has_gfx { (INITIAL_PRIM_CAP * HW_META_BYTES) as u64 } else { 64 };
+            let hw_vert_buf = vk.create_buffer(hw_vert_bytes, vert_usage, BufferMem::HostUpload)?;
+            let hw_meta_buf = vk.create_buffer(hw_meta_bytes, storage_ro, BufferMem::HostUpload)?;
             let upload_buf = vk.create_buffer(
                 (INITIAL_UPLOAD_HALFS * 2) as u64,
                 storage_ro,
@@ -207,13 +370,39 @@ impl VulkanGpu {
                 &pipe_raster_1x,
                 &[&vram_1x, &prim_buf, &bbox_buf],
             )?;
-            let ds_raster_hi = vk.alloc_and_update_descriptor_set(
-                &pipe_raster_hi,
-                &[&vram_1x, &vram_hi, &prim_buf, &hires_mask, &bbox_buf, &pgxp_buf, &depth_hi],
+            let ds_raster_hi = vk.alloc_and_update_descriptor_set_mixed(
+                pipe_raster_hi.desc_layout,
+                &[
+                    DescResource::Buffer(&vram_1x),
+                    DescResource::StorageImage(&vram_hi),
+                    DescResource::Buffer(&prim_buf),
+                    DescResource::Buffer(&hires_mask),
+                    DescResource::Buffer(&bbox_buf),
+                    DescResource::Buffer(&pgxp_buf),
+                    DescResource::Buffer(&depth_hi),
+                ],
             )?;
-            let ds_vram_ops = vk.alloc_and_update_descriptor_set(
-                &pipe_vram_ops,
-                &[&vram_1x, &vram_hi, &upload_buf, &hires_mask],
+            let ds_raster_hw = if let Some(hp) = hw_pipes.as_ref() {
+                vk.alloc_and_update_descriptor_set_mixed(
+                    hp.desc_layout,
+                    &[
+                        DescResource::Buffer(&vram_1x),
+                        DescResource::Buffer(&hw_meta_buf),
+                        DescResource::Buffer(&hires_mask),
+                        DescResource::StorageImage(&vram_hi_rtt),
+                    ],
+                )?
+            } else {
+                vk::DescriptorSet::null()
+            };
+            let ds_vram_ops = vk.alloc_and_update_descriptor_set_mixed(
+                pipe_vram_ops.desc_layout,
+                &[
+                    DescResource::Buffer(&vram_1x),
+                    DescResource::StorageImage(&vram_hi),
+                    DescResource::Buffer(&upload_buf),
+                    DescResource::Buffer(&hires_mask),
+                ],
             )?;
             Ok(FrameSlot {
                 cmd_buf,
@@ -222,24 +411,91 @@ impl VulkanGpu {
                 bbox_buf,
                 pgxp_buf,
                 pgxp_allocated: false,
+                hw_vert_buf,
+                hw_meta_buf,
                 upload_buf,
                 ds_raster_1x,
                 ds_raster_hi,
+                ds_raster_hw,
                 ds_vram_ops,
                 in_flight: false,
             })
         };
         let frames = [make_slot()?, make_slot()?];
 
-        let ds_downsample = vk.alloc_and_update_descriptor_set(
-            &pipe_downsample,
-            &[&vram_1x, &vram_hi, &hires_mask],
+        let ds_downsample = vk.alloc_and_update_descriptor_set_mixed(
+            pipe_downsample.desc_layout,
+            &[
+                DescResource::Buffer(&vram_1x),
+                DescResource::StorageImage(&vram_hi),
+                DescResource::Buffer(&hires_mask),
+            ],
         )?;
-        let ds_display =
-            vk.alloc_and_update_descriptor_set(&pipe_display, &[&vram_1x, &vram_hi, &display_out])?;
-        let ds_display_to_fxaa =
-            vk.alloc_and_update_descriptor_set(&pipe_display, &[&vram_1x, &vram_hi, &fxaa_tmp])?;
+        let ds_display = vk.alloc_and_update_descriptor_set_mixed(
+            pipe_display.desc_layout,
+            &[
+                DescResource::Buffer(&vram_1x),
+                DescResource::StorageImage(&vram_hi),
+                DescResource::Buffer(&display_out),
+            ],
+        )?;
+        let ds_display_to_fxaa = vk.alloc_and_update_descriptor_set_mixed(
+            pipe_display.desc_layout,
+            &[
+                DescResource::Buffer(&vram_1x),
+                DescResource::StorageImage(&vram_hi),
+                DescResource::Buffer(&fxaa_tmp),
+            ],
+        )?;
         let ds_fxaa = vk.alloc_and_update_descriptor_set(&pipe_fxaa, &[&fxaa_tmp, &display_out])?;
+
+        // Initialize 1x1 dummy images into GENERAL / DEPTH_STENCIL_ATTACHMENT_OPTIMAL once.
+        let _ = vk.submit_sync(None, None, |rec| {
+            rec.transition_image(
+                &vram_hi,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::AccessFlags::empty(),
+                vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+            );
+            rec.transition_image(
+                &vram_hi_rtt,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::AccessFlags::empty(),
+                vk::AccessFlags::SHADER_READ,
+            );
+            if let Some(ds) = ds_img.as_ref() {
+                rec.transition_image(
+                    ds,
+                    vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::TRANSFER_WRITE,
+                );
+                rec.clear_depth_stencil_image(ds, 0.0, 0);
+                rec.transition_image(
+                    ds,
+                    vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                );
+            }
+        });
 
         Ok(Self {
             vk,
@@ -250,13 +506,27 @@ impl VulkanGpu {
             pipe_downsample,
             pipe_display,
             pipe_fxaa,
+            hw_pipes,
+            mask_init_pipe,
+            ds_mask_init,
             vram_1x,
             vram_hi,
+            vram_hi_layout: Cell::new(vk::ImageLayout::GENERAL),
             vram_hi_scale: 1,
             vram_hi_active: false,
+            vram_hi_rtt,
+            vram_hi_rtt_layout: Cell::new(vk::ImageLayout::GENERAL),
+            vram_hi_rtt_scale: 0,
+            ds_img,
+            ds_img_layout: Cell::new(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+            fb_hw,
+            fb_mask_init,
             depth_hi,
             depth_hi_scale: 0,
             hires_mask,
+            hires_mask_cpu: [0; 256],
+            hires_tiles_cpu: TileMask::default(),
+            hires_mask_dirty: Cell::new(false),
             vram_staging,
             display_out,
             fxaa_tmp,
@@ -264,12 +534,16 @@ impl VulkanGpu {
             frames,
             cur_frame: 0,
             prim_cap: INITIAL_PRIM_CAP,
+            hw_vert_cap: INITIAL_HW_VERT_CAP,
             upload_cap_halfs: INITIAL_UPLOAD_HALFS,
             ds_downsample,
             ds_display,
             ds_display_to_fxaa,
             ds_fxaa,
             prim_count: 0,
+            hw_vert_count: 0,
+            hw_meta_count: 0,
+            hw_runs: Vec::with_capacity(256),
             upload_halfs_used: 0,
             ops: Vec::with_capacity(64),
             cur_batch_written: TileMask::default(),
@@ -284,6 +558,12 @@ impl VulkanGpu {
     #[inline]
     pub fn device_info(&self) -> &DeviceInfo {
         &self.vk.info
+    }
+
+    /// Returns `true` when upscaled / TrueColor rendering uses the hardware graphics pipeline.
+    #[inline]
+    fn use_hw_raster(&self) -> bool {
+        self.vram_hi_active && self.hw_pipes.is_some()
     }
 
     /// Returns `true` if this Vulkan device supports zero-copy Unix external-memory sharing.
@@ -320,6 +600,182 @@ impl VulkanGpu {
         }
     }
 
+    fn hires_mask_set_rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
+        let bx0 = (x0.clamp(0, (VRAM_WIDTH - 1) as i32) >> 3) as usize;
+        let bx1 = (x1.clamp(0, (VRAM_WIDTH - 1) as i32) >> 3) as usize;
+        let by0 = (y0.clamp(0, (VRAM_HEIGHT - 1) as i32) >> 3) as usize;
+        let by1 = (y1.clamp(0, (VRAM_HEIGHT - 1) as i32) >> 3) as usize;
+        for by in by0..=by1 {
+            let row = by << 7;
+            for bx in bx0..=bx1 {
+                let bit = row | bx;
+                self.hires_mask_cpu[bit >> 5] |= 1u32 << (bit & 31);
+            }
+        }
+        self.hires_mask_dirty.set(true);
+    }
+
+    fn hires_mask_clear_wrapping(&mut self, x: usize, y: usize, w: usize, h: usize) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        let x0 = x & (VRAM_WIDTH - 1);
+        let y0 = y & (VRAM_HEIGHT - 1);
+        let x_spans: [(usize, usize); 2] = if x0 + w <= VRAM_WIDTH {
+            [(x0, x0 + w - 1), (1, 0)]
+        } else {
+            [(x0, VRAM_WIDTH - 1), (0, (x0 + w - 1) & (VRAM_WIDTH - 1))]
+        };
+        let y_spans: [(usize, usize); 2] = if y0 + h <= VRAM_HEIGHT {
+            [(y0, y0 + h - 1), (1, 0)]
+        } else {
+            [(y0, VRAM_HEIGHT - 1), (0, (y0 + h - 1) & (VRAM_HEIGHT - 1))]
+        };
+        for (ys, ye) in y_spans {
+            if ys > ye {
+                continue;
+            }
+            for (xs, xe) in x_spans {
+                if xs > xe {
+                    continue;
+                }
+                let bx0 = xs >> 3;
+                let bx1 = xe >> 3;
+                let by0 = ys >> 3;
+                let by1 = ye >> 3;
+                for by in by0..=by1 {
+                    let row = by << 7;
+                    for bx in bx0..=bx1 {
+                        let bit = row | bx;
+                        self.hires_mask_cpu[bit >> 5] &= !(1u32 << (bit & 31));
+                    }
+                }
+            }
+        }
+        self.hires_mask_dirty.set(true);
+    }
+
+    fn hires_mask_copy_wrapping(
+        &mut self,
+        sx: usize,
+        sy: usize,
+        dx: usize,
+        dy: usize,
+        w: usize,
+        h: usize,
+    ) {
+        for ry in (0..h).step_by(8) {
+            let sby = ((sy + ry) & (VRAM_HEIGHT - 1)) >> 3;
+            let dby = ((dy + ry) & (VRAM_HEIGHT - 1)) >> 3;
+            for rx in (0..w).step_by(8) {
+                let sbx = ((sx + rx) & (VRAM_WIDTH - 1)) >> 3;
+                let dbx = ((dx + rx) & (VRAM_WIDTH - 1)) >> 3;
+                let sbit = (sby << 7) | sbx;
+                if (self.hires_mask_cpu[sbit >> 5] & (1u32 << (sbit & 31))) != 0 {
+                    let dbit = (dby << 7) | dbx;
+                    self.hires_mask_cpu[dbit >> 5] |= 1u32 << (dbit & 31);
+                }
+            }
+        }
+        self.hires_mask_dirty.set(true);
+    }
+
+    fn ensure_vram_hi_layout(&self, rec: &CmdRecorder<'_>, target: vk::ImageLayout) {
+        let cur = self.vram_hi_layout.get();
+        if cur == target {
+            return;
+        }
+        let (src_stage, src_access) = match cur {
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => (
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::COLOR_ATTACHMENT_READ,
+            ),
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL => {
+                (vk::PipelineStageFlags::TRANSFER, vk::AccessFlags::TRANSFER_READ)
+            }
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL => {
+                (vk::PipelineStageFlags::TRANSFER, vk::AccessFlags::TRANSFER_WRITE)
+            }
+            vk::ImageLayout::GENERAL => (
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+            ),
+            _ => (vk::PipelineStageFlags::TOP_OF_PIPE, vk::AccessFlags::empty()),
+        };
+        let (dst_stage, dst_access) = match target {
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => (
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            ),
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL => {
+                (vk::PipelineStageFlags::TRANSFER, vk::AccessFlags::TRANSFER_READ)
+            }
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL => {
+                (vk::PipelineStageFlags::TRANSFER, vk::AccessFlags::TRANSFER_WRITE)
+            }
+            vk::ImageLayout::GENERAL => (
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+            ),
+            _ => (vk::PipelineStageFlags::ALL_COMMANDS, vk::AccessFlags::empty()),
+        };
+        rec.transition_image(
+            &self.vram_hi,
+            vk::ImageAspectFlags::COLOR,
+            cur,
+            target,
+            src_stage,
+            dst_stage,
+            src_access,
+            dst_access,
+        );
+        self.vram_hi_layout.set(target);
+    }
+
+    fn upload_hires_mask_if_dirty(&self, rec: &CmdRecorder<'_>) {
+        if !self.hires_mask_dirty.get() {
+            return;
+        }
+        let mut bytes = [0u8; 256 * 4];
+        for (chunk, &w) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(self.hires_mask_cpu.iter()) {
+            *chunk = w.to_ne_bytes();
+        }
+        rec.update_buffer(&self.hires_mask, 0, &bytes);
+        rec.full_barrier();
+        self.hires_mask_dirty.set(false);
+    }
+
+    fn clear_hw_depth_buffer(&self, rec: &CmdRecorder<'_>) {
+        if let Some(ds) = self.ds_img.as_ref() {
+            let cur = self.ds_img_layout.get();
+            rec.transition_image(
+                ds,
+                vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+                cur,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                vk::AccessFlags::TRANSFER_WRITE,
+            );
+            rec.clear_depth_stencil_image(ds, 0.0, 0);
+            rec.transition_image(
+                ds,
+                vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            );
+            self.ds_img_layout.set(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        }
+    }
+
     fn ensure_vram_hi(&mut self, scale: u32, need_hi: bool) {
         let scale = match scale {
             4 => 4,
@@ -336,20 +792,108 @@ impl VulkanGpu {
         }
 
         self.vk.wait_idle();
-        let new_bytes = if need_hi {
-            (VRAM_WIDTH * scale as usize * VRAM_HEIGHT * scale as usize * 4) as u64
+        let (w, h) = if need_hi {
+            ((VRAM_WIDTH as u32) * scale, (VRAM_HEIGHT as u32) * scale)
         } else {
-            256
+            (1, 1)
         };
-        let storage_rw = vk::BufferUsageFlags::STORAGE_BUFFER
-            | vk::BufferUsageFlags::TRANSFER_SRC
-            | vk::BufferUsageFlags::TRANSFER_DST;
-        if let Ok(new_buf) = self.vk.create_buffer(new_bytes, storage_rw, BufferMem::DeviceLocal) {
-            let old = core::mem::replace(&mut self.vram_hi, new_buf);
-            self.vk.destroy_buffer(old);
+        let usage = if self.vk.has_graphics() {
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::STORAGE
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST
+        } else {
+            vk::ImageUsageFlags::STORAGE
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST
+        };
+        if let Ok(new_img) = self.vk.create_image_2d(
+            w,
+            h,
+            vk::Format::R8G8B8A8_UNORM,
+            usage,
+            vk::ImageAspectFlags::COLOR,
+        ) {
+            if self.fb_hw != vk::Framebuffer::null() {
+                self.vk.destroy_framebuffer(self.fb_hw);
+                self.fb_hw = vk::Framebuffer::null();
+            }
+            if self.fb_mask_init != vk::Framebuffer::null() {
+                self.vk.destroy_framebuffer(self.fb_mask_init);
+                self.fb_mask_init = vk::Framebuffer::null();
+            }
+            if let Some(old_ds) = self.ds_img.take() {
+                self.vk.destroy_image_2d(old_ds);
+            }
+            let old_img = core::mem::replace(&mut self.vram_hi, new_img);
+            self.vk.destroy_image_2d(old_img);
+            self.vram_hi_layout.set(vk::ImageLayout::UNDEFINED);
             self.vram_hi_scale = scale;
             self.vram_hi_active = need_hi;
+
+            if let (Some(ds_fmt), Some(hp), Some(mp)) = (
+                self.vk.depth_stencil_format(),
+                self.hw_pipes.as_ref(),
+                self.mask_init_pipe.as_ref(),
+            ) && let Ok(ds) = self.vk.create_image_2d(
+                w,
+                h,
+                ds_fmt,
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST,
+                vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+            ) {
+                if let (Ok(fb1), Ok(fb2)) = (
+                    self.vk.create_framebuffer(hp.render_pass, &[self.vram_hi.view, ds.view], w, h),
+                    self.vk.create_framebuffer(mp.render_pass, &[ds.view], w, h),
+                ) {
+                    self.fb_hw = fb1;
+                    self.fb_mask_init = fb2;
+                    self.ds_img = Some(ds);
+                    self.ds_img_layout.set(vk::ImageLayout::UNDEFINED);
+                } else {
+                    self.vk.destroy_image_2d(ds);
+                }
+            }
+
+            // Reset RTT snapshot image back to 1x1 if scale changed (will reallocate lazily if needed).
+            if self.vram_hi_rtt_scale != 0
+                && let Ok(tiny) = self.vk.create_image_2d(
+                    1,
+                    1,
+                    vk::Format::R8G8B8A8_UNORM,
+                    vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST,
+                    vk::ImageAspectFlags::COLOR,
+                )
+            {
+                let old_rtt = core::mem::replace(&mut self.vram_hi_rtt, tiny);
+                self.vk.destroy_image_2d(old_rtt);
+                self.vram_hi_rtt_scale = 0;
+                self.vram_hi_rtt_layout.set(vk::ImageLayout::UNDEFINED);
+            }
+
             self.rebind_vram_hi_sets();
+            self.hires_mask_cpu = [0; 256];
+            self.hires_tiles_cpu.clear();
+            self.hires_mask_dirty.set(false);
+
+            let _ = self.vk.submit_sync(None, None, |rec| {
+                self.ensure_vram_hi_layout(rec, vk::ImageLayout::GENERAL);
+                if self.vram_hi_rtt_layout.get() == vk::ImageLayout::UNDEFINED {
+                    rec.transition_image(
+                        &self.vram_hi_rtt,
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::GENERAL,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::AccessFlags::empty(),
+                        vk::AccessFlags::SHADER_READ,
+                    );
+                    self.vram_hi_rtt_layout.set(vk::ImageLayout::GENERAL);
+                }
+                self.clear_hw_depth_buffer(rec);
+            });
+
             if need_hi {
                 self.replicate_1x_to_hi();
             }
@@ -357,7 +901,35 @@ impl VulkanGpu {
         }
     }
 
+    fn ensure_vram_hi_rtt(&mut self) {
+        if !self.vram_hi_active || self.vram_hi_rtt_scale == self.vram_hi_scale {
+            return;
+        }
+        self.flush_queued_ops_sync();
+        self.wait_all_in_flight();
+        self.vk.wait_idle();
+        let w = (VRAM_WIDTH as u32) * self.vram_hi_scale;
+        let h = (VRAM_HEIGHT as u32) * self.vram_hi_scale;
+        if let Ok(new_rtt) = self.vk.create_image_2d(
+            w,
+            h,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST,
+            vk::ImageAspectFlags::COLOR,
+        ) {
+            let old = core::mem::replace(&mut self.vram_hi_rtt, new_rtt);
+            self.vk.destroy_image_2d(old);
+            self.vram_hi_rtt_scale = self.vram_hi_scale;
+            self.vram_hi_rtt_layout.set(vk::ImageLayout::UNDEFINED);
+            self.rebind_vram_hi_sets();
+        }
+    }
+
     fn ensure_depth_hi_buffer(&mut self) {
+        // Compute-only fallback depth buffer (unused when hardware depth attachment is active).
+        if self.hw_pipes.is_some() {
+            return;
+        }
         let target_scale = if self.config.pgxp_depth_buffer && self.vram_hi_scale > 1 {
             self.vram_hi_scale
         } else {
@@ -403,16 +975,16 @@ impl VulkanGpu {
             let old = core::mem::replace(&mut slot.pgxp_buf, new_buf);
             self.vk.destroy_buffer(old);
             slot.pgxp_allocated = true;
-            self.vk.update_descriptor_set(
+            self.vk.update_descriptor_set_mixed(
                 slot.ds_raster_hi,
                 &[
-                    &self.vram_1x,
-                    &self.vram_hi,
-                    &slot.prim_buf,
-                    &self.hires_mask,
-                    &slot.bbox_buf,
-                    &slot.pgxp_buf,
-                    &self.depth_hi,
+                    DescResource::Buffer(&self.vram_1x),
+                    DescResource::StorageImage(&self.vram_hi),
+                    DescResource::Buffer(&slot.prim_buf),
+                    DescResource::Buffer(&self.hires_mask),
+                    DescResource::Buffer(&slot.bbox_buf),
+                    DescResource::Buffer(&slot.pgxp_buf),
+                    DescResource::Buffer(&self.depth_hi),
                 ],
             );
         }
@@ -420,34 +992,68 @@ impl VulkanGpu {
 
     fn rebind_vram_hi_sets(&self) {
         for slot in &self.frames {
-            self.vk.update_descriptor_set(
+            self.vk.update_descriptor_set_mixed(
                 slot.ds_raster_hi,
                 &[
-                    &self.vram_1x,
-                    &self.vram_hi,
-                    &slot.prim_buf,
-                    &self.hires_mask,
-                    &slot.bbox_buf,
-                    &slot.pgxp_buf,
-                    &self.depth_hi,
+                    DescResource::Buffer(&self.vram_1x),
+                    DescResource::StorageImage(&self.vram_hi),
+                    DescResource::Buffer(&slot.prim_buf),
+                    DescResource::Buffer(&self.hires_mask),
+                    DescResource::Buffer(&slot.bbox_buf),
+                    DescResource::Buffer(&slot.pgxp_buf),
+                    DescResource::Buffer(&self.depth_hi),
                 ],
             );
-            self.vk.update_descriptor_set(
+            if slot.ds_raster_hw != vk::DescriptorSet::null() {
+                self.vk.update_descriptor_set_mixed(
+                    slot.ds_raster_hw,
+                    &[
+                        DescResource::Buffer(&self.vram_1x),
+                        DescResource::Buffer(&slot.hw_meta_buf),
+                        DescResource::Buffer(&self.hires_mask),
+                        DescResource::StorageImage(&self.vram_hi_rtt),
+                    ],
+                );
+            }
+            self.vk.update_descriptor_set_mixed(
                 slot.ds_vram_ops,
-                &[&self.vram_1x, &self.vram_hi, &slot.upload_buf, &self.hires_mask],
+                &[
+                    DescResource::Buffer(&self.vram_1x),
+                    DescResource::StorageImage(&self.vram_hi),
+                    DescResource::Buffer(&slot.upload_buf),
+                    DescResource::Buffer(&self.hires_mask),
+                ],
             );
         }
-        self.vk.update_descriptor_set(
+        if self.ds_mask_init != vk::DescriptorSet::null() {
+            self.vk.update_descriptor_set_mixed(
+                self.ds_mask_init,
+                &[DescResource::StorageImage(&self.vram_hi)],
+            );
+        }
+        self.vk.update_descriptor_set_mixed(
             self.ds_downsample,
-            &[&self.vram_1x, &self.vram_hi, &self.hires_mask],
+            &[
+                DescResource::Buffer(&self.vram_1x),
+                DescResource::StorageImage(&self.vram_hi),
+                DescResource::Buffer(&self.hires_mask),
+            ],
         );
-        self.vk.update_descriptor_set(
+        self.vk.update_descriptor_set_mixed(
             self.ds_display,
-            &[&self.vram_1x, &self.vram_hi, &self.display_out],
+            &[
+                DescResource::Buffer(&self.vram_1x),
+                DescResource::StorageImage(&self.vram_hi),
+                DescResource::Buffer(&self.display_out),
+            ],
         );
-        self.vk.update_descriptor_set(
+        self.vk.update_descriptor_set_mixed(
             self.ds_display_to_fxaa,
-            &[&self.vram_1x, &self.vram_hi, &self.fxaa_tmp],
+            &[
+                DescResource::Buffer(&self.vram_1x),
+                DescResource::StorageImage(&self.vram_hi),
+                DescResource::Buffer(&self.fxaa_tmp),
+            ],
         );
         #[cfg(unix)]
         self.shared.rebind_sources(&self.vk, &self.vram_1x, &self.vram_hi, &self.fxaa_tmp);
@@ -472,13 +1078,21 @@ impl VulkanGpu {
             self.vk.destroy_buffer(old_out);
             self.vk.destroy_buffer(old_fxaa);
             self.display_cap_bytes = alloc;
-            self.vk.update_descriptor_set(
+            self.vk.update_descriptor_set_mixed(
                 self.ds_display,
-                &[&self.vram_1x, &self.vram_hi, &self.display_out],
+                &[
+                    DescResource::Buffer(&self.vram_1x),
+                    DescResource::StorageImage(&self.vram_hi),
+                    DescResource::Buffer(&self.display_out),
+                ],
             );
-            self.vk.update_descriptor_set(
+            self.vk.update_descriptor_set_mixed(
                 self.ds_display_to_fxaa,
-                &[&self.vram_1x, &self.vram_hi, &self.fxaa_tmp],
+                &[
+                    DescResource::Buffer(&self.vram_1x),
+                    DescResource::StorageImage(&self.vram_hi),
+                    DescResource::Buffer(&self.fxaa_tmp),
+                ],
             );
             self.vk.update_descriptor_set(self.ds_fxaa, &[&self.fxaa_tmp, &self.display_out]);
             #[cfg(unix)]
@@ -491,6 +1105,7 @@ impl VulkanGpu {
         let ds_ops = self.frames[self.cur_frame].ds_vram_ops;
         let push = [3u32, 0, 0, 0, 0, 0, 0, 4u32, scale, 0];
         let _ = self.vk.submit_sync(None, None, |rec| {
+            self.ensure_vram_hi_layout(rec, vk::ImageLayout::GENERAL);
             rec.dispatch(
                 &self.pipe_vram_ops,
                 ds_ops,
@@ -508,6 +1123,10 @@ impl VulkanGpu {
         }
         let push = [self.vram_hi_scale];
         let _ = self.vk.submit_sync(None, None, |rec| {
+            if self.hw_pipes.is_some() {
+                self.upload_hires_mask_if_dirty(rec);
+            }
+            self.ensure_vram_hi_layout(rec, vk::ImageLayout::GENERAL);
             rec.dispatch(
                 &self.pipe_downsample,
                 self.ds_downsample,
@@ -526,7 +1145,25 @@ impl VulkanGpu {
         self.cur_batch_read.clear();
     }
 
-    fn record_queued_ops(&self, rec: &CmdRecorder<'_>, slot: &FrameSlot) {
+    /// Pre-compile any lazy hardware graphics pipeline keys referenced by `self.hw_runs`.
+    fn prepare_hw_pipelines(&mut self) -> Vec<vk::Pipeline> {
+        let Some(hp) = self.hw_pipes.as_mut() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(self.hw_runs.len());
+        for run in &self.hw_runs {
+            let p = self.vk.get_or_create_hw_pipeline(hp, run.key).unwrap_or(vk::Pipeline::null());
+            out.push(p);
+        }
+        out
+    }
+
+    fn record_queued_ops(
+        &self,
+        rec: &CmdRecorder<'_>,
+        slot: &FrameSlot,
+        hw_run_pipes: &[vk::Pipeline],
+    ) {
         let scale = self.vram_hi_scale;
         let use_hi = self.vram_hi_active;
         let hi_flag = u32::from(use_hi) << 2;
@@ -534,13 +1171,145 @@ impl VulkanGpu {
         let anisotropy = self.config.anisotropy.clamp(1, 16);
         let color_mode = self.config.color_precision as u32;
         let no_dither = u32::from(self.config.color_precision == ColorPrecision::NoDither15Bit);
+        let hi_w = (VRAM_WIDTH as u32) * scale;
+        let hi_h = (VRAM_HEIGHT as u32) * scale;
+
+        let mut rp_open = false;
+        let mut stencil_synced = false;
+        let mut bound_pipe = vk::Pipeline::null();
+        let mut cur_stp_filter = u32::MAX;
+        let mut cur_scissor = [-1i32; 4];
 
         for (i, op) in self.ops.iter().enumerate() {
-            if i > 0 {
-                rec.compute_barrier();
-            }
             match *op {
+                QueuedOp::HwDrawBatch { run_start, run_count, needs_rtt_copy } => {
+                    let Some(hp) = self.hw_pipes.as_ref() else {
+                        continue;
+                    };
+                    if needs_rtt_copy {
+                        if rp_open {
+                            rec.end_render_pass();
+                            rp_open = false;
+                            bound_pipe = vk::Pipeline::null();
+                            cur_stp_filter = u32::MAX;
+                            cur_scissor = [-1; 4];
+                        }
+                        self.upload_hires_mask_if_dirty(rec);
+                        self.ensure_vram_hi_layout(rec, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+                        let rtt_old = self.vram_hi_rtt_layout.get();
+                        rec.transition_image(
+                            &self.vram_hi_rtt,
+                            vk::ImageAspectFlags::COLOR,
+                            rtt_old,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::PipelineStageFlags::FRAGMENT_SHADER
+                                | vk::PipelineStageFlags::TOP_OF_PIPE,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::AccessFlags::SHADER_READ,
+                            vk::AccessFlags::TRANSFER_WRITE,
+                        );
+                        rec.copy_image_2d(&self.vram_hi, &self.vram_hi_rtt);
+                        rec.transition_image(
+                            &self.vram_hi_rtt,
+                            vk::ImageAspectFlags::COLOR,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::ImageLayout::GENERAL,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::FRAGMENT_SHADER,
+                            vk::AccessFlags::TRANSFER_WRITE,
+                            vk::AccessFlags::SHADER_READ,
+                        );
+                        self.vram_hi_rtt_layout.set(vk::ImageLayout::GENERAL);
+                    }
+
+                    for idx in run_start..run_start + run_count {
+                        let run = self.hw_runs[idx];
+                        let pipe = hw_run_pipes[idx];
+                        if pipe == vk::Pipeline::null() {
+                            continue;
+                        }
+                        if run.check_mask && !stencil_synced {
+                            if rp_open {
+                                rec.end_render_pass();
+                                rp_open = false;
+                                bound_pipe = vk::Pipeline::null();
+                                cur_stp_filter = u32::MAX;
+                                cur_scissor = [-1; 4];
+                            }
+                            if let Some(mp) = self.mask_init_pipe.as_ref() {
+                                self.ensure_vram_hi_layout(rec, vk::ImageLayout::GENERAL);
+                                let clear = [vk::ClearValue {
+                                    depth_stencil: vk::ClearDepthStencilValue {
+                                        depth: 0.0,
+                                        stencil: 0,
+                                    },
+                                }];
+                                rec.begin_render_pass(
+                                    mp.render_pass,
+                                    self.fb_mask_init,
+                                    hi_w,
+                                    hi_h,
+                                    &clear,
+                                );
+                                rec.bind_graphics(mp.pipeline, mp.layout, self.ds_mask_init, &[]);
+                                rec.set_viewport_scissor(hi_w, hi_h, 0, 0, hi_w, hi_h);
+                                rec.draw(3, 0);
+                                rec.end_render_pass();
+                                stencil_synced = true;
+                            }
+                        }
+
+                        if !rp_open {
+                            self.ensure_vram_hi_layout(
+                                rec,
+                                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            );
+                            rec.begin_render_pass(hp.render_pass, self.fb_hw, hi_w, hi_h, &[]);
+                            rec.bind_vertex_buffer(&slot.hw_vert_buf);
+                            rec.set_viewport_scissor(hi_w, hi_h, 0, 0, hi_w, hi_h);
+                            cur_scissor = [0, 0, (VRAM_WIDTH - 1) as i32, (VRAM_HEIGHT - 1) as i32];
+                            bound_pipe = vk::Pipeline::null();
+                            cur_stp_filter = u32::MAX;
+                            rp_open = true;
+                        }
+
+                        if pipe != bound_pipe {
+                            let push = [scale, filter_mode, anisotropy, color_mode, run.stp_filter];
+                            rec.bind_graphics(pipe, hp.layout, slot.ds_raster_hw, &push);
+                            bound_pipe = pipe;
+                            cur_stp_filter = run.stp_filter;
+                        } else if run.stp_filter != cur_stp_filter {
+                            let push = [scale, filter_mode, anisotropy, color_mode, run.stp_filter];
+                            rec.push_fragment_constants(hp.layout, &push);
+                            cur_stp_filter = run.stp_filter;
+                        }
+
+                        if run.scissor_1x != cur_scissor {
+                            let s = scale as i32;
+                            let sc_x = run.scissor_1x[0] * s;
+                            let sc_y = run.scissor_1x[1] * s;
+                            let sc_w =
+                                ((run.scissor_1x[2] - run.scissor_1x[0] + 1) * s).max(1) as u32;
+                            let sc_h =
+                                ((run.scissor_1x[3] - run.scissor_1x[1] + 1) * s).max(1) as u32;
+                            rec.set_scissor(sc_x, sc_y, sc_w, sc_h);
+                            cur_scissor = run.scissor_1x;
+                        }
+
+                        rec.draw(run.vertex_count, run.first_vertex);
+                        if run.invalidates_stencil {
+                            stencil_synced = false;
+                        }
+                    }
+                }
                 QueuedOp::DrawBatch { offset, count, min_x, min_y, max_x, max_y } => {
+                    if rp_open {
+                        rec.end_render_pass();
+                        rp_open = false;
+                    }
+                    if i > 0 {
+                        rec.full_barrier();
+                    }
                     if !use_hi {
                         let tx0 = min_x >> 4;
                         let ty0 = min_y >> 4;
@@ -551,6 +1320,7 @@ impl VulkanGpu {
                         let push = [offset, count, tx0 as u32, ty0 as u32, no_dither];
                         rec.dispatch(&self.pipe_raster_1x, slot.ds_raster_1x, &push, gx, gy, 1);
                     } else {
+                        self.ensure_vram_hi_layout(rec, vk::ImageLayout::GENERAL);
                         let s = scale as i32;
                         let tx0 = (min_x * s) >> 4;
                         let ty0 = (min_y * s) >> 4;
@@ -574,8 +1344,22 @@ impl VulkanGpu {
                         ];
                         rec.dispatch(&self.pipe_raster_hi, slot.ds_raster_hi, &push, gx, gy, 1);
                     }
+                    stencil_synced = false;
                 }
                 QueuedOp::CpuUpload { dst_x, dst_y, w, h, flags, half_offset } => {
+                    if rp_open {
+                        rec.end_render_pass();
+                        rp_open = false;
+                        bound_pipe = vk::Pipeline::null();
+                        cur_stp_filter = u32::MAX;
+                        cur_scissor = [-1; 4];
+                    }
+                    if use_hi {
+                        self.ensure_vram_hi_layout(rec, vk::ImageLayout::GENERAL);
+                    }
+                    if i > 0 {
+                        rec.full_barrier();
+                    }
                     let push = [
                         0u32,
                         0,
@@ -596,8 +1380,23 @@ impl VulkanGpu {
                         u32::from(h).div_ceil(16),
                         1,
                     );
+                    rec.full_barrier();
+                    stencil_synced = false;
                 }
                 QueuedOp::VramCopy { src_x, src_y, dst_x, dst_y, w, h, flags, serial } => {
+                    if rp_open {
+                        rec.end_render_pass();
+                        rp_open = false;
+                        bound_pipe = vk::Pipeline::null();
+                        cur_stp_filter = u32::MAX;
+                        cur_scissor = [-1; 4];
+                    }
+                    if use_hi {
+                        self.ensure_vram_hi_layout(rec, vk::ImageLayout::GENERAL);
+                    }
+                    if i > 0 {
+                        rec.full_barrier();
+                    }
                     let op_code = if serial { 2u32 } else { 1u32 };
                     let push = [
                         op_code,
@@ -617,18 +1416,33 @@ impl VulkanGpu {
                         (u32::from(w).div_ceil(16), u32::from(h).div_ceil(16))
                     };
                     rec.dispatch(&self.pipe_vram_ops, slot.ds_vram_ops, &push, gx, gy, 1);
+                    rec.full_barrier();
+                    stencil_synced = false;
                 }
             }
+        }
+        if rp_open {
+            rec.end_render_pass();
         }
     }
 
     #[inline]
     fn clear_queued_ops(&mut self) {
         self.prim_count = 0;
+        self.hw_vert_count = 0;
+        self.hw_meta_count = 0;
+        self.hw_runs.clear();
         self.upload_halfs_used = 0;
         self.ops.clear();
         self.cur_batch_written.clear();
         self.cur_batch_read.clear();
+    }
+
+    #[inline]
+    fn ops_have_draws(&self) -> bool {
+        self.ops
+            .iter()
+            .any(|op| matches!(op, QueuedOp::DrawBatch { .. } | QueuedOp::HwDrawBatch { .. }))
     }
 
     /// Submit queued ops on the active frame slot asynchronously (when mid-frame staging fills up),
@@ -638,14 +1452,15 @@ impl VulkanGpu {
             return;
         }
         self.ensure_cur_slot_ready();
+        let hw_pipes = self.prepare_hw_pipelines();
+        let had_draws = self.ops_have_draws();
         let slot_idx = self.cur_frame;
         let slot = &self.frames[slot_idx];
         let _ = self.vk.submit_on(slot.cmd_buf, slot.fence, None, None, false, |rec| {
-            self.record_queued_ops(rec, slot);
+            self.record_queued_ops(rec, slot, &hw_pipes);
         });
         self.frames[slot_idx].in_flight = true;
-        if self.vram_hi_active && self.ops.iter().any(|op| matches!(op, QueuedOp::DrawBatch { .. }))
-        {
+        if self.vram_hi_active && had_draws {
             self.hires_dirty = true;
         }
         self.clear_queued_ops();
@@ -657,14 +1472,15 @@ impl VulkanGpu {
             return;
         }
         self.ensure_cur_slot_ready();
+        let hw_pipes = self.prepare_hw_pipelines();
+        let had_draws = self.ops_have_draws();
         let slot_idx = self.cur_frame;
         let slot = &self.frames[slot_idx];
         let _ = self.vk.submit_on(slot.cmd_buf, slot.fence, None, None, true, |rec| {
-            self.record_queued_ops(rec, slot);
+            self.record_queued_ops(rec, slot, &hw_pipes);
         });
         self.frames[slot_idx].in_flight = false;
-        if self.vram_hi_active && self.ops.iter().any(|op| matches!(op, QueuedOp::DrawBatch { .. }))
-        {
+        if self.vram_hi_active && had_draws {
             self.hires_dirty = true;
         }
         self.clear_queued_ops();
@@ -689,6 +1505,9 @@ impl VulkanGpu {
         fxaa_set: vk::DescriptorSet,
         use_fxaa: bool,
     ) {
+        if self.vram_hi_active {
+            self.ensure_vram_hi_layout(rec, vk::ImageLayout::GENERAL);
+        }
         let scale = self.vram_hi_scale;
         let (out_w, out_h, downsample) = self.display_dimensions(info);
         let flags = u32::from(info.disabled)
@@ -741,10 +1560,11 @@ impl VulkanGpu {
         )?;
 
         self.ensure_cur_slot_ready();
+        let hw_pipes = self.prepare_hw_pipelines();
         let slot_idx = self.cur_frame;
         let prev_in_flight = self.frames[(slot_idx + 1) % FRAMES_IN_FLIGHT].in_flight;
         let has_ops = !self.ops.is_empty();
-        let had_draws = self.ops.iter().any(|op| matches!(op, QueuedOp::DrawBatch { .. }));
+        let had_draws = self.ops_have_draws();
         let use_fxaa = self.config.fxaa && !info.disabled;
         let (
             ring_id,
@@ -761,18 +1581,22 @@ impl VulkanGpu {
         // Non-blocking submit (`wait_sync = false`): GPU executes while CPU starts the next frame.
         self.vk.submit_on(slot.cmd_buf, slot.fence, wait_sem, Some(signal_sem), false, |rec| {
             if prev_in_flight {
-                rec.compute_barrier();
+                rec.full_barrier();
             }
             if has_ops {
-                self.record_queued_ops(rec, slot);
-                rec.compute_barrier();
+                self.record_queued_ops(rec, slot, &hw_pipes);
+                rec.full_barrier();
             }
             if needs_acquire {
                 rec.acquire_from_external(ring_handle, ring_size);
             }
             self.record_display_pass(rec, info, display_set, fxaa_set, use_fxaa);
-            if self.depth_hi_scale > 1 && had_draws {
-                rec.fill_buffer(&self.depth_hi, 0, self.depth_hi.size, DEPTH_CLEAR_BITS);
+            if had_draws {
+                if self.config.pgxp_depth_buffer && self.use_hw_raster() {
+                    self.clear_hw_depth_buffer(rec);
+                } else if self.depth_hi_scale > 1 {
+                    rec.fill_buffer(&self.depth_hi, 0, self.depth_hi.size, DEPTH_CLEAR_BITS);
+                }
             }
             rec.release_to_external(ring_handle, ring_size);
         })?;
@@ -788,6 +1612,196 @@ impl VulkanGpu {
             new_buffers,
             frame: SharedFrame { id: ring_id, size: (out_w, out_h), offset: 0, stride: out_w * 4 },
         })
+    }
+
+    fn push_hw_cmd(&mut self, cmd: GpuDrawCmd) {
+        if (self.hw_vert_count as usize) + 24 > self.hw_vert_cap
+            || (self.hw_meta_count as usize) + 1 > self.prim_cap
+        {
+            self.flush_queued_ops_async();
+        }
+        self.ensure_cur_slot_ready();
+
+        let first_vert = self.hw_vert_count;
+        let meta_idx = self.hw_meta_count;
+        let vert_off = (first_vert as usize) * HW_VERTEX_BYTES;
+        let meta_off = (meta_idx as usize) * HW_META_BYTES;
+        let scale = self.vram_hi_scale;
+        let pgxp_persp = self.config.pgxp_perspective;
+        let pgxp_depth = self.config.pgxp_depth_buffer;
+
+        let slot = &mut self.frames[self.cur_frame];
+        let verts_mapped = slot.hw_vert_buf.mapped_mut();
+        let metas_mapped = slot.hw_meta_buf.mapped_mut();
+        let Some(meta) = pack_hw_draw_cmd_into(
+            &cmd,
+            &mut verts_mapped[vert_off..],
+            &mut metas_mapped[meta_off..],
+            meta_idx,
+            scale,
+            pgxp_persp,
+            pgxp_depth,
+        ) else {
+            return;
+        };
+
+        let needs_rtt = meta.is_15bpp_tex && self.hires_tiles_cpu.intersects(meta.src_tiles);
+        if needs_rtt {
+            self.ensure_vram_hi_rtt();
+        }
+
+        // Re-check after potential RTT resize flush: if `ensure_vram_hi_rtt` flushed, re-pack at 0.
+        let (first_vert, meta_idx) = if self.hw_vert_count != first_vert {
+            self.ensure_cur_slot_ready();
+            let fv = self.hw_vert_count;
+            let mi = self.hw_meta_count;
+            let slot2 = &mut self.frames[self.cur_frame];
+            let _ = pack_hw_draw_cmd_into(
+                &cmd,
+                &mut slot2.hw_vert_buf.mapped_mut()[(fv as usize) * HW_VERTEX_BYTES..],
+                &mut slot2.hw_meta_buf.mapped_mut()[(mi as usize) * HW_META_BYTES..],
+                mi,
+                scale,
+                pgxp_persp,
+                pgxp_depth,
+            );
+            (fv, mi)
+        } else {
+            (first_vert, meta_idx)
+        };
+
+        self.hw_vert_count = first_vert + meta.vertex_count;
+        self.hw_meta_count = meta_idx + meta.meta_count;
+        self.hires_mask_set_rect(meta.min_x, meta.min_y, meta.max_x, meta.max_y);
+        self.hires_tiles_cpu.union_with(meta.dst_tiles);
+
+        let depth_opaque = if meta.is_quick_fill && pgxp_depth {
+            3u8
+        } else if pgxp_depth && meta.is_pgxp_depth {
+            1u8
+        } else {
+            0u8
+        };
+        let depth_trans = if pgxp_depth && meta.is_pgxp_depth { 2u8 } else { 0u8 };
+
+        let mut runs_buf: [HwDrawRun; 2] = [HwDrawRun {
+            first_vertex: first_vert,
+            vertex_count: meta.vertex_count,
+            scissor_1x: meta.scissor_1x,
+            key: HwPipelineKey { blend: 0, depth: 0, stencil: 0 },
+            stp_filter: 0,
+            check_mask: meta.check_mask,
+            invalidates_stencil: false,
+        }; 2];
+        let run_cnt: usize = if meta.textured && meta.semi_trans {
+            // Textured semi-transparent: pass 1 draws opaque STP==0 texels, pass 2 blends STP==1.
+            let st1 = if meta.check_mask { if meta.set_mask { 2 } else { 1 } } else { 0 };
+            let st2 = if meta.check_mask { 2 } else { 0 };
+            runs_buf[0] = HwDrawRun {
+                first_vertex: first_vert,
+                vertex_count: meta.vertex_count,
+                scissor_1x: meta.scissor_1x,
+                key: HwPipelineKey { blend: 0, depth: depth_opaque, stencil: st1 },
+                stp_filter: 1,
+                check_mask: meta.check_mask,
+                invalidates_stencil: !meta.check_mask,
+            };
+            runs_buf[1] = HwDrawRun {
+                first_vertex: first_vert,
+                vertex_count: meta.vertex_count,
+                scissor_1x: meta.scissor_1x,
+                key: HwPipelineKey { blend: meta.blend_mode + 1, depth: depth_trans, stencil: st2 },
+                stp_filter: 2,
+                check_mask: meta.check_mask,
+                invalidates_stencil: !meta.check_mask,
+            };
+            2
+        } else if meta.textured && meta.check_mask && !meta.set_mask {
+            // Textured opaque with check_mask and !set_mask: split STP==0 (KEEP) vs STP==1 (INC)
+            // so hardware stencil stays exact across consecutive check_mask draws.
+            runs_buf[0] = HwDrawRun {
+                first_vertex: first_vert,
+                vertex_count: meta.vertex_count,
+                scissor_1x: meta.scissor_1x,
+                key: HwPipelineKey { blend: 0, depth: depth_opaque, stencil: 1 },
+                stp_filter: 1,
+                check_mask: true,
+                invalidates_stencil: false,
+            };
+            runs_buf[1] = HwDrawRun {
+                first_vertex: first_vert,
+                vertex_count: meta.vertex_count,
+                scissor_1x: meta.scissor_1x,
+                key: HwPipelineKey { blend: 0, depth: depth_opaque, stencil: 2 },
+                stp_filter: 2,
+                check_mask: true,
+                invalidates_stencil: false,
+            };
+            2
+        } else {
+            let blend = if meta.semi_trans { meta.blend_mode + 1 } else { 0 };
+            let depth = if meta.semi_trans { depth_trans } else { depth_opaque };
+            let stencil = if meta.check_mask { if meta.set_mask { 2 } else { 1 } } else { 0 };
+            runs_buf[0] = HwDrawRun {
+                first_vertex: first_vert,
+                vertex_count: meta.vertex_count,
+                scissor_1x: meta.scissor_1x,
+                key: HwPipelineKey { blend, depth, stencil },
+                stp_filter: 0,
+                check_mask: meta.check_mask,
+                invalidates_stencil: !meta.check_mask,
+            };
+            1
+        };
+
+        if needs_rtt {
+            let run_start = self.hw_runs.len();
+            self.hw_runs.extend_from_slice(&runs_buf[..run_cnt]);
+            self.ops.push(QueuedOp::HwDrawBatch {
+                run_start,
+                run_count: run_cnt,
+                needs_rtt_copy: true,
+            });
+            return;
+        }
+
+        // Coalesce consecutive single-pass runs sharing identical pipeline state + scissor into
+        // one big `vkCmdDraw`!
+        if run_cnt == 1
+            && let Some(QueuedOp::HwDrawBatch { run_start, run_count, .. }) = self.ops.last_mut()
+            && *run_count > 0
+        {
+            let last_idx = *run_start + *run_count - 1;
+            let last = &mut self.hw_runs[last_idx];
+            let r = runs_buf[0];
+            if last.key == r.key
+                && last.scissor_1x == r.scissor_1x
+                && last.stp_filter == 0
+                && r.stp_filter == 0
+                && last.check_mask == r.check_mask
+                && last.first_vertex + last.vertex_count == r.first_vertex
+            {
+                last.vertex_count += r.vertex_count;
+                last.invalidates_stencil |= r.invalidates_stencil;
+                return;
+            }
+            self.hw_runs.push(r);
+            *run_count += 1;
+            return;
+        }
+
+        if let Some(QueuedOp::HwDrawBatch { run_count, .. }) = self.ops.last_mut() {
+            self.hw_runs.extend_from_slice(&runs_buf[..run_cnt]);
+            *run_count += run_cnt;
+        } else {
+            let run_start = self.hw_runs.len();
+            self.hw_runs.extend_from_slice(&runs_buf[..run_cnt]);
+            self.ops.push(QueuedOp::HwDrawBatch {
+                run_start,
+                run_count: run_cnt,
+                needs_rtt_copy: false,
+            });
+        }
     }
 }
 
@@ -805,6 +1819,31 @@ impl GpuBackend for VulkanGpu {
         } = cmd
         {
             self.break_draw_batch();
+            if self.use_hw_raster() {
+                self.hires_mask_copy_wrapping(
+                    usize::from(src_x),
+                    usize::from(src_y),
+                    usize::from(dst_x),
+                    usize::from(dst_y),
+                    usize::from(w),
+                    usize::from(h),
+                );
+                let mut src_t = TileMask::default();
+                src_t.set_wrapping_rect(
+                    usize::from(src_x),
+                    usize::from(src_y),
+                    usize::from(w),
+                    usize::from(h),
+                );
+                if self.hires_tiles_cpu.intersects(src_t) {
+                    self.hires_tiles_cpu.set_wrapping_rect(
+                        usize::from(dst_x),
+                        usize::from(dst_y),
+                        usize::from(w),
+                        usize::from(h),
+                    );
+                }
+            }
             let serial = vram_rects_overlap(
                 usize::from(src_x),
                 usize::from(src_y),
@@ -815,6 +1854,11 @@ impl GpuBackend for VulkanGpu {
             );
             let flags = u32::from(set_mask_bit) | (u32::from(check_mask_bit) << 1);
             self.ops.push(QueuedOp::VramCopy { src_x, src_y, dst_x, dst_y, w, h, flags, serial });
+            return;
+        }
+
+        if self.use_hw_raster() {
+            self.push_hw_cmd(cmd);
             return;
         }
 
@@ -916,6 +1960,14 @@ impl GpuBackend for VulkanGpu {
         }
         self.ensure_cur_slot_ready();
         self.break_draw_batch();
+        if self.use_hw_raster() {
+            self.hires_mask_clear_wrapping(
+                usize::from(dst_x),
+                usize::from(dst_y),
+                usize::from(w),
+                usize::from(h),
+            );
+        }
 
         let half_offset = self.upload_halfs_used as u32;
         let byte_off = self.upload_halfs_used * 2;
@@ -938,10 +1990,14 @@ impl GpuBackend for VulkanGpu {
         let scale = self.vram_hi_scale;
         let use_hi = self.vram_hi_active;
         let ds_ops = self.frames[self.cur_frame].ds_vram_ops;
+        self.hires_mask_cpu = [0; 256];
+        self.hires_tiles_cpu.clear();
+        self.hires_mask_dirty.set(false);
         let _ = self.vk.submit_sync(None, None, |rec| {
             rec.copy_buffer(&self.vram_staging, 0, &self.vram_1x, 0, VRAM_1X_BYTES);
             if use_hi {
-                rec.compute_barrier();
+                rec.full_barrier();
+                self.ensure_vram_hi_layout(rec, vk::ImageLayout::GENERAL);
                 let push = [3u32, 0, 0, 0, 0, 0, 0, 4u32, scale, 0];
                 rec.dispatch(
                     &self.pipe_vram_ops,
@@ -952,7 +2008,9 @@ impl GpuBackend for VulkanGpu {
                     1,
                 );
             }
-            if self.depth_hi_scale > 1 {
+            if self.use_hw_raster() {
+                self.clear_hw_depth_buffer(rec);
+            } else if self.depth_hi_scale > 1 {
                 rec.fill_buffer(&self.depth_hi, 0, self.depth_hi.size, DEPTH_CLEAR_BITS);
             }
         });
@@ -990,6 +2048,7 @@ impl GpuBackend for VulkanGpu {
         if config.color_precision != self.config.color_precision {
             self.flush_queued_ops_sync();
         }
+        let depth_toggled_on = config.pgxp_depth_buffer && !self.config.pgxp_depth_buffer;
         self.config = RenderConfig {
             scale: clamped_scale,
             filter: config.filter,
@@ -1003,6 +2062,13 @@ impl GpuBackend for VulkanGpu {
         let need_hi = clamped_scale > 1 || config.color_precision == ColorPrecision::TrueColor24Bit;
         self.ensure_vram_hi(clamped_scale, need_hi);
         self.ensure_depth_hi_buffer();
+        if depth_toggled_on && self.use_hw_raster() {
+            self.flush_queued_ops_sync();
+            self.wait_all_in_flight();
+            let _ = self.vk.submit_sync(None, None, |rec| {
+                self.clear_hw_depth_buffer(rec);
+            });
+        }
     }
 
     fn config(&self) -> RenderConfig {
@@ -1022,24 +2088,29 @@ impl GpuBackend for VulkanGpu {
         self.ensure_display_capacity(needed as u64);
 
         self.ensure_cur_slot_ready();
+        let hw_pipes = self.prepare_hw_pipelines();
         let slot_idx = self.cur_frame;
         let prev_in_flight = self.frames[(slot_idx + 1) % FRAMES_IN_FLIGHT].in_flight;
         let has_ops = !self.ops.is_empty();
-        let had_draws = self.ops.iter().any(|op| matches!(op, QueuedOp::DrawBatch { .. }));
+        let had_draws = self.ops_have_draws();
         let use_fxaa = self.config.fxaa && !info.disabled;
         let slot = &self.frames[slot_idx];
 
         let _ = self.vk.submit_on(slot.cmd_buf, slot.fence, None, None, true, |rec| {
             if prev_in_flight {
-                rec.compute_barrier();
+                rec.full_barrier();
             }
             if has_ops {
-                self.record_queued_ops(rec, slot);
-                rec.compute_barrier();
+                self.record_queued_ops(rec, slot, &hw_pipes);
+                rec.full_barrier();
             }
             self.record_display_pass(rec, info, self.ds_display, self.ds_fxaa, use_fxaa);
-            if self.depth_hi_scale > 1 && had_draws {
-                rec.fill_buffer(&self.depth_hi, 0, self.depth_hi.size, DEPTH_CLEAR_BITS);
+            if had_draws {
+                if self.config.pgxp_depth_buffer && self.use_hw_raster() {
+                    self.clear_hw_depth_buffer(rec);
+                } else if self.depth_hi_scale > 1 {
+                    rec.fill_buffer(&self.depth_hi, 0, self.depth_hi.size, DEPTH_CLEAR_BITS);
+                }
             }
         });
 
@@ -1065,28 +2136,47 @@ impl Drop for VulkanGpu {
         #[cfg(unix)]
         self.shared.destroy_all(&self.vk);
 
+        if self.fb_hw != vk::Framebuffer::null() {
+            self.vk.destroy_framebuffer(self.fb_hw);
+        }
+        if self.fb_mask_init != vk::Framebuffer::null() {
+            self.vk.destroy_framebuffer(self.fb_mask_init);
+        }
+        if let Some(ds) = self.ds_img.take() {
+            self.vk.destroy_image_2d(ds);
+        }
+        let hi_img = core::mem::replace(&mut self.vram_hi, Image2D::null());
+        if hi_img.handle != vk::Image::null() {
+            self.vk.destroy_image_2d(hi_img);
+        }
+        let rtt_img = core::mem::replace(&mut self.vram_hi_rtt, Image2D::null());
+        if rtt_img.handle != vk::Image::null() {
+            self.vk.destroy_image_2d(rtt_img);
+        }
+        if let Some(hp) = self.hw_pipes.take() {
+            self.vk.destroy_hw_graphics_pipelines(hp);
+        }
+        if let Some(mp) = self.mask_init_pipe.take() {
+            self.vk.destroy_mask_init_pipeline(mp);
+        }
+
         for slot in &mut self.frames {
             self.vk.destroy_fence(slot.fence);
-            let pb = core::mem::replace(&mut slot.prim_buf, Buffer::null());
-            let bb = core::mem::replace(&mut slot.bbox_buf, Buffer::null());
-            let gb = core::mem::replace(&mut slot.pgxp_buf, Buffer::null());
-            let ub = core::mem::replace(&mut slot.upload_buf, Buffer::null());
-            if pb.handle != vk::Buffer::null() {
-                self.vk.destroy_buffer(pb);
-            }
-            if bb.handle != vk::Buffer::null() {
-                self.vk.destroy_buffer(bb);
-            }
-            if gb.handle != vk::Buffer::null() {
-                self.vk.destroy_buffer(gb);
-            }
-            if ub.handle != vk::Buffer::null() {
-                self.vk.destroy_buffer(ub);
+            for b in [
+                core::mem::replace(&mut slot.prim_buf, Buffer::null()),
+                core::mem::replace(&mut slot.bbox_buf, Buffer::null()),
+                core::mem::replace(&mut slot.pgxp_buf, Buffer::null()),
+                core::mem::replace(&mut slot.hw_vert_buf, Buffer::null()),
+                core::mem::replace(&mut slot.hw_meta_buf, Buffer::null()),
+                core::mem::replace(&mut slot.upload_buf, Buffer::null()),
+            ] {
+                if b.handle != vk::Buffer::null() {
+                    self.vk.destroy_buffer(b);
+                }
             }
         }
         for buf in [
             core::mem::replace(&mut self.vram_1x, Buffer::null()),
-            core::mem::replace(&mut self.vram_hi, Buffer::null()),
             core::mem::replace(&mut self.depth_hi, Buffer::null()),
             core::mem::replace(&mut self.hires_mask, Buffer::null()),
             core::mem::replace(&mut self.vram_staging, Buffer::null()),

@@ -5,7 +5,7 @@ use std::os::fd::OwnedFd;
 
 use ash::vk;
 
-use crate::vulkan::{Buffer, ComputePipeline, VkContext};
+use crate::vulkan::{Buffer, ComputePipeline, DescResource, Image2D, VkContext};
 
 /// Number of buffers in the ring: GPU writes one while the front end displays another,
 /// and the third is ready for the next frame.
@@ -112,7 +112,7 @@ impl SharedRing {
         display_pipe: &ComputePipeline,
         fxaa_pipe: &ComputePipeline,
         vram_1x: &Buffer,
-        vram_hi: &Buffer,
+        vram_hi: &Image2D,
         fxaa_tmp: &Buffer,
     ) -> Result<Vec<SharedBufferExport>, String> {
         let aligned = needed_bytes.next_multiple_of(4096);
@@ -126,8 +126,14 @@ impl SharedRing {
             let id = self.next_id;
             self.next_id = self.next_id.wrapping_add(1).max(1);
             let (buffer, handles) = vk.create_exportable_buffer(aligned)?;
-            let display_set =
-                vk.alloc_and_update_descriptor_set(display_pipe, &[vram_1x, vram_hi, &buffer])?;
+            let display_set = vk.alloc_and_update_descriptor_set_mixed(
+                display_pipe.desc_layout,
+                &[
+                    DescResource::Buffer(vram_1x),
+                    DescResource::StorageImage(vram_hi),
+                    DescResource::Buffer(&buffer),
+                ],
+            )?;
             let fxaa_set = vk.alloc_and_update_descriptor_set(fxaa_pipe, &[fxaa_tmp, &buffer])?;
 
             exports.push(SharedBufferExport {
@@ -159,11 +165,18 @@ impl SharedRing {
         &self,
         vk: &VkContext,
         vram_1x: &Buffer,
-        vram_hi: &Buffer,
+        vram_hi: &Image2D,
         fxaa_tmp: &Buffer,
     ) {
         for slot in &self.slots {
-            vk.update_descriptor_set(slot.display_set, &[vram_1x, vram_hi, &slot.buffer]);
+            vk.update_descriptor_set_mixed(
+                slot.display_set,
+                &[
+                    DescResource::Buffer(vram_1x),
+                    DescResource::StorageImage(vram_hi),
+                    DescResource::Buffer(&slot.buffer),
+                ],
+            );
             vk.update_descriptor_set(slot.fxaa_set, &[fxaa_tmp, &slot.buffer]);
         }
     }
