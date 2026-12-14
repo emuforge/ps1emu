@@ -130,6 +130,9 @@ pub trait BiosHost {
     fn cdrom_has_disc(&self) -> bool;
     /// Read a raw 2352-byte CD-ROM sector at 0-based LBA (`0` = MSF `00:02:00`).
     fn cdrom_read_raw_sector(&mut self, lba: u32, buf: &mut [u8; 2352]) -> bool;
+    /// Bring the CD drive to rest as after a console's kernel has read a file itself:
+    /// nothing queued, no response still to come and no drive interrupt waiting.
+    fn cdrom_settle(&mut self);
 
     /// Poll controller `port` (`0` or `1`), returning `(id_lo, buttons_active_low, axes)` if attached.
     fn pad_poll(&self, port: usize) -> Option<(u8, u16, [u8; 4])>;
@@ -282,6 +285,7 @@ mod tests {
         scratchpad: Vec<u8>,
         i_stat: u16,
         i_mask: u16,
+        cdrom_settled: u32,
         mc_present: [bool; 2],
         mc_fresh: [bool; 2],
         mc_data: [Vec<u8>; 2],
@@ -302,6 +306,7 @@ mod tests {
                 scratchpad: vec![0u8; 1024],
                 i_stat: 0,
                 i_mask: 0,
+                cdrom_settled: 0,
                 mc_present: [false, false],
                 mc_fresh: [true, true],
                 mc_data: [vec![0u8; 128 * 1024], vec![0u8; 128 * 1024]],
@@ -383,6 +388,9 @@ mod tests {
         }
         fn cdrom_read_raw_sector(&mut self, _lba: u32, _buf: &mut [u8; 2352]) -> bool {
             false
+        }
+        fn cdrom_settle(&mut self) {
+            self.cdrom_settled += 1;
         }
         fn pad_poll(&self, port: usize) -> Option<(u8, u16, [u8; 4])> {
             if port == 0 { Some((0x41, 0xBFFF, [0x80; 4])) } else { None }
@@ -1020,5 +1028,24 @@ mod tests {
         assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_RFE));
         assert_eq!(host.regs[2], 0x1234);
         assert_eq!(host.regs[26], 0x8004_0004);
+    }
+
+    #[test]
+    fn load_exec_leaves_the_drive_at_rest() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // The caller left a drive interrupt waiting, with VBlank and timer 2 beside it.
+        host.i_stat = 0x0045;
+        let path = b"cdrom:\\NEXT.EXE;1\0";
+        host.ram[0x2000..0x2000 + path.len()].copy_from_slice(path);
+        host.regs[4] = 0x8000_2000;
+        host.regs[5] = 0x801F_FFF0;
+        host.regs[6] = 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x51));
+
+        assert_eq!(host.cdrom_settled, 1, "the drive is brought to rest once");
+        assert_eq!(host.i_stat, 0x0041, "only the drive's interrupt is taken back");
     }
 }

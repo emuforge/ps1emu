@@ -1738,6 +1738,10 @@ impl KernelState {
                 let name = read_cstr(host.ram(), a0);
                 let clean = strip_cdrom_prefix(&name);
                 let stack = a1.wrapping_add(a2);
+                // A console reads the file through the drive for about a second, so whatever
+                // the caller left the drive doing is over before the new program starts.
+                host.cdrom_settle();
+                host.set_i_stat(host.i_stat() & !0x0004);
                 if let Some(exe) = read_iso_file(host, clean)
                     && let Some((pc, gp, sp)) = load_psx_exe_into_ram(
                         host.ram_mut(),
@@ -1746,6 +1750,8 @@ impl KernelState {
                     )
                 {
                     let regs = host.regs_mut();
+                    regs[4] = 1;
+                    regs[5] = 0;
                     regs[28] = gp;
                     regs[29] = sp;
                     regs[30] = sp;
