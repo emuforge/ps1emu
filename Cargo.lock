@@ -593,7 +593,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 [[package]]
 name = "forge-app"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=474d6f59ecb9798f934a6cdd5697c1c837f65b8c#474d6f59ecb9798f934a6cdd5697c1c837f65b8c"
+source = "git+https://github.com/emuforge/forge?rev=553a376549544f9180f0247fca648b7d3852c354#553a376549544f9180f0247fca648b7d3852c354"
 dependencies = [
  "android-activity",
  "block2 0.6.2",
@@ -620,6 +620,7 @@ dependencies = [
  "objc2-game-controller",
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
+ "objc2-ui-kit 0.3.2",
  "objc2-uniform-type-identifiers 0.3.2",
  "png",
  "serde_json",
@@ -630,7 +631,7 @@ dependencies = [
 [[package]]
 name = "forge-c"
 version = "0.2.0"
-source = "git+https://github.com/emuforge/forge?rev=474d6f59ecb9798f934a6cdd5697c1c837f65b8c#474d6f59ecb9798f934a6cdd5697c1c837f65b8c"
+source = "git+https://github.com/emuforge/forge?rev=553a376549544f9180f0247fca648b7d3852c354#553a376549544f9180f0247fca648b7d3852c354"
 dependencies = [
  "forge-app",
  "forge-menu",
@@ -643,7 +644,7 @@ dependencies = [
 [[package]]
 name = "forge-disc"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=474d6f59ecb9798f934a6cdd5697c1c837f65b8c#474d6f59ecb9798f934a6cdd5697c1c837f65b8c"
+source = "git+https://github.com/emuforge/forge?rev=553a376549544f9180f0247fca648b7d3852c354#553a376549544f9180f0247fca648b7d3852c354"
 dependencies = [
  "chd",
  "crc32fast",
@@ -654,22 +655,22 @@ dependencies = [
 [[package]]
 name = "forge-extra-autofire"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=474d6f59ecb9798f934a6cdd5697c1c837f65b8c#474d6f59ecb9798f934a6cdd5697c1c837f65b8c"
+source = "git+https://github.com/emuforge/forge?rev=553a376549544f9180f0247fca648b7d3852c354#553a376549544f9180f0247fca648b7d3852c354"
 
 [[package]]
 name = "forge-extra-ntsc"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=474d6f59ecb9798f934a6cdd5697c1c837f65b8c#474d6f59ecb9798f934a6cdd5697c1c837f65b8c"
+source = "git+https://github.com/emuforge/forge?rev=553a376549544f9180f0247fca648b7d3852c354#553a376549544f9180f0247fca648b7d3852c354"
 
 [[package]]
 name = "forge-extra-overscan"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=474d6f59ecb9798f934a6cdd5697c1c837f65b8c#474d6f59ecb9798f934a6cdd5697c1c837f65b8c"
+source = "git+https://github.com/emuforge/forge?rev=553a376549544f9180f0247fca648b7d3852c354#553a376549544f9180f0247fca648b7d3852c354"
 
 [[package]]
 name = "forge-firmware"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=474d6f59ecb9798f934a6cdd5697c1c837f65b8c#474d6f59ecb9798f934a6cdd5697c1c837f65b8c"
+source = "git+https://github.com/emuforge/forge?rev=553a376549544f9180f0247fca648b7d3852c354#553a376549544f9180f0247fca648b7d3852c354"
 dependencies = [
  "serde_json",
  "sha1",
@@ -678,7 +679,7 @@ dependencies = [
 [[package]]
 name = "forge-lab"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=474d6f59ecb9798f934a6cdd5697c1c837f65b8c#474d6f59ecb9798f934a6cdd5697c1c837f65b8c"
+source = "git+https://github.com/emuforge/forge?rev=553a376549544f9180f0247fca648b7d3852c354#553a376549544f9180f0247fca648b7d3852c354"
 dependencies = [
  "serde",
  "serde_json",
@@ -688,7 +689,7 @@ dependencies = [
 [[package]]
 name = "forge-libretro"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=474d6f59ecb9798f934a6cdd5697c1c837f65b8c#474d6f59ecb9798f934a6cdd5697c1c837f65b8c"
+source = "git+https://github.com/emuforge/forge?rev=553a376549544f9180f0247fca648b7d3852c354#553a376549544f9180f0247fca648b7d3852c354"
 dependencies = [
  "forge-app",
  "forge-disc",
@@ -701,12 +702,12 @@ dependencies = [
 [[package]]
 name = "forge-menu"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=474d6f59ecb9798f934a6cdd5697c1c837f65b8c#474d6f59ecb9798f934a6cdd5697c1c837f65b8c"
+source = "git+https://github.com/emuforge/forge?rev=553a376549544f9180f0247fca648b7d3852c354#553a376549544f9180f0247fca648b7d3852c354"
 
 [[package]]
 name = "forge-pulse"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=474d6f59ecb9798f934a6cdd5697c1c837f65b8c#474d6f59ecb9798f934a6cdd5697c1c837f65b8c"
+source = "git+https://github.com/emuforge/forge?rev=553a376549544f9180f0247fca648b7d3852c354#553a376549544f9180f0247fca648b7d3852c354"
 dependencies = [
  "log",
  "pulseaudio",
@@ -715,12 +716,12 @@ dependencies = [
 [[package]]
 name = "forge-state"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=474d6f59ecb9798f934a6cdd5697c1c837f65b8c#474d6f59ecb9798f934a6cdd5697c1c837f65b8c"
+source = "git+https://github.com/emuforge/forge?rev=553a376549544f9180f0247fca648b7d3852c354#553a376549544f9180f0247fca648b7d3852c354"
 
 [[package]]
 name = "forge-sweep"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=474d6f59ecb9798f934a6cdd5697c1c837f65b8c#474d6f59ecb9798f934a6cdd5697c1c837f65b8c"
+source = "git+https://github.com/emuforge/forge?rev=553a376549544f9180f0247fca648b7d3852c354#553a376549544f9180f0247fca648b7d3852c354"
 dependencies = [
  "forge-lab",
  "jpeg-encoder",
@@ -731,7 +732,7 @@ dependencies = [
 [[package]]
 name = "forge-wasm"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=474d6f59ecb9798f934a6cdd5697c1c837f65b8c#474d6f59ecb9798f934a6cdd5697c1c837f65b8c"
+source = "git+https://github.com/emuforge/forge?rev=553a376549544f9180f0247fca648b7d3852c354#553a376549544f9180f0247fca648b7d3852c354"
 dependencies = [
  "forge-app",
  "log",
@@ -741,7 +742,7 @@ dependencies = [
 [[package]]
 name = "forge-zip"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=474d6f59ecb9798f934a6cdd5697c1c837f65b8c#474d6f59ecb9798f934a6cdd5697c1c837f65b8c"
+source = "git+https://github.com/emuforge/forge?rev=553a376549544f9180f0247fca648b7d3852c354#553a376549544f9180f0247fca648b7d3852c354"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -1636,6 +1637,7 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1962c1882c5abcedb18e5f01acffeaad7b3cbd0a9d4cd8f5ca259ba8a64cb9a3"
 dependencies = [
+ "block2 0.6.2",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
 ]
@@ -1754,6 +1756,21 @@ dependencies = [
  "objc2-symbols",
  "objc2-uniform-type-identifiers 0.2.2",
  "objc2-user-notifications",
+]
+
+[[package]]
+name = "objc2-ui-kit"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d87d638e33c06f577498cbcc50491496a3ed4246998a7fbba7ccb98b1e7eab22"
+dependencies = [
+ "bitflags 2.13.2",
+ "block2 0.6.2",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
+ "objc2-uniform-type-identifiers 0.3.2",
 ]
 
 [[package]]
@@ -3052,7 +3069,7 @@ dependencies = [
  "objc2 0.5.3",
  "objc2-app-kit 0.2.2",
  "objc2-foundation 0.2.2",
- "objc2-ui-kit",
+ "objc2-ui-kit 0.2.2",
  "orbclient",
  "percent-encoding",
  "pin-project",

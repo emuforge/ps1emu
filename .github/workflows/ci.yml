@@ -20,6 +20,7 @@ jobs:
       linux_arm64: true
       linux_musl: true
       macos: true
+      ios: true
       windows: true
     # emuforge's key for the Android app, used for pushes to main and version tags.
     secrets: inherit
