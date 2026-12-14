@@ -822,6 +822,47 @@ mod tests {
     }
 
     #[test]
+    fn realloc_keeps_the_address_of_a_block_that_shrinks() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+        let mut call = |host: &mut MockHost, func: u32, a0: u32, a1: u32| {
+            host.regs[4] = a0;
+            host.regs[5] = a1;
+            assert!(bios.handle_trap(host, rom::TRAP_A0_BASE + func));
+            host.regs[2]
+        };
+        // InitHeap(0x8010_0000, 0x4000)
+        call(&mut host, 0x39, 0x8010_0000, 0x4000);
+
+        // A block that shrinks stays where it is, and the next block follows its new end.
+        let a = call(&mut host, 0x33, 0x2000, 0);
+        host.ram[0x10_0004..0x10_0104].fill(0xA5);
+        assert_eq!(call(&mut host, 0x38, a, 0x100), a);
+        assert!(host.ram[0x10_0004..0x10_0104].iter().all(|&b| b == 0xA5));
+        let b = call(&mut host, 0x33, 0x1000, 0);
+        assert_eq!(b, a + 0x100 + 4);
+
+        // A size of 0 frees the block: the same request gets it again.
+        call(&mut host, 0x38, b, 0);
+        assert_eq!(call(&mut host, 0x33, 0x1000, 0), b);
+
+        // A block that cannot grow where it is moves, and takes its bytes with it.
+        let c = call(&mut host, 0x38, a, 0x200);
+        assert_ne!(c, a);
+        assert_ne!(c, 0);
+        let at = (c & 0x1F_FFFF) as usize;
+        assert!(host.ram[at..at + 0x100].iter().all(|&b| b == 0xA5));
+
+        // One that fits nowhere returns 0 and leaves the old block in use.
+        assert_eq!(call(&mut host, 0x38, c, 0x8000), 0);
+        assert_ne!(call(&mut host, 0x33, 0x200, 0), c);
+
+        // Without an old block it is malloc.
+        assert_ne!(call(&mut host, 0x38, 0, 0x10), 0);
+    }
+
+    #[test]
     fn krom2_raw_add_returns_even_charset_addresses_and_neg_one_out_of_range() {
         let mut bios = Bios::new();
         let mut host = MockHost::new();
