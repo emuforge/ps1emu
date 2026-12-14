@@ -560,6 +560,12 @@ impl Asm {
         self.modrm_reg(b.lo(), a.lo());
     }
 
+    pub(crate) fn test64_rr(&mut self, a: Reg, b: Reg) {
+        self.rex(true, b.hi(), 0, a.hi());
+        self.emit(0x85);
+        self.modrm_reg(b.lo(), a.lo());
+    }
+
     pub(crate) fn test32_ri(&mut self, dst: Reg, imm: u32) {
         self.rex(false, 0, 0, dst.hi());
         self.emit(0xF7);

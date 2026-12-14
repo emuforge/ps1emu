@@ -218,6 +218,10 @@ pub struct PgxpState {
     config: PgxpConfig,
     ram_words: usize,
     ram_shadow: Vec<PgxpValue>,
+    /// Packed 1-bit-per-word validity bitmap mirroring `ram_shadow[i].is_valid()`
+    /// (64 KiB for 2 MiB Main RAM, 256 KiB for 8 MiB Main RAM) so `ps1-r3000-jit`
+    /// can skip PGXP FFI calls on Main RAM loads/stores that do not touch tracked vertices.
+    ram_valid_bitmap: Vec<u64>,
     scratchpad_shadow: Vec<PgxpValue>,
     sxy_shadow: [PgxpValue; 3],
     sz_shadow: [f32; 4],
@@ -253,6 +257,7 @@ impl PgxpState {
             config: PgxpConfig { mode: PgxpMode::Off, ..config },
             ram_words: DEFAULT_RAM_WORDS,
             ram_shadow: Vec::new(),
+            ram_valid_bitmap: Vec::new(),
             scratchpad_shadow: Vec::new(),
             sxy_shadow: [PgxpValue::INVALID; 3],
             sz_shadow: [0.0; 4],
@@ -280,6 +285,7 @@ impl PgxpState {
         self.config = config;
         if config.mode.is_off() {
             self.ram_shadow = Vec::new();
+            self.ram_valid_bitmap = Vec::new();
             self.scratchpad_shadow = Vec::new();
             self.vertex_cache = Vec::new();
             self.clear_registers();
@@ -287,6 +293,7 @@ impl PgxpState {
         }
         if self.ram_shadow.len() != self.ram_words {
             self.ram_shadow = vec![PgxpValue::INVALID; self.ram_words];
+            self.ram_valid_bitmap = vec![0u64; self.ram_words.div_ceil(64)];
         }
         if self.scratchpad_shadow.len() != SCRATCHPAD_WORDS {
             self.scratchpad_shadow = vec![PgxpValue::INVALID; SCRATCHPAD_WORDS];
@@ -315,6 +322,7 @@ impl PgxpState {
         self.ram_words = words;
         if !self.config.mode.is_off() && self.ram_shadow.len() != words {
             self.ram_shadow.resize(words, PgxpValue::INVALID);
+            self.ram_valid_bitmap.resize(words.div_ceil(64), 0u64);
         }
     }
 
@@ -332,6 +340,7 @@ impl PgxpState {
             + self.scratchpad_shadow.capacity()
             + self.vertex_cache.capacity())
             * core::mem::size_of::<PgxpValue>()
+            + self.ram_valid_bitmap.capacity() * core::mem::size_of::<u64>()
     }
 
     /// Set the coordinate validation tolerance in 1x PlayStation pixels.
@@ -372,6 +381,39 @@ impl PgxpState {
         PgxpValue::INVALID
     }
 
+    /// Set or clear the `ram_valid_bitmap` bit for Main RAM word `word_idx`.
+    #[inline(always)]
+    fn set_ram_valid_bit(&mut self, word_idx: usize, valid: bool) {
+        let slot = &mut self.ram_valid_bitmap[word_idx >> 6];
+        let bit = 1u64 << (word_idx & 63);
+        if valid {
+            *slot |= bit;
+        } else {
+            *slot &= !bit;
+        }
+    }
+
+    /// Clear `ram_valid_bitmap` bits for inclusive word range `first..=last`.
+    #[inline]
+    fn clear_ram_valid_range(&mut self, first: usize, last: usize) {
+        let first_word = first >> 6;
+        let last_word = last >> 6;
+        if first_word == last_word {
+            let count = (last - first + 1) as u32;
+            let mask = if count == 64 { u64::MAX } else { ((1u64 << count) - 1) << (first & 63) };
+            self.ram_valid_bitmap[first_word] &= !mask;
+            return;
+        }
+        let first_mask = !0u64 << (first & 63);
+        self.ram_valid_bitmap[first_word] &= !first_mask;
+        if first_word + 1 < last_word {
+            self.ram_valid_bitmap[first_word + 1..last_word].fill(0);
+        }
+        let last_bits = (last & 63) as u32 + 1;
+        let last_mask = if last_bits == 64 { u64::MAX } else { (1u64 << last_bits) - 1 };
+        self.ram_valid_bitmap[last_word] &= !last_mask;
+    }
+
     /// Write a shadow entry to Main RAM or Scratchpad by physical address.
     #[inline]
     fn write_mem_shadow(&mut self, phys_addr: u32, val: PgxpValue) {
@@ -380,6 +422,7 @@ impl PgxpState {
                 let mask = self.ram_shadow.len() - 1;
                 let word_idx = ((phys_addr >> 2) as usize) & mask;
                 self.ram_shadow[word_idx] = val;
+                self.set_ram_valid_bit(word_idx, val.is_valid());
             }
         } else if (0x1F80_0000..0x1F80_0400).contains(&phys_addr)
             && !self.scratchpad_shadow.is_empty()
@@ -558,8 +601,18 @@ impl PgxpBusHook for PgxpState {
         self.gpr_valid_mask
     }
 
+    #[inline]
+    fn ram_valid_bitmap(&self) -> (*const u64, usize) {
+        if self.ram_valid_bitmap.is_empty() {
+            (core::ptr::null(), 0)
+        } else {
+            (self.ram_valid_bitmap.as_ptr(), self.ram_shadow.len())
+        }
+    }
+
     fn reset(&mut self) {
         self.ram_shadow.fill(PgxpValue::INVALID);
+        self.ram_valid_bitmap.fill(0);
         self.scratchpad_shadow.fill(PgxpValue::INVALID);
         self.vertex_cache.fill(PgxpValue::INVALID);
         self.clear_registers();
@@ -575,7 +628,9 @@ impl PgxpBusHook for PgxpState {
     fn invalidate_ram_word(&mut self, ram_offset: usize) {
         if !self.ram_shadow.is_empty() {
             let mask = self.ram_shadow.len() - 1;
-            self.ram_shadow[(ram_offset >> 2) & mask] = PgxpValue::INVALID;
+            let word_idx = (ram_offset >> 2) & mask;
+            self.ram_shadow[word_idx] = PgxpValue::INVALID;
+            self.set_ram_valid_bit(word_idx, false);
         }
     }
 
@@ -587,15 +642,19 @@ impl PgxpBusHook for PgxpState {
         let mask = words - 1;
         if len >= words * 4 {
             self.ram_shadow.fill(PgxpValue::INVALID);
+            self.ram_valid_bitmap.fill(0);
             return;
         }
         let first = (start >> 2) & mask;
         let last = ((start + len - 1) >> 2) & mask;
         if first <= last {
             self.ram_shadow[first..=last].fill(PgxpValue::INVALID);
+            self.clear_ram_valid_range(first, last);
         } else {
             self.ram_shadow[first..words].fill(PgxpValue::INVALID);
             self.ram_shadow[..=last].fill(PgxpValue::INVALID);
+            self.clear_ram_valid_range(first, words - 1);
+            self.clear_ram_valid_range(0, last);
         }
     }
 

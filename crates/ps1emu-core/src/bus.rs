@@ -366,6 +366,13 @@ impl BusState {
         self.pgxp.as_deref().map_or(0, PgxpBusHook::gpr_shadow_mask)
     }
 
+    /// Raw pointer and covered 32-bit word count of the PGXP Main RAM shadow-validity bitmap,
+    /// or `(null, 0)` when no PGXP hook or bitmap is attached.
+    #[inline(always)]
+    pub fn pgxp_ram_valid_bitmap(&self) -> (*const u64, usize) {
+        self.pgxp.as_deref().map_or((core::ptr::null(), 0), PgxpBusHook::ram_valid_bitmap)
+    }
+
     /// Reset any attached PGXP shadow state.
     pub fn reset_pgxp(&mut self) {
         if let Some(pgxp) = self.pgxp.as_mut() {

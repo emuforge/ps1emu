@@ -24,6 +24,13 @@ pub trait PgxpBusHook: GtePrecisionHook + Send {
         0
     }
 
+    /// Raw pointer and covered 32-bit word count of a packed Main RAM shadow-validity bitmap
+    /// (`1 bit` per 32-bit Main RAM word, word `idx >> 6`, bit `idx & 63`) for zero-FFI JIT
+    /// fast-path checks on Main RAM loads and stores. Returns `(null, 0)` if unavailable.
+    fn ram_valid_bitmap(&self) -> (*const u64, usize) {
+        (core::ptr::null(), 0)
+    }
+
     /// Clear all transient shadow memory, register shadows, and caches (on reset or load state).
     fn reset(&mut self);
 
