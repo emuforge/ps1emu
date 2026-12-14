@@ -464,6 +464,25 @@ mod tests {
         assert_eq!(host.regs[2], 0xFFFF_FFFF);
     }
 
+    /// A file name that the caller keeps in the scratchpad is read from there: a search of
+    /// the memory card for such a name starts a card operation, so `_card_info` straight
+    /// after it reports that the card is busy.
+    #[test]
+    fn file_name_in_the_scratchpad_is_read_from_the_scratchpad() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+        let name = b"bu00:*\0";
+        host.scratchpad[0x248..0x248 + name.len()].copy_from_slice(name);
+        host.regs[4] = 0x1F80_0248;
+        host.regs[5] = 0x1F80_0268;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x42));
+        assert_eq!(host.regs[2], 0);
+        host.regs[4] = 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0xAB));
+        assert_eq!(host.regs[2], 0);
+    }
+
     /// A name without a leading backslash is looked up in the directory `chdir` set; a
     /// name with one is looked up from the root.
     #[test]
