@@ -1,0 +1,411 @@
+//! Differential verification of `VulkanGpu` against `ps1-gpu`'s exact 1x software
+//! rasterizer, plus 2x/4x upscaling, texture filtering, anisotropic filtering, FXAA,
+//! and `GP0(C0h)` readback downsampling tests.
+
+use ps1_gpu::{Gpu, RenderConfig, TexFilter, VRAM_WIDTH};
+use ps1_gpu_vk::VulkanGpu;
+
+struct Rng(u64);
+
+impl Rng {
+    fn next_u32(&mut self) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 16) as u32
+    }
+
+    fn range(&mut self, lo: i32, hi: i32) -> i32 {
+        let span = (hi - lo + 1) as u32;
+        lo + (self.next_u32() % span) as i32
+    }
+}
+
+fn open_pair() -> Option<(Gpu, Gpu)> {
+    let vk_backend = match VulkanGpu::new(None) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("skipping Vulkan GPU test (no Vulkan compute device): {e}");
+            return None;
+        }
+    };
+    let sw = Gpu::new();
+    let mut vk = Gpu::new();
+    vk.set_backend(Some(Box::new(vk_backend)));
+    Some((sw, vk))
+}
+
+fn feed_both(sw: &mut Gpu, vk: &mut Gpu, words: &[u32]) {
+    for &w in words {
+        sw.write_gp0(w);
+        vk.write_gp0(w);
+    }
+}
+
+fn feed_gp1_both(sw: &mut Gpu, vk: &mut Gpu, word: u32) {
+    sw.write_gp1(word);
+    vk.write_gp1(word);
+}
+
+fn assert_vram_exact(sw: &Gpu, vk: &mut Gpu, label: &str) {
+    vk.sync_vram();
+    let a = sw.vram();
+    let b = vk.vram();
+    if a != b {
+        for (i, (&pa, &pb)) in a.iter().zip(b.iter()).enumerate() {
+            if pa != pb {
+                let x = i % VRAM_WIDTH;
+                let y = i / VRAM_WIDTH;
+                panic!("{label}: VRAM mismatch at ({x}, {y}): sw={pa:#06x} vk={pb:#06x}");
+            }
+        }
+    }
+}
+
+fn upload_test_textures(sw: &mut Gpu, vk: &mut Gpu, rng: &mut Rng) {
+    // Upload deterministic texture + CLUT data into the right half of VRAM (x=512..1024, y=0..256).
+    let w = 256u32;
+    let h = 128u32;
+    let header = [0xE600_0000, 0xA000_0000, 512, (h << 16) | w];
+    feed_both(sw, vk, &header);
+    let words = (w * h) / 2;
+    let mut data = Vec::with_capacity(words as usize);
+    for _ in 0..words {
+        let mut p0 = (rng.next_u32() & 0xFFFF) as u16;
+        let mut p1 = (rng.next_u32() & 0xFFFF) as u16;
+        // Inject occasional transparent (0x0000) texels and STP (0x8000) texels.
+        if (rng.next_u32() & 7) == 0 {
+            p0 = 0;
+        }
+        if (rng.next_u32() & 3) == 0 {
+            p1 |= 0x8000;
+        }
+        data.push(u32::from(p0) | (u32::from(p1) << 16));
+    }
+    feed_both(sw, vk, &data);
+
+    // Upload CLUT rows at y=256..260, x=512..768.
+    feed_both(sw, vk, &[0xA000_0000, (256 << 16) | 512, (4 << 16) | 256]);
+    let mut clut = Vec::with_capacity(512);
+    for i in 0..512u32 {
+        let p0 = if i % 16 == 0 { 0 } else { (rng.next_u32() & 0xFFFF) as u16 };
+        let p1 = (rng.next_u32() & 0xFFFF) as u16;
+        clut.push(u32::from(p0) | (u32::from(p1) << 16));
+    }
+    feed_both(sw, vk, &clut);
+}
+
+#[test]
+fn vulkan_1x_matches_software_on_quick_fill_blits_and_uploads() {
+    let Some((mut sw, mut vk)) = open_pair() else { return };
+    let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+    upload_test_textures(&mut sw, &mut vk, &mut rng);
+    assert_vram_exact(&sw, &mut vk, "initial texture upload");
+
+    // Wrapping QuickFill (GP0 02h).
+    feed_both(&mut sw, &mut vk, &[0x0212_3456, (508 << 16) | 976, (8 << 16) | 96]);
+    assert_vram_exact(&sw, &mut vk, "wrapping quick fill");
+
+    // Non-overlapping & overlapping VRAM-to-VRAM blits (including dst_x > src_x same-row overlap).
+    let blits = [
+        (512u32, 0u32, 32u32, 32u32, 64u32, 32u32, false, false),
+        (32, 32, 100, 32, 48, 16, true, false),
+        (32, 32, 100, 32, 48, 16, true, true),
+        (32, 40, 36, 40, 32, 8, false, false), // same-row overlap
+        (990, 505, 1000, 508, 60, 10, false, true), // X + Y wrap
+    ];
+    for (i, &(sx, sy, dx, dy, w, h, set_m, chk_m)) in blits.iter().enumerate() {
+        let e6 = 0xE600_0000 | u32::from(set_m) | (u32::from(chk_m) << 1);
+        feed_both(
+            &mut sw,
+            &mut vk,
+            &[e6, 0x8000_0000, (sy << 16) | sx, (dy << 16) | dx, (h << 16) | w],
+        );
+        assert_vram_exact(&sw, &mut vk, &format!("vram blit #{i}"));
+    }
+
+    // GP0(C0h) VRAM-to-CPU readback parity.
+    feed_both(&mut sw, &mut vk, &[0xC000_0000, (32 << 16) | 32, (4 << 16) | 8]);
+    for word_i in 0..16 {
+        assert_eq!(sw.read_gpuread(), vk.read_gpuread(), "GP0(C0h) word #{word_i} mismatch");
+    }
+}
+
+#[test]
+fn vulkan_1x_matches_software_bit_exact_on_randomized_primitives_and_display() {
+    let Some((mut sw, mut vk)) = open_pair() else { return };
+    let mut rng = Rng(0xCAFE_BABE_DEAD_BEEF);
+    upload_test_textures(&mut sw, &mut vk, &mut rng);
+
+    // Clear drawing canvas (0..512, 0..256) with non-zero background so blending & mask bit are exercised.
+    feed_both(&mut sw, &mut vk, &[0x0240_6080, 0, (256 << 16) | 512]);
+    // Set drawing area to (8, 8) .. (480, 248), offset (0, 0).
+    feed_both(
+        &mut sw,
+        &mut vk,
+        &[0xE300_0000 | (8 << 10) | 8, 0xE400_0000 | (248 << 10) | 480, 0xE500_0000],
+    );
+
+    // Issue 200 diverse randomized commands: flat/gouraud/textured triangles & quads (4bpp, 8bpp,
+    // 15bpp, raw, modulated, dithered, semi-transparent, texwin), lines, polylines, and rects.
+    for iter in 0..200u32 {
+        let dither = (rng.next_u32() & 1) != 0;
+        let semi_mode = rng.next_u32() & 3;
+        let depth = rng.next_u32() % 3; // 0=4bpp, 1=8bpp, 2=15bpp
+        let xflip = (rng.next_u32() & 1) != 0;
+        let yflip = (rng.next_u32() & 1) != 0;
+        let e1 = 0xE100_0000
+            | 8 // tpage_x = 8 -> 512
+            | (semi_mode << 5)
+            | (depth << 7)
+            | (u32::from(dither) << 9)
+            | (u32::from(xflip) << 12)
+            | (u32::from(yflip) << 13);
+        let use_texwin = (rng.next_u32() & 3) == 0;
+        let e2 = if use_texwin {
+            0xE200_0000 | (0x03) | (0x03 << 5) | (0x01 << 10) | (0x01 << 15)
+        } else {
+            0xE200_0000
+        };
+        let set_m = (rng.next_u32() & 3) == 0;
+        let chk_m = (rng.next_u32() & 3) == 0;
+        let e6 = 0xE600_0000 | u32::from(set_m) | (u32::from(chk_m) << 1);
+        feed_both(&mut sw, &mut vk, &[e1, e2, e6]);
+
+        match iter % 4 {
+            // Triangles & quads
+            0 | 1 => {
+                let gouraud = (rng.next_u32() & 1) != 0;
+                let quad = (rng.next_u32() & 1) != 0;
+                let textured = (rng.next_u32() & 1) != 0;
+                let semi = (rng.next_u32() & 1) != 0;
+                let raw = (rng.next_u32() & 1) != 0;
+                let cmd = 0x20u32
+                    | (u32::from(gouraud) << 4)
+                    | (u32::from(quad) << 3)
+                    | (u32::from(textured) << 2)
+                    | (u32::from(semi) << 1)
+                    | u32::from(raw);
+                let count = if quad { 4 } else { 3 };
+                let clut = ((256 + (rng.next_u32() & 3)) << 6) | (512 / 16);
+                let tpage = 8 | (semi_mode << 5) | (depth << 7);
+
+                let mut pkt = Vec::new();
+                for i in 0..count {
+                    let rgb = rng.next_u32() & 0x00FF_FFFF;
+                    if i == 0 {
+                        pkt.push((cmd << 24) | rgb);
+                    } else if gouraud {
+                        pkt.push(rgb);
+                    }
+                    let x = rng.range(-10, 490) as u32 & 0x7FF;
+                    let y = rng.range(-10, 260) as u32 & 0x7FF;
+                    pkt.push((y << 16) | x);
+                    if textured {
+                        let u = rng.next_u32() & 0x7F;
+                        let v = rng.next_u32() & 0x7F;
+                        let hi = if i == 0 {
+                            clut
+                        } else if i == 1 {
+                            tpage
+                        } else {
+                            0
+                        };
+                        pkt.push((hi << 16) | (v << 8) | u);
+                    }
+                }
+                feed_both(&mut sw, &mut vk, &pkt);
+            }
+            // Lines & polylines
+            2 => {
+                let gouraud = (rng.next_u32() & 1) != 0;
+                let poly = (rng.next_u32() & 1) != 0;
+                let semi = (rng.next_u32() & 1) != 0;
+                let cmd = 0x40u32
+                    | (u32::from(gouraud) << 4)
+                    | (u32::from(poly) << 3)
+                    | (u32::from(semi) << 1);
+                let verts = if poly { 4 } else { 2 };
+                let mut pkt = Vec::new();
+                for i in 0..verts {
+                    let rgb = rng.next_u32() & 0x00FF_FFFF;
+                    if i == 0 {
+                        pkt.push((cmd << 24) | rgb);
+                    } else if gouraud {
+                        pkt.push(rgb);
+                    }
+                    let x = rng.range(0, 490) as u32 & 0x7FF;
+                    let y = rng.range(0, 255) as u32 & 0x7FF;
+                    pkt.push((y << 16) | x);
+                }
+                if poly {
+                    pkt.push(0x5555_5555);
+                }
+                feed_both(&mut sw, &mut vk, &pkt);
+            }
+            // Rectangles / sprites
+            _ => {
+                let size_code = rng.next_u32() & 3;
+                let textured = (rng.next_u32() & 1) != 0;
+                let semi = (rng.next_u32() & 1) != 0;
+                let raw = (rng.next_u32() & 1) != 0;
+                let cmd = 0x60u32
+                    | (size_code << 3)
+                    | (u32::from(textured) << 2)
+                    | (u32::from(semi) << 1)
+                    | u32::from(raw);
+                let rgb = rng.next_u32() & 0x00FF_FFFF;
+                let x = rng.range(-8, 480) as u32 & 0x7FF;
+                let y = rng.range(-8, 245) as u32 & 0x7FF;
+                let mut pkt = vec![(cmd << 24) | rgb, (y << 16) | x];
+                if textured {
+                    let clut = ((256 + (rng.next_u32() & 3)) << 6) | (512 / 16);
+                    let u = rng.next_u32() & 0x7F;
+                    let v = rng.next_u32() & 0x7F;
+                    pkt.push((clut << 16) | (v << 8) | u);
+                }
+                if size_code == 0 {
+                    let w = (rng.next_u32() % 64) + 1;
+                    let h = (rng.next_u32() % 48) + 1;
+                    pkt.push((h << 16) | w);
+                }
+                feed_both(&mut sw, &mut vk, &pkt);
+            }
+        }
+    }
+
+    assert_vram_exact(&sw, &mut vk, "200 randomized primitives");
+
+    // Verify 15-bit and 24-bit display readout bit-exactness (including X/Y wrapping).
+    let display_modes = [
+        (0x0300_0000u32, 0x0800_0001u32, 0u32, 0u32), // 320x240 15-bit
+        (0x0300_0000, 0x0800_0002, 960, 480),         // 512x240 15-bit X+Y wrap
+        (0x0300_0000, 0x0800_0011, 0, 0),             // 320x240 24-bit
+        (0x0300_0001, 0x0800_0001, 0, 0),             // display disabled (black)
+    ];
+    let mut sw_rgba = Vec::new();
+    let mut vk_rgba = Vec::new();
+    for (idx, &(gp1_03, gp1_08, bx, by)) in display_modes.iter().enumerate() {
+        feed_gp1_both(&mut sw, &mut vk, gp1_03);
+        feed_gp1_both(&mut sw, &mut vk, gp1_08);
+        feed_gp1_both(&mut sw, &mut vk, 0x0500_0000 | (by << 10) | bx);
+        let sw_res = sw.read_display_rgba(&mut sw_rgba);
+        let vk_res = vk.present_rgba(&mut vk_rgba);
+        assert_eq!(sw_res, vk_res, "display resolution mismatch mode #{idx}");
+        assert_eq!(sw_rgba, vk_rgba, "display RGBA mismatch mode #{idx}");
+    }
+}
+
+#[test]
+fn vulkan_2x_and_4x_upscaling_filtering_fxaa_and_readback_work() {
+    let Some((_sw, mut vk)) = open_pair() else { return };
+
+    // Enable display (320x240 15-bit at 0,0) and draw area (0..319, 0..239).
+    vk.write_gp1(0x0300_0000);
+    vk.write_gp1(0x0800_0001);
+    vk.write_gp1(0x0500_0000);
+    vk.write_gp0(0xE300_0000);
+    vk.write_gp0(0xE400_0000 | (239 << 10) | 319);
+    vk.write_gp0(0xE500_0000);
+
+    for (scale, filter, aniso, fxaa) in [
+        (2u32, TexFilter::Nearest, 1u32, false),
+        (2, TexFilter::Bilinear, 4, true),
+        (4, TexFilter::Bilinear, 16, true),
+        (1, TexFilter::Nearest, 1, false),
+    ] {
+        vk.set_render_config(RenderConfig { scale, filter, anisotropy: aniso, fxaa });
+        assert_eq!(vk.output_resolution(), (320 * scale as usize, 240 * scale as usize));
+
+        // Clear background to dark blue and draw a bright Gouraud triangle.
+        vk.write_gp0(0x0240_1010);
+        vk.write_gp0(0);
+        vk.write_gp0((240 << 16) | 320);
+
+        vk.write_gp0(0x3000_00FF);
+        vk.write_gp0((20 << 16) | 160);
+        vk.write_gp0(0x0000_FF00);
+        vk.write_gp0((220 << 16) | 40);
+        vk.write_gp0(0x00FF_0000);
+        vk.write_gp0((220 << 16) | 280);
+
+        let mut rgba = Vec::new();
+        let (w, h) = vk.present_rgba(&mut rgba);
+        assert_eq!((w, h), (320 * scale as usize, 240 * scale as usize));
+        assert_eq!(rgba.len(), w * h * 4);
+        // Verify interior of triangle is non-black and alpha is opaque.
+        let center = ((h / 2) * w + (w / 2)) * 4;
+        assert_eq!(rgba[center + 3], 255);
+        assert!(
+            rgba[center] > 30 || rgba[center + 1] > 30 || rgba[center + 2] > 30,
+            "expected lit triangle interior at scale={scale}"
+        );
+
+        // Verify GP0(C0h) readback downsamples back into canonical 1x VRAM cleanly.
+        vk.sync_vram();
+        let px_center = vk.vram()[120 * VRAM_WIDTH + 160];
+        assert_ne!(px_center, 0, "expected downsampled 1x VRAM pixel at triangle center");
+    }
+}
+
+#[test]
+fn vulkan_1x_handles_render_to_texture_and_clut_hazards_bit_exact() {
+    let Some((mut sw, mut vk)) = open_pair() else { return };
+
+    // Draw area covers full VRAM so render-to-texture & CLUT updates can target any page.
+    feed_both(&mut sw, &mut vk, &[0xE300_0000, 0xE400_0000 | (511 << 10) | 1023, 0xE500_0000]);
+
+    // Step 1: Draw a bright Gouraud quad into texture page (x=512..576, y=0..64) as a render-to-texture source.
+    feed_both(
+        &mut sw,
+        &mut vk,
+        &[
+            0x3800_00FF,
+            512,
+            0x0000_FF00,
+            576,
+            0x00FF_0000,
+            (64 << 16) | 512,
+            0x00FF_FFFF,
+            (64 << 16) | 576,
+        ],
+    );
+
+    // Step 2: Immediately sample that freshly rendered 15bpp texture onto (16..80, 16..80) in the same frame!
+    let tpage_15bpp = 8u32 | (2u32 << 7); // page_x=512, page_y=0, depth=15bpp
+    feed_both(
+        &mut sw,
+        &mut vk,
+        &[
+            0x2C80_8080,
+            (16 << 16) | 16,
+            0, // u=0, v=0
+            (16 << 16) | 80,
+            (tpage_15bpp << 16) | 63, // u=63, v=0
+            (80 << 16) | 16,
+            63 << 8, // u=0, v=63
+            (80 << 16) | 80,
+            (63 << 8) | 63, // u=63, v=63
+        ],
+    );
+
+    // Step 3: Draw over the texture page again and re-sample to verify write-after-read hazard flushing.
+    feed_both(&mut sw, &mut vk, &[0x02FF_00FF, 512, (64 << 16) | 64]);
+    feed_both(
+        &mut sw,
+        &mut vk,
+        &[
+            0x2C80_8080,
+            (16 << 16) | 100,
+            0,
+            (16 << 16) | 164,
+            (tpage_15bpp << 16) | 63,
+            (80 << 16) | 100,
+            63 << 8,
+            (80 << 16) | 164,
+            (63 << 8) | 63,
+        ],
+    );
+
+    assert_vram_exact(&sw, &mut vk, "render-to-texture RAW/WAR hazards");
+}

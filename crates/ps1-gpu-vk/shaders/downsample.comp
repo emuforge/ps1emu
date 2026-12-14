@@ -1,0 +1,62 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Downsamples hires-rendered 8x8 blocks from vram_hi back into canonical 1x vram_1x
+// before GP0(C0h) VRAM-to-CPU reads or savestates.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer Vram1xBuf {
+    uint vram_1x[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer VramHiBuf {
+    uint vram_hi[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer HiresMaskBuf {
+    uint hires_mask[];
+};
+
+layout(push_constant) uniform Push {
+    uint scale;
+} pc;
+
+void main() {
+    uint vx = gl_GlobalInvocationID.x;
+    uint vy = gl_GlobalInvocationID.y;
+    if (vx >= VRAM_WIDTH || vy >= VRAM_HEIGHT) {
+        return;
+    }
+
+    uint bit = ((vy >> 3u) << 7u) | (vx >> 3u);
+    if ((hires_mask[bit >> 5u] & (1u << (bit & 31u))) == 0u) {
+        return;
+    }
+
+    uint s = pc.scale;
+    uint hi_w = VRAM_WIDTH * s;
+    uint base_x = vx * s;
+    uint base_y = vy * s;
+    // Box-filter RGB555 across S x S subpixels; OR bit-15 mask from center sample.
+    uint sum_r = 0u;
+    uint sum_g = 0u;
+    uint sum_b = 0u;
+    uint center_mask = vram_hi[(base_y + (s >> 1u)) * hi_w + (base_x + (s >> 1u))] & 0x8000u;
+    for (uint sy = 0u; sy < s; sy++) {
+        uint row = (base_y + sy) * hi_w + base_x;
+        for (uint sx = 0u; sx < s; sx++) {
+            uint px = vram_hi[row + sx];
+            sum_r += px & 31u;
+            sum_g += (px >> 5u) & 31u;
+            sum_b += (px >> 10u) & 31u;
+        }
+    }
+    uint area = s * s;
+    uint half_area = area >> 1u;
+    uint r5 = (sum_r + half_area) / area;
+    uint g5 = (sum_g + half_area) / area;
+    uint b5 = (sum_b + half_area) / area;
+    vram_1x[(vy << 10u) | vx] = r5 | (g5 << 5u) | (b5 << 10u) | center_mask;
+}

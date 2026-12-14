@@ -1,0 +1,17 @@
+[package]
+name = "ps1-gpu-vk"
+description = "Vulkan 1.1 compute-shader PlayStation GPU backend with 1x bit-exact rendering, 2x/4x upscaling, texture filtering, anisotropic filtering, FXAA, and zero-copy buffer sharing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ash = "0.38.0"
+ps1-gpu = { path = "../ps1-gpu" }

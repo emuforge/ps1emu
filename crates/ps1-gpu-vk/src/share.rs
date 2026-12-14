@@ -1,0 +1,196 @@
+//! Zero-copy Vulkan-to-OpenGL external-memory buffer ring for `forge-app`'s
+//! `Screen::share` / `Screen::shared` presentation path on Unix.
+
+use std::os::fd::OwnedFd;
+
+use ash::vk;
+
+use crate::vulkan::{Buffer, ComputePipeline, VkContext};
+
+/// Number of buffers in the ring: GPU writes one while the front end displays another,
+/// and the third is ready for the next frame.
+const RING_SLOTS: usize = 3;
+
+/// Exported buffer + semaphores handed once to the front end (`forge-app::screen::SharedBuffer`).
+#[derive(Debug)]
+pub struct SharedBufferExport {
+    /// Unique buffer id referenced by [`SharedFrame::id`].
+    pub id: u32,
+    /// Dedicated device memory exported as an opaque FD (`VK_KHR_external_memory_fd`).
+    pub memory: OwnedFd,
+    /// Allocation size in bytes (`glImportMemoryFdEXT`).
+    pub allocation: u64,
+    /// Buffer size in bytes (`glBufferStorageMemEXT`).
+    pub size: u64,
+    /// Dedicated allocation flag (`GL_DEDICATED_MEMORY_OBJECT_EXT`).
+    pub dedicated: bool,
+    /// Signaled by Vulkan when the frame in this buffer is ready to display.
+    pub ready: OwnedFd,
+    /// Signaled by the front end when it is done displaying this buffer.
+    pub released: OwnedFd,
+}
+
+/// Picture coordinates inside a previously exported [`SharedBufferExport`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedFrame {
+    /// Buffer id matching [`SharedBufferExport::id`].
+    pub id: u32,
+    /// Output width and height in pixels.
+    pub size: (u32, u32),
+    /// Byte offset of the first row inside the buffer (always 0).
+    pub offset: u64,
+    /// Row stride in bytes (`width * 4`).
+    pub stride: u32,
+}
+
+/// Output of one zero-copy Vulkan presentation step.
+#[derive(Debug)]
+pub struct SharedPresent {
+    /// Non-empty when buffers were freshly created or resized: the front end must import
+    /// these via `Screen::share` before calling `Screen::shared(frame)`.
+    pub new_buffers: Vec<SharedBufferExport>,
+    /// The frame just rendered into one of the shared buffers.
+    pub frame: SharedFrame,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotState {
+    Fresh,
+    Shown,
+}
+
+struct SharedSlot {
+    id: u32,
+    buffer: Buffer,
+    ready_sem: vk::Semaphore,
+    released_sem: vk::Semaphore,
+    display_set: vk::DescriptorSet,
+    fxaa_set: vk::DescriptorSet,
+    state: SlotState,
+}
+
+pub(crate) struct SharedRing {
+    slots: Vec<SharedSlot>,
+    capacity_bytes: u64,
+    next_id: u32,
+    cursor: usize,
+}
+
+impl SharedRing {
+    pub(crate) fn new() -> Self {
+        Self { slots: Vec::new(), capacity_bytes: 0, next_id: 1, cursor: 0 }
+    }
+
+    pub(crate) fn destroy_all(&mut self, vk: &VkContext) {
+        if self.slots.is_empty() {
+            return;
+        }
+        vk.wait_idle();
+        for slot in self.slots.drain(..) {
+            vk.free_descriptor_set(slot.display_set);
+            vk.free_descriptor_set(slot.fxaa_set);
+            vk.destroy_semaphore(slot.ready_sem);
+            vk.destroy_semaphore(slot.released_sem);
+            vk.destroy_buffer(slot.buffer);
+        }
+        self.capacity_bytes = 0;
+        self.cursor = 0;
+    }
+
+    /// Ensure the ring has 3 exportable buffers of at least `needed_bytes`, returning
+    /// any newly created exports for `Screen::share`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ensure_capacity(
+        &mut self,
+        vk: &VkContext,
+        needed_bytes: u64,
+        display_pipe: &ComputePipeline,
+        fxaa_pipe: &ComputePipeline,
+        vram_1x: &Buffer,
+        vram_hi: &Buffer,
+        fxaa_tmp: &Buffer,
+    ) -> Result<Vec<SharedBufferExport>, String> {
+        let aligned = needed_bytes.next_multiple_of(4096);
+        if !self.slots.is_empty() && self.capacity_bytes >= aligned {
+            return Ok(Vec::new());
+        }
+        self.destroy_all(vk);
+
+        let mut exports = Vec::with_capacity(RING_SLOTS);
+        for _ in 0..RING_SLOTS {
+            let id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+            let (buffer, handles) = vk.create_exportable_buffer(aligned)?;
+            let display_set =
+                vk.alloc_and_update_descriptor_set(display_pipe, &[vram_1x, vram_hi, &buffer])?;
+            let fxaa_set = vk.alloc_and_update_descriptor_set(fxaa_pipe, &[fxaa_tmp, &buffer])?;
+
+            exports.push(SharedBufferExport {
+                id,
+                memory: handles.memory_fd,
+                allocation: buffer.allocation_size,
+                size: buffer.size,
+                dedicated: buffer.dedicated,
+                ready: handles.ready_fd,
+                released: handles.released_fd,
+            });
+            self.slots.push(SharedSlot {
+                id,
+                buffer,
+                ready_sem: handles.ready_sem,
+                released_sem: handles.released_sem,
+                display_set,
+                fxaa_set,
+                state: SlotState::Fresh,
+            });
+        }
+        self.capacity_bytes = aligned;
+        self.cursor = 0;
+        Ok(exports)
+    }
+
+    /// Refresh descriptor sets after `vram_hi` or `fxaa_tmp` is resized.
+    pub(crate) fn rebind_sources(
+        &self,
+        vk: &VkContext,
+        vram_1x: &Buffer,
+        vram_hi: &Buffer,
+        fxaa_tmp: &Buffer,
+    ) {
+        for slot in &self.slots {
+            vk.update_descriptor_set(slot.display_set, &[vram_1x, vram_hi, &slot.buffer]);
+            vk.update_descriptor_set(slot.fxaa_set, &[fxaa_tmp, &slot.buffer]);
+        }
+    }
+
+    /// Pick the next ring slot and return copyable handles for recording.
+    pub(crate) fn next_slot(
+        &mut self,
+    ) -> (
+        u32,
+        vk::Buffer,
+        u64,
+        vk::DescriptorSet,
+        vk::DescriptorSet,
+        Option<vk::Semaphore>,
+        vk::Semaphore,
+        bool,
+    ) {
+        let idx = self.cursor;
+        self.cursor = (self.cursor + 1) % self.slots.len();
+        let slot = &mut self.slots[idx];
+        let needs_acquire = slot.state == SlotState::Shown;
+        let wait_sem = if needs_acquire { Some(slot.released_sem) } else { None };
+        slot.state = SlotState::Shown;
+        (
+            slot.id,
+            slot.buffer.handle,
+            slot.buffer.size,
+            slot.display_set,
+            slot.fxaa_set,
+            wait_sem,
+            slot.ready_sem,
+            needs_acquire,
+        )
+    }
+}

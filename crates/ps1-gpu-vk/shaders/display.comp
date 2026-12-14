@@ -1,0 +1,76 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Reads active display region (15-bit or 24-bit, 1x or Sx) into RGBA8 output buffer.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Vram1xBuf {
+    uint vram_1x[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer VramHiBuf {
+    uint vram_hi[];
+};
+
+layout(set = 0, binding = 2, std430) writeonly buffer OutBuf {
+    uint out_rgba[];
+};
+
+layout(push_constant) uniform Push {
+    uint base_x;     // 1x VRAM display X
+    uint base_y;     // 1x VRAM display Y
+    uint width_1x;   // 1x display width
+    uint height_1x;  // 1x display height
+    uint scale;      // 1, 2, or 4
+    uint flags;      // bit 0: disabled, bit 1: rgb24
+    uint stride_px;  // output stride in pixels (>= width_1x * scale)
+} pc;
+
+uint vram1x_byte(uint row_start, uint byte_x) {
+    uint half_val = vram_1x[row_start + ((byte_x >> 1u) & VRAM_MASK_X)];
+    return ((byte_x & 1u) == 0u) ? (half_val & 255u) : ((half_val >> 8u) & 255u);
+}
+
+void main() {
+    uint out_w = pc.width_1x * pc.scale;
+    uint out_h = pc.height_1x * pc.scale;
+    uint ox = gl_GlobalInvocationID.x;
+    uint oy = gl_GlobalInvocationID.y;
+    if (ox >= out_w || oy >= out_h) {
+        return;
+    }
+
+    uint dst_idx = oy * pc.stride_px + ox;
+    if ((pc.flags & 1u) != 0u) {
+        out_rgba[dst_idx] = 0xFF000000u;
+        return;
+    }
+
+    if ((pc.flags & 2u) != 0u) {
+        // 24-bit RGB display (always read from 1x VRAM byte stream, e.g. MDEC FMVs).
+        uint x1 = ox / pc.scale;
+        uint y1 = oy / pc.scale;
+        uint row = ((pc.base_y + y1) & VRAM_MASK_Y) << 10u;
+        uint byte_off = pc.base_x * 2u + x1 * 3u;
+        uint r = vram1x_byte(row, byte_off);
+        uint g = vram1x_byte(row, byte_off + 1u);
+        uint b = vram1x_byte(row, byte_off + 2u);
+        out_rgba[dst_idx] = r | (g << 8u) | (b << 16u) | 0xFF000000u;
+        return;
+    }
+
+    if (pc.scale == 1u) {
+        uint vx = (pc.base_x + ox) & VRAM_MASK_X;
+        uint vy = (pc.base_y + oy) & VRAM_MASK_Y;
+        out_rgba[dst_idx] = rgb555_to_rgba8(vram_1x[(vy << 10u) | vx]);
+    } else {
+        uint s = pc.scale;
+        uint hi_w = VRAM_WIDTH * s;
+        uint hi_h = VRAM_HEIGHT * s;
+        uint vx = (pc.base_x * s + ox) % hi_w;
+        uint vy = (pc.base_y * s + oy) % hi_h;
+        out_rgba[dst_idx] = rgb555_to_rgba8(vram_hi[vy * hi_w + vx]);
+    }
+}

@@ -1,0 +1,176 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// VRAM operations:
+// op == 0: CpuUpload (GP0 A0h) into vram_1x (and vram_hi when scale > 1, clearing hires block bits)
+// op == 1: VramCopy parallel (GP0 80h, non-overlapping)
+// op == 2: VramCopy serial (GP0 80h, overlapping exact scanline order, dispatched 1x1x1)
+// op == 3: Full 1x -> hi sync (after upload_full_vram or scale change)
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer Vram1xBuf {
+    uint vram_1x[];
+};
+
+layout(set = 0, binding = 1, std430) buffer VramHiBuf {
+    uint vram_hi[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer UploadBuf {
+    uint upload_data[];
+};
+
+layout(set = 0, binding = 3, std430) buffer HiresMaskBuf {
+    // 128 x 64 blocks (8x8 1x-pixels per bit) = 8192 bits = 256 uints.
+    uint hires_mask[];
+};
+
+layout(push_constant) uniform Push {
+    uint op;
+    uint src_x;
+    uint src_y;
+    uint dst_x;
+    uint dst_y;
+    uint w;
+    uint h;
+    uint flags; // bit 0: set_mask_bit, bit 1: check_mask_bit
+    uint scale; // 1, 2, or 4
+    uint upload_offset; // in halfwords
+} pc;
+
+void clear_hires_bit(uint vx, uint vy) {
+    uint bx = vx >> 3u;
+    uint by = vy >> 3u;
+    uint bit = (by << 7u) | bx;
+    atomicAnd(hires_mask[bit >> 5u], ~(1u << (bit & 31u)));
+}
+
+void write_hi_replicated(uint vx, uint vy, uint px15) {
+    uint s = pc.scale;
+    uint hi_w = VRAM_WIDTH * s;
+    uint base_x = vx * s;
+    uint base_y = vy * s;
+    for (uint sy = 0u; sy < s; sy++) {
+        uint row = (base_y + sy) * hi_w + base_x;
+        for (uint sx = 0u; sx < s; sx++) {
+            vram_hi[row + sx] = px15;
+        }
+    }
+}
+
+void main() {
+    uint set_mask = ((pc.flags & 1u) != 0u) ? 0x8000u : 0u;
+    bool check_mask = (pc.flags & 2u) != 0u;
+
+    if (pc.op == 0u) {
+        // CpuUpload: parallel over (w, h)
+        uint dx = gl_GlobalInvocationID.x;
+        uint dy = gl_GlobalInvocationID.y;
+        if (dx >= pc.w || dy >= pc.h) {
+            return;
+        }
+        uint vx = (pc.dst_x + dx) & VRAM_MASK_X;
+        uint vy = (pc.dst_y + dy) & VRAM_MASK_Y;
+        uint idx = (vy << 10u) | vx;
+
+        uint half_i = pc.upload_offset + dy * pc.w + dx;
+        uint packed = upload_data[half_i >> 1u];
+        uint half_val = ((half_i & 1u) == 0u) ? (packed & 0xFFFFu) : (packed >> 16u);
+
+        if (!check_mask || (vram_1x[idx] & 0x8000u) == 0u) {
+            uint out_px = half_val | set_mask;
+            vram_1x[idx] = out_px;
+            if (pc.scale > 1u) {
+                write_hi_replicated(vx, vy, out_px);
+                clear_hires_bit(vx, vy);
+            }
+        }
+    } else if (pc.op == 1u) {
+        // VramCopy parallel (non-overlapping)
+        uint dx = gl_GlobalInvocationID.x;
+        uint dy = gl_GlobalInvocationID.y;
+        if (dx >= pc.w || dy >= pc.h) {
+            return;
+        }
+        uint sx = (pc.src_x + dx) & VRAM_MASK_X;
+        uint sy = (pc.src_y + dy) & VRAM_MASK_Y;
+        uint tx = (pc.dst_x + dx) & VRAM_MASK_X;
+        uint ty = (pc.dst_y + dy) & VRAM_MASK_Y;
+        uint s_idx = (sy << 10u) | sx;
+        uint t_idx = (ty << 10u) | tx;
+
+        uint px = vram_1x[s_idx];
+        if (!check_mask || (vram_1x[t_idx] & 0x8000u) == 0u) {
+            vram_1x[t_idx] = px | set_mask;
+        }
+
+        if (pc.scale > 1u) {
+            uint s = pc.scale;
+            uint hi_w = VRAM_WIDTH * s;
+            for (uint ry = 0u; ry < s; ry++) {
+                uint s_row = (sy * s + ry) * hi_w + sx * s;
+                uint t_row = (ty * s + ry) * hi_w + tx * s;
+                for (uint rx = 0u; rx < s; rx++) {
+                    uint spx = vram_hi[s_row + rx];
+                    if (!check_mask || (vram_hi[t_row + rx] & 0x8000u) == 0u) {
+                        vram_hi[t_row + rx] = spx | set_mask;
+                    }
+                }
+            }
+            // Propagate hires bit if source block was hires.
+            uint sbit = ((sy >> 3u) << 7u) | (sx >> 3u);
+            if ((hires_mask[sbit >> 5u] & (1u << (sbit & 31u))) != 0u) {
+                uint tbit = ((ty >> 3u) << 7u) | (tx >> 3u);
+                atomicOr(hires_mask[tbit >> 5u], 1u << (tbit & 31u));
+            }
+        }
+    } else if (pc.op == 2u) {
+        // VramCopy serial (overlapping regions: exact scanline order).
+        if (gl_GlobalInvocationID.x != 0u || gl_GlobalInvocationID.y != 0u) {
+            return;
+        }
+        uint s = pc.scale;
+        uint hi_w = VRAM_WIDTH * s;
+        for (uint dy = 0u; dy < pc.h; dy++) {
+            uint sy = (pc.src_y + dy) & VRAM_MASK_Y;
+            uint ty = (pc.dst_y + dy) & VRAM_MASK_Y;
+            for (uint dx = 0u; dx < pc.w; dx++) {
+                uint sx = (pc.src_x + dx) & VRAM_MASK_X;
+                uint tx = (pc.dst_x + dx) & VRAM_MASK_X;
+                uint px = vram_1x[(sy << 10u) | sx];
+                uint t_idx = (ty << 10u) | tx;
+                if (!check_mask || (vram_1x[t_idx] & 0x8000u) == 0u) {
+                    vram_1x[t_idx] = px | set_mask;
+                }
+                if (s > 1u) {
+                    for (uint ry = 0u; ry < s; ry++) {
+                        uint s_row = (sy * s + ry) * hi_w + sx * s;
+                        uint t_row = (ty * s + ry) * hi_w + tx * s;
+                        for (uint rx = 0u; rx < s; rx++) {
+                            uint spx = vram_hi[s_row + rx];
+                            if (!check_mask || (vram_hi[t_row + rx] & 0x8000u) == 0u) {
+                                vram_hi[t_row + rx] = spx | set_mask;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if (pc.op == 3u) {
+        // Full 1x -> hi replication & clear hires_mask.
+        uint vx = gl_GlobalInvocationID.x;
+        uint vy = gl_GlobalInvocationID.y;
+        if (vx >= VRAM_WIDTH || vy >= VRAM_HEIGHT) {
+            return;
+        }
+        uint px = vram_1x[(vy << 10u) | vx];
+        if (pc.scale > 1u) {
+            write_hi_replicated(vx, vy, px);
+        }
+        if ((vx & 7u) == 0u && (vy & 7u) == 0u) {
+            clear_hires_bit(vx, vy);
+        }
+    }
+}

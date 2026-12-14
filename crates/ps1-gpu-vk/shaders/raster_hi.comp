@@ -1,0 +1,515 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Upscaled (2x / 4x) PlayStation GPU compute rasterizer with:
+// - Crack-free top-left scaled integer edge equations
+// - Exact 1x texture/CLUT addressing with Nearest, Bilinear, and Anisotropic filtering
+// - High-res render-to-texture sampling for 15bpp regions marked in hires_mask
+// - Full PS1 modulation, dithering, mask bit, and all 4 semi-transparency modes
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Vram1xBuf {
+    uint vram_1x[];
+};
+
+layout(set = 0, binding = 1, std430) buffer VramHiBuf {
+    uint vram_hi[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer PrimBuf {
+    GpuPrim prims[];
+};
+
+layout(set = 0, binding = 3, std430) buffer HiresMaskBuf {
+    uint hires_mask[];
+};
+
+layout(push_constant) uniform Push {
+    uint cmd_offset;
+    uint cmd_count;
+    int  tile_origin_x; // in 16px output tiles
+    int  tile_origin_y; // in 16px output tiles
+    uint scale;         // 2 or 4
+    uint filter_mode;   // 0 = Nearest, 1 = Bilinear
+    uint anisotropy;    // 1 = off, 2, 4, 8, 16
+} pc;
+
+shared uint s_mask[8];
+
+uint sample_texel_1x_raw(GpuPrim p, int u, int v) {
+    uint tu = uint(u) & 255u;
+    uint tv = uint(v) & 255u;
+    if ((p.flags & FLAG_HAS_TEXWIN) != 0u) {
+        uint wm_x = p.texwin & 255u;
+        uint wm_y = (p.texwin >> 8u) & 255u;
+        uint wo_x = (p.texwin >> 16u) & 255u;
+        uint wo_y = (p.texwin >> 24u) & 255u;
+        tu = (tu & wm_x) | wo_x;
+        tv = (tv & wm_y) | wo_y;
+    }
+
+    uint page_x = p.tpage_xy & 0xFFFFu;
+    uint page_y = p.tpage_xy >> 16u;
+    uint depth  = (p.flags >> 11u) & 3u;
+    uint vy = (page_y + tv) & VRAM_MASK_Y;
+    uint row = vy << 10u;
+
+    if (depth == 0u) {
+        uint vx = (page_x + (tu >> 2u)) & VRAM_MASK_X;
+        uint word = vram_1x[row | vx];
+        uint idx = (word >> ((tu & 3u) << 2u)) & 15u;
+        uint cx = ((p.clut_xy & 0xFFFFu) + idx) & VRAM_MASK_X;
+        uint cy = (p.clut_xy >> 16u) & VRAM_MASK_Y;
+        return vram_1x[(cy << 10u) | cx];
+    } else if (depth == 1u) {
+        uint vx = (page_x + (tu >> 1u)) & VRAM_MASK_X;
+        uint word = vram_1x[row | vx];
+        uint idx = (word >> ((tu & 1u) << 3u)) & 255u;
+        uint cx = ((p.clut_xy & 0xFFFFu) + idx) & VRAM_MASK_X;
+        uint cy = (p.clut_xy >> 16u) & VRAM_MASK_Y;
+        return vram_1x[(cy << 10u) | cx];
+    } else {
+        uint vx = (page_x + tu) & VRAM_MASK_X;
+        return vram_1x[row | vx];
+    }
+}
+
+// Check if a 15bpp texel lies inside a hires-rendered 8x8 block; if so, sample vram_hi directly.
+bool try_sample_hires_15bpp(GpuPrim p, float uf, float vf, out uint out_px) {
+    uint depth = (p.flags >> 11u) & 3u;
+    if (depth < 2u) {
+        return false;
+    }
+    uint tu = uint(int(floor(uf))) & 255u;
+    uint tv = uint(int(floor(vf))) & 255u;
+    if ((p.flags & FLAG_HAS_TEXWIN) != 0u) {
+        uint wm_x = p.texwin & 255u;
+        uint wm_y = (p.texwin >> 8u) & 255u;
+        uint wo_x = (p.texwin >> 16u) & 255u;
+        uint wo_y = (p.texwin >> 24u) & 255u;
+        tu = (tu & wm_x) | wo_x;
+        tv = (tv & wm_y) | wo_y;
+    }
+    uint page_x = p.tpage_xy & 0xFFFFu;
+    uint page_y = p.tpage_xy >> 16u;
+    uint vx = (page_x + tu) & VRAM_MASK_X;
+    uint vy = (page_y + tv) & VRAM_MASK_Y;
+    uint bit = ((vy >> 3u) << 7u) | (vx >> 3u);
+    if ((hires_mask[bit >> 5u] & (1u << (bit & 31u))) == 0u) {
+        return false;
+    }
+    uint s = pc.scale;
+    float frac_u = clamp(fract(uf), 0.0, 0.999);
+    float frac_v = clamp(fract(vf), 0.0, 0.999);
+    uint hx = vx * s + uint(frac_u * float(s));
+    uint hy = vy * s + uint(frac_v * float(s));
+    out_px = vram_hi[hy * (VRAM_WIDTH * s) + hx];
+    return true;
+}
+
+vec3 unpack_rgb555_f(uint px) {
+    return vec3(float(px & 31u), float((px >> 5u) & 31u), float((px >> 10u) & 31u));
+}
+
+// Bilinear 2x2 texel filter respecting PS1 zero-texel transparency and STP bit.
+// Returns (rgb5 in 0..31, alpha: >0 if opaque/visible, stp_bit in w: 0 or 1).
+vec4 sample_bilinear(GpuPrim p, float uf, float vf) {
+    float fu = uf - 0.5;
+    float fv = vf - 0.5;
+    int u0 = int(floor(fu));
+    int v0 = int(floor(fv));
+    float wx = fu - float(u0);
+    float wy = fv - float(v0);
+
+    uint t00 = sample_texel_1x_raw(p, u0,     v0);
+    uint t10 = sample_texel_1x_raw(p, u0 + 1, v0);
+    uint t01 = sample_texel_1x_raw(p, u0,     v0 + 1);
+    uint t11 = sample_texel_1x_raw(p, u0 + 1, v0 + 1);
+
+    // Center nearest texel determines alpha cutoff and STP bit to avoid halo fringes.
+    uint center = sample_texel_1x_raw(p, int(floor(uf)), int(floor(vf)));
+    if (center == 0u) {
+        return vec4(0.0);
+    }
+
+    float w00 = (t00 != 0u) ? (1.0 - wx) * (1.0 - wy) : 0.0;
+    float w10 = (t10 != 0u) ? wx * (1.0 - wy) : 0.0;
+    float w01 = (t01 != 0u) ? (1.0 - wx) * wy : 0.0;
+    float w11 = (t11 != 0u) ? wx * wy : 0.0;
+    float wsum = w00 + w10 + w01 + w11;
+    if (wsum <= 1e-5) {
+        return vec4(unpack_rgb555_f(center), ((center & 0x8000u) != 0u) ? 1.0 : 0.0);
+    }
+    vec3 rgb = (
+        unpack_rgb555_f(t00) * w00 +
+        unpack_rgb555_f(t10) * w10 +
+        unpack_rgb555_f(t01) * w01 +
+        unpack_rgb555_f(t11) * w11
+    ) / wsum;
+    return vec4(rgb, ((center & 0x8000u) != 0u) ? 1.0 : 0.0);
+}
+
+// Sample textured color with Nearest, Bilinear, or Anisotropic filtering.
+// Returns true if visible, writing 5-bit RGB (0..31) and tex_stp (0 or 0x8000).
+bool sample_filtered_tex(
+    GpuPrim p,
+    float uf,
+    float vf,
+    vec2 duv_dx,
+    vec2 duv_dy,
+    bool allow_aniso,
+    out ivec3 out_rgb5,
+    out uint out_stp
+) {
+    uint hires_px;
+    if (try_sample_hires_15bpp(p, uf, vf, hires_px)) {
+        if (hires_px == 0u) {
+            return false;
+        }
+        out_rgb5 = ivec3(int(hires_px & 31u), int((hires_px >> 5u) & 31u), int((hires_px >> 10u) & 31u));
+        out_stp = hires_px & 0x8000u;
+        return true;
+    }
+
+    if (pc.filter_mode == 0u && (!allow_aniso || pc.anisotropy <= 1u)) {
+        uint texel = sample_texel_1x_raw(p, int(floor(uf)), int(floor(vf)));
+        if (texel == 0u) {
+            return false;
+        }
+        out_rgb5 = ivec3(int(texel & 31u), int((texel >> 5u) & 31u), int((texel >> 10u) & 31u));
+        out_stp = texel & 0x8000u;
+        return true;
+    }
+
+    uint center = sample_texel_1x_raw(p, int(floor(uf)), int(floor(vf)));
+    if (center == 0u) {
+        return false;
+    }
+    out_stp = center & 0x8000u;
+
+    if (allow_aniso && pc.anisotropy > 1u) {
+        float lx = length(duv_dx);
+        float ly = length(duv_dy);
+        vec2 major = (lx >= ly) ? duv_dx : duv_dy;
+        float maj_len = max(lx, ly);
+        float min_len = max(min(lx, ly), 1e-4);
+        int taps = clamp(int(ceil(maj_len / min_len)), 1, int(pc.anisotropy));
+        if (taps > 1 && maj_len > 0.25) {
+            vec3 acc = vec3(0.0);
+            float wsum = 0.0;
+            for (int t = 0; t < taps; t++) {
+                float frac = (float(t) + 0.5) / float(taps) - 0.5;
+                vec2 uv_t = vec2(uf, vf) + major * frac;
+                if (pc.filter_mode != 0u) {
+                    vec4 s = sample_bilinear(p, uv_t.x, uv_t.y);
+                    // Only accumulate non-transparent samples.
+                    uint c_t = sample_texel_1x_raw(p, int(floor(uv_t.x)), int(floor(uv_t.y)));
+                    if (c_t != 0u) {
+                        acc += s.xyz;
+                        wsum += 1.0;
+                    }
+                } else {
+                    uint c_t = sample_texel_1x_raw(p, int(floor(uv_t.x)), int(floor(uv_t.y)));
+                    if (c_t != 0u) {
+                        acc += unpack_rgb555_f(c_t);
+                        wsum += 1.0;
+                    }
+                }
+            }
+            if (wsum > 0.0) {
+                vec3 avg = acc / wsum;
+                out_rgb5 = clamp(ivec3(round(avg)), ivec3(0), ivec3(31));
+                return true;
+            }
+        }
+    }
+
+    if (pc.filter_mode != 0u) {
+        vec4 s = sample_bilinear(p, uf, vf);
+        out_rgb5 = clamp(ivec3(round(s.xyz)), ivec3(0), ivec3(31));
+        return true;
+    }
+
+    out_rgb5 = ivec3(int(center & 31u), int((center >> 5u) & 31u), int((center >> 10u) & 31u));
+    return true;
+}
+
+void write_shaded_hi(
+    inout uint dst_px,
+    int x,
+    int y,
+    int r8,
+    int g8,
+    int b8,
+    bool semi_trans,
+    uint blend_mode,
+    bool dither,
+    uint set_mask,
+    bool check_mask
+) {
+    if (check_mask && (dst_px & 0x8000u) != 0u) {
+        return;
+    }
+    if (dither) {
+        int d = dither_offset(x, y);
+        r8 = clamp(r8 + d, 0, 255);
+        g8 = clamp(g8 + d, 0, 255);
+        b8 = clamp(b8 + d, 0, 255);
+    }
+    int r5 = r8 >> 3;
+    int g5 = g8 >> 3;
+    int b5 = b8 >> 3;
+    if (semi_trans) {
+        ivec3 bl = blend_5bit(dst_px, r5, g5, b5, blend_mode);
+        r5 = bl.x;
+        g5 = bl.y;
+        b5 = bl.z;
+    }
+    dst_px = pack_rgb555(r5, g5, b5, set_mask);
+}
+
+void write_textured_hi(
+    inout uint dst_px,
+    int x,
+    int y,
+    ivec3 tex5,
+    uint tex_stp,
+    int sr,
+    int sg,
+    int sb,
+    bool raw_tex,
+    bool semi_trans,
+    uint blend_mode,
+    bool dither,
+    uint set_mask,
+    bool check_mask
+) {
+    if (check_mask && (dst_px & 0x8000u) != 0u) {
+        return;
+    }
+    bool do_blend = semi_trans && (tex_stp != 0u);
+    uint out_mask = tex_stp | set_mask;
+
+    int r5, g5, b5;
+    if (raw_tex) {
+        r5 = tex5.x;
+        g5 = tex5.y;
+        b5 = tex5.z;
+    } else if (dither) {
+        int d = dither_offset(x, y);
+        r5 = clamp(((tex5.x * sr) >> 4) + d, 0, 255) >> 3;
+        g5 = clamp(((tex5.y * sg) >> 4) + d, 0, 255) >> 3;
+        b5 = clamp(((tex5.z * sb) >> 4) + d, 0, 255) >> 3;
+    } else {
+        r5 = min((tex5.x * sr) >> 7, 31);
+        g5 = min((tex5.y * sg) >> 7, 31);
+        b5 = min((tex5.z * sb) >> 7, 31);
+    }
+
+    if (do_blend) {
+        ivec3 bl = blend_5bit(dst_px, r5, g5, b5, blend_mode);
+        r5 = bl.x;
+        g5 = bl.y;
+        b5 = bl.z;
+    }
+    dst_px = pack_rgb555(r5, g5, b5, out_mask);
+}
+
+void main() {
+    int s = int(pc.scale);
+    float inv_s = 1.0 / float(s);
+    int hi_w = int(VRAM_WIDTH) * s;
+    int hi_h = int(VRAM_HEIGHT) * s;
+
+    uint tid = gl_LocalInvocationIndex;
+    int tile_x0 = (pc.tile_origin_x + int(gl_WorkGroupID.x)) * 16;
+    int tile_y0 = (pc.tile_origin_y + int(gl_WorkGroupID.y)) * 16;
+    int tile_x1 = tile_x0 + 15;
+    int tile_y1 = tile_y0 + 15;
+
+    int x_hi = tile_x0 + int(gl_LocalInvocationID.x);
+    int y_hi = tile_y0 + int(gl_LocalInvocationID.y);
+    bool in_vram = (x_hi >= 0 && x_hi < hi_w && y_hi >= 0 && y_hi < hi_h);
+    uint hi_idx = uint(y_hi) * uint(hi_w) + uint(x_hi);
+    uint cur_px = in_vram ? vram_hi[hi_idx] : 0u;
+    bool touched = false;
+
+    for (uint chunk = 0u; chunk < pc.cmd_count; chunk += 256u) {
+        if (tid < 8u) {
+            s_mask[tid] = 0u;
+        }
+        barrier();
+
+        uint local_i = chunk + tid;
+        if (local_i < pc.cmd_count) {
+            GpuPrim p = prims[pc.cmd_offset + local_i];
+            int p_min_x = p.min_x * s;
+            int p_min_y = p.min_y * s;
+            int p_max_x = (p.max_x + 1) * s - 1;
+            int p_max_y = (p.max_y + 1) * s - 1;
+            if (p_min_x <= tile_x1 && p_max_x >= tile_x0 &&
+                p_min_y <= tile_y1 && p_max_y >= tile_y0) {
+                atomicOr(s_mask[tid >> 5u], 1u << (tid & 31u));
+            }
+        }
+        barrier();
+
+        if (in_vram) {
+            for (uint w = 0u; w < 8u; w++) {
+                uint bits = s_mask[w];
+                while (bits != 0u) {
+                    uint bit = uint(findLSB(bits));
+                    bits &= bits - 1u;
+                    uint idx = pc.cmd_offset + chunk + (w << 5u) + bit;
+                    GpuPrim p = prims[idx];
+
+                    int p_min_x = p.min_x * s;
+                    int p_min_y = p.min_y * s;
+                    int p_max_x = (p.max_x + 1) * s - 1;
+                    int p_max_y = (p.max_y + 1) * s - 1;
+                    if (x_hi < p_min_x || x_hi > p_max_x || y_hi < p_min_y || y_hi > p_max_y) {
+                        continue;
+                    }
+
+                    uint flags = p.flags;
+                    bool check_mask = (flags & FLAG_CHECK_MASK) != 0u;
+                    uint set_mask   = ((flags & FLAG_SET_MASK) != 0u) ? 0x8000u : 0u;
+                    bool semi_trans = (flags & FLAG_SEMI_TRANS) != 0u;
+                    bool dither     = (flags & FLAG_DITHER) != 0u;
+                    uint blend_mode = (flags >> 9u) & 3u;
+
+                    if (p.kind == PRIM_QUICK_FILL) {
+                        cur_px = uint(p.p0) & 0x7FFFu;
+                        touched = true;
+                    } else if (p.kind == PRIM_TRIANGLE) {
+                        int dx_hi = x_hi - p_min_x;
+                        int dy_hi = y_hi - p_min_y;
+                        // Unbiased edge at (min_x, min_y) scaled by S, plus exact top-left bias.
+                        int w0 = (p.e0_w - p.p0) * s + p.e0_a * dx_hi + p.e0_b * dy_hi + p.p0;
+                        int w1 = (p.e1_w - p.p1) * s + p.e1_a * dx_hi + p.e1_b * dy_hi + p.p1;
+                        int w2 = (p.e2_w - p.p2) * s + p.e2_a * dx_hi + p.e2_b * dy_hi + p.p2;
+                        if ((w0 | w1 | w2) < 0) {
+                            continue;
+                        }
+
+                        bool textured = (flags & FLAG_TEXTURED) != 0u;
+                        bool raw_tex  = (flags & FLAG_RAW_TEX) != 0u;
+                        bool gouraud  = (flags & FLAG_GOURAUD) != 0u;
+                        bool const_c  = (flags & FLAG_CONST_RGB) != 0u;
+
+                        float dx_f = float(dx_hi) * inv_s;
+                        float dy_f = float(dy_hi) * inv_s;
+
+                        int r8, g8, b8;
+                        if (gouraud && !const_c && (!textured || !raw_tex)) {
+                            r8 = clamp(int(floor((float(p.r_row) + float(p.r_dx) * dx_f + float(p.r_dy) * dy_f) * (1.0 / 4096.0))), 0, 255);
+                            g8 = clamp(int(floor((float(p.g_row) + float(p.g_dx) * dx_f + float(p.g_dy) * dy_f) * (1.0 / 4096.0))), 0, 255);
+                            b8 = clamp(int(floor((float(p.b_row) + float(p.b_dx) * dx_f + float(p.b_dy) * dy_f) * (1.0 / 4096.0))), 0, 255);
+                        } else {
+                            r8 = p.aux0 & 255;
+                            g8 = (p.aux0 >> 8) & 255;
+                            b8 = (p.aux0 >> 16) & 255;
+                        }
+
+                        if (!textured) {
+                            write_shaded_hi(
+                                cur_px, x_hi, y_hi, r8, g8, b8,
+                                semi_trans, blend_mode, dither, set_mask, check_mask
+                            );
+                        } else {
+                            float uf = (float(p.u_row) + float(p.u_dx) * dx_f + float(p.u_dy) * dy_f) * (1.0 / 4096.0);
+                            float vf = (float(p.v_row) + float(p.v_dx) * dx_f + float(p.v_dy) * dy_f) * (1.0 / 4096.0);
+                            vec2 duv_dx = vec2(float(p.u_dx), float(p.v_dx)) * (inv_s / 4096.0);
+                            vec2 duv_dy = vec2(float(p.u_dy), float(p.v_dy)) * (inv_s / 4096.0);
+                            ivec3 tex5;
+                            uint tex_stp;
+                            if (sample_filtered_tex(p, uf, vf, duv_dx, duv_dy, true, tex5, tex_stp)) {
+                                write_textured_hi(
+                                    cur_px, x_hi, y_hi, tex5, tex_stp, r8, g8, b8,
+                                    raw_tex, semi_trans, blend_mode, dither, set_mask, check_mask
+                                );
+                            }
+                        }
+                        touched = true;
+                    } else if (p.kind == PRIM_LINE) {
+                        int steps = p.aux2;
+                        int step_hi = 0;
+                        bool hit = false;
+                        int x1 = x_hi / s;
+                        int y1 = y_hi / s;
+                        if (steps == 0) {
+                            hit = (x1 == p.aux0 && y1 == p.aux1);
+                        } else if ((flags & FLAG_LINE_Y_MAJOR) == 0u) {
+                            int steps_hi = steps * s;
+                            step_hi = (x_hi - p.aux0 * s) * p.aux3;
+                            if (step_hi >= 0 && step_hi <= steps_hi) {
+                                int py_hi = int(round((float(p.e0_b) + float(p.e1_b) * (float(step_hi) * inv_s)) * (float(s) / 4096.0)));
+                                hit = (abs(y_hi - py_hi) < s);
+                            }
+                        } else {
+                            int steps_hi = steps * s;
+                            step_hi = (y_hi - p.aux1 * s) * p.aux3;
+                            if (step_hi >= 0 && step_hi <= steps_hi) {
+                                int px_hi = int(round((float(p.e0_a) + float(p.e1_a) * (float(step_hi) * inv_s)) * (float(s) / 4096.0)));
+                                hit = (abs(x_hi - px_hi) < s);
+                            }
+                        }
+                        if (hit) {
+                            float step_f = float(step_hi) * inv_s;
+                            int r8, g8, b8;
+                            if ((flags & FLAG_GOURAUD) != 0u) {
+                                r8 = clamp(int(floor((float(p.r_row) + float(p.r_dx) * step_f) * (1.0 / 4096.0))), 0, 255);
+                                g8 = clamp(int(floor((float(p.g_row) + float(p.g_dx) * step_f) * (1.0 / 4096.0))), 0, 255);
+                                b8 = clamp(int(floor((float(p.b_row) + float(p.b_dx) * step_f) * (1.0 / 4096.0))), 0, 255);
+                            } else {
+                                r8 = p.r_row >> 12;
+                                g8 = p.g_row >> 12;
+                                b8 = p.b_row >> 12;
+                            }
+                            write_shaded_hi(
+                                cur_px, x_hi, y_hi, r8, g8, b8,
+                                semi_trans, blend_mode, dither, set_mask, check_mask
+                            );
+                            touched = true;
+                        }
+                    } else if (p.kind == PRIM_RECT) {
+                        bool textured = (flags & FLAG_TEXTURED) != 0u;
+                        bool raw_tex  = (flags & FLAG_RAW_TEX) != 0u;
+                        int r8 = p.r_row;
+                        int g8 = p.g_row;
+                        int b8 = p.b_row;
+                        if (!textured) {
+                            write_shaded_hi(
+                                cur_px, x_hi, y_hi, r8, g8, b8,
+                                semi_trans, blend_mode, false, set_mask, check_mask
+                            );
+                        } else {
+                            float uf = float(p.u_row) + (float(x_hi) * inv_s - float(p.aux0)) * float(p.u_dx);
+                            float vf = float(p.v_row) + (float(y_hi) * inv_s - float(p.aux1)) * float(p.v_dy);
+                            ivec3 tex5;
+                            uint tex_stp;
+                            if (sample_filtered_tex(p, uf, vf, vec2(0.0), vec2(0.0), false, tex5, tex_stp)) {
+                                write_textured_hi(
+                                    cur_px, x_hi, y_hi, tex5, tex_stp, r8, g8, b8,
+                                    raw_tex, semi_trans, blend_mode, false, set_mask, check_mask
+                                );
+                            }
+                        }
+                        touched = true;
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (in_vram && touched) {
+        vram_hi[hi_idx] = cur_px;
+        uint vx1 = uint(x_hi) / pc.scale;
+        uint vy1 = uint(y_hi) / pc.scale;
+        uint bit = ((vy1 >> 3u) << 7u) | (vx1 >> 3u);
+        atomicOr(hires_mask[bit >> 5u], 1u << (bit & 31u));
+    }
+}
