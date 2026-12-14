@@ -54,6 +54,17 @@ pub trait PgxpBusHook: GtePrecisionHook + Send {
     /// in exact MIPS pipeline order (`Memory + CPU` mode).
     fn on_cpu_gpr_move(&mut self, dst: u8, src: u8, val: u32, pending_reg: u8);
 
+    /// Propagate a left-shifted GPR `dst <- src << shamt` (`SLL`, `Memory + CPU` mode).
+    fn on_cpu_gpr_sll(&mut self, dst: u8, src: u8, shamt: u8, val: u32, pending_reg: u8);
+
+    /// Propagate an arithmetic right shift `dst <- (src as i32) >> shamt` (`SRA`,
+    /// `Memory + CPU` mode).
+    fn on_cpu_gpr_sra(&mut self, dst: u8, src: u8, shamt: u8, val: u32, pending_reg: u8);
+
+    /// Propagate a low-bit flag update on a left-shifted GPR shadow when the upper payload bits
+    /// are unchanged (`Memory + CPU` mode).
+    fn on_cpu_gpr_flag_op(&mut self, dst: u8, src_a: u8, src_b: u8, val: u32, pending_reg: u8);
+
     /// Invalidate GPR shadow `dst` after a non-copy ALU write, committing `pending_reg`
     /// (`Memory + CPU` mode).
     fn on_cpu_gpr_invalidate(&mut self, dst: u8, pending_reg: u8);

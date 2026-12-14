@@ -1370,9 +1370,7 @@ impl Gpu {
                         self.draw_area_y2,
                     ];
                     let tri0_pgxp = if has_pgxp
-                        && pgxp_verts[0].valid
-                        && pgxp_verts[1].valid
-                        && pgxp_verts[2].valid
+                        && (pgxp_verts[0].valid || pgxp_verts[1].valid || pgxp_verts[2].valid)
                     {
                         Some([pgxp_verts[0], pgxp_verts[1], pgxp_verts[2]])
                     } else {
@@ -1394,9 +1392,7 @@ impl Gpu {
                     });
                     if quad {
                         let tri1_pgxp = if has_pgxp
-                            && pgxp_verts[1].valid
-                            && pgxp_verts[2].valid
-                            && pgxp_verts[3].valid
+                            && (pgxp_verts[1].valid || pgxp_verts[2].valid || pgxp_verts[3].valid)
                         {
                             Some([pgxp_verts[1], pgxp_verts[2], pgxp_verts[3]])
                         } else {

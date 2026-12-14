@@ -671,6 +671,16 @@ void write_textured_hi(
     dst_px = pack_rgb555(r5, g5, b5, out_mask);
 }
 
+// Evaluate signed edge function (b - a) x (p - a) symmetrically across reversed shared edges.
+// Canonicalizing endpoint order guarantees edge(b, a, p) == -edge(a, b, p) bit-for-bit in
+// IEEE-754 so adjacent PGXP triangles cannot leave 1-subpixel rounding pinholes along shared edges.
+float pgxp_edge_eval(vec2 a, vec2 b, vec2 p) {
+    if (a.y < b.y || (a.y == b.y && a.x < b.x)) {
+        return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+    }
+    return -((a.x - b.x) * (p.y - b.y) - (a.y - b.y) * (p.x - b.x));
+}
+
 void main() {
     int s = int(pc.scale);
     float inv_s = 1.0 / float(s);
@@ -747,12 +757,11 @@ void main() {
                     } else if (p.kind == PRIM_TRIANGLE) {
                         if ((flags & FLAG_PGXP) != 0u) {
                             GpuPgxpPrim gp = pgxp_prims[idx];
-                            float px = float(x_hi) * inv_s;
-                            float py = float(y_hi) * inv_s;
+                            vec2 p_pos = vec2(float(x_hi) * inv_s, float(y_hi) * inv_s);
 
-                            float fw0 = (gp.v2.x - gp.v1.x) * (py - gp.v1.y) - (gp.v2.y - gp.v1.y) * (px - gp.v1.x);
-                            float fw1 = (gp.v0.x - gp.v2.x) * (py - gp.v2.y) - (gp.v0.y - gp.v2.y) * (px - gp.v2.x);
-                            float fw2 = (gp.v1.x - gp.v0.x) * (py - gp.v0.y) - (gp.v1.y - gp.v0.y) * (px - gp.v0.x);
+                            float fw0 = pgxp_edge_eval(gp.v1.xy, gp.v2.xy, p_pos);
+                            float fw1 = pgxp_edge_eval(gp.v2.xy, gp.v0.xy, p_pos);
+                            float fw2 = pgxp_edge_eval(gp.v0.xy, gp.v1.xy, p_pos);
 
                             uint tl = gp.attrs.w >> 24u;
                             bool in0 = ((tl & 1u) != 0u) ? (fw0 >= 0.0) : (fw0 > 0.0);

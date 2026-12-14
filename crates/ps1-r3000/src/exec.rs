@@ -98,6 +98,9 @@ enum StepWrite {
 enum CpuShadowOp {
     None,
     Move(u8),
+    ShiftLeft(u8, u8),
+    ShiftRightArith(u8, u8),
+    FlagOp(u8, u8),
     LoadMfc2(u8),
     LoadWord(u32),
 }
@@ -625,8 +628,13 @@ impl Cpu {
 
             // Shifts
             op::SLL => {
-                if CPU_HOOK && instr.shamt() == 0 {
-                    shadow_op = CpuShadowOp::Move(instr.rt_u8());
+                if CPU_HOOK {
+                    let sh = instr.shamt();
+                    if sh == 0 {
+                        shadow_op = CpuShadowOp::Move(instr.rt_u8());
+                    } else {
+                        shadow_op = CpuShadowOp::ShiftLeft(instr.rt_u8(), sh as u8);
+                    }
                 }
                 StepWrite::Reg(instr.rd_u8(), self.regs[instr.rt()] << instr.shamt())
             }
@@ -637,8 +645,13 @@ impl Cpu {
                 StepWrite::Reg(instr.rd_u8(), self.regs[instr.rt()] >> instr.shamt())
             }
             op::SRA => {
-                if CPU_HOOK && instr.shamt() == 0 {
-                    shadow_op = CpuShadowOp::Move(instr.rt_u8());
+                if CPU_HOOK {
+                    let sh = instr.shamt();
+                    if sh == 0 {
+                        shadow_op = CpuShadowOp::Move(instr.rt_u8());
+                    } else {
+                        shadow_op = CpuShadowOp::ShiftRightArith(instr.rt_u8(), sh as u8);
+                    }
                 }
                 StepWrite::Reg(
                     instr.rd_u8(),
@@ -867,6 +880,8 @@ impl Cpu {
                                 shadow_op = CpuShadowOp::Move(instr.rs_u8());
                             } else if instr.rs_u8() == 0 {
                                 shadow_op = CpuShadowOp::Move(instr.rt_u8());
+                            } else {
+                                shadow_op = CpuShadowOp::FlagOp(instr.rs_u8(), instr.rt_u8());
                             }
                         }
                         if rd != 0 { StepWrite::Reg(rd, sum as u32) } else { StepWrite::None }
@@ -880,6 +895,8 @@ impl Cpu {
                         shadow_op = CpuShadowOp::Move(instr.rs_u8());
                     } else if instr.rs_u8() == 0 {
                         shadow_op = CpuShadowOp::Move(instr.rt_u8());
+                    } else {
+                        shadow_op = CpuShadowOp::FlagOp(instr.rs_u8(), instr.rt_u8());
                     }
                 }
                 StepWrite::Reg(
@@ -900,18 +917,30 @@ impl Cpu {
                 instr.rd_u8(),
                 self.regs[instr.rs()].wrapping_sub(self.regs[instr.rt()]),
             ),
-            op::AND => StepWrite::Reg(instr.rd_u8(), self.regs[instr.rs()] & self.regs[instr.rt()]),
+            op::AND => {
+                if CPU_HOOK {
+                    shadow_op = CpuShadowOp::FlagOp(instr.rs_u8(), instr.rt_u8());
+                }
+                StepWrite::Reg(instr.rd_u8(), self.regs[instr.rs()] & self.regs[instr.rt()])
+            }
             op::OR => {
                 if CPU_HOOK {
                     if instr.rt_u8() == 0 || instr.rs_u8() == instr.rt_u8() {
                         shadow_op = CpuShadowOp::Move(instr.rs_u8());
                     } else if instr.rs_u8() == 0 {
                         shadow_op = CpuShadowOp::Move(instr.rt_u8());
+                    } else {
+                        shadow_op = CpuShadowOp::FlagOp(instr.rs_u8(), instr.rt_u8());
                     }
                 }
                 StepWrite::Reg(instr.rd_u8(), self.regs[instr.rs()] | self.regs[instr.rt()])
             }
-            op::XOR => StepWrite::Reg(instr.rd_u8(), self.regs[instr.rs()] ^ self.regs[instr.rt()]),
+            op::XOR => {
+                if CPU_HOOK {
+                    shadow_op = CpuShadowOp::FlagOp(instr.rs_u8(), instr.rt_u8());
+                }
+                StepWrite::Reg(instr.rd_u8(), self.regs[instr.rs()] ^ self.regs[instr.rt()])
+            }
             op::NOR => {
                 StepWrite::Reg(instr.rd_u8(), !(self.regs[instr.rs()] | self.regs[instr.rt()]))
             }
@@ -928,16 +957,24 @@ impl Cpu {
             op::ADDI => match (self.regs[instr.rs()] as i32).checked_add(instr.imm() as i32) {
                 Some(sum) => {
                     let rt = instr.rt_u8();
-                    if CPU_HOOK && instr.imm() == 0 {
-                        shadow_op = CpuShadowOp::Move(instr.rs_u8());
+                    if CPU_HOOK {
+                        if instr.imm() == 0 {
+                            shadow_op = CpuShadowOp::Move(instr.rs_u8());
+                        } else {
+                            shadow_op = CpuShadowOp::FlagOp(instr.rs_u8(), 0);
+                        }
                     }
                     if rt != 0 { StepWrite::Reg(rt, sum as u32) } else { StepWrite::None }
                 }
                 None => trap_exception!(Exception::Overflow, 0),
             },
             op::ADDIU => {
-                if CPU_HOOK && instr.imm() == 0 {
-                    shadow_op = CpuShadowOp::Move(instr.rs_u8());
+                if CPU_HOOK {
+                    if instr.imm() == 0 {
+                        shadow_op = CpuShadowOp::Move(instr.rs_u8());
+                    } else {
+                        shadow_op = CpuShadowOp::FlagOp(instr.rs_u8(), 0);
+                    }
                 }
                 StepWrite::Reg(instr.rt_u8(), self.regs[instr.rs()].wrapping_add(instr.imm()))
             }
@@ -948,16 +985,29 @@ impl Cpu {
             op::SLTIU => {
                 StepWrite::Reg(instr.rt_u8(), u32::from(self.regs[instr.rs()] < instr.imm()))
             }
-            op::ANDI => StepWrite::Reg(instr.rt_u8(), self.regs[instr.rs()] & instr.imm()),
+            op::ANDI => {
+                if CPU_HOOK {
+                    shadow_op = CpuShadowOp::FlagOp(instr.rs_u8(), 0);
+                }
+                StepWrite::Reg(instr.rt_u8(), self.regs[instr.rs()] & instr.imm())
+            }
             op::ORI => {
-                if CPU_HOOK && instr.imm() == 0 {
-                    shadow_op = CpuShadowOp::Move(instr.rs_u8());
+                if CPU_HOOK {
+                    if instr.imm() == 0 {
+                        shadow_op = CpuShadowOp::Move(instr.rs_u8());
+                    } else {
+                        shadow_op = CpuShadowOp::FlagOp(instr.rs_u8(), 0);
+                    }
                 }
                 StepWrite::Reg(instr.rt_u8(), self.regs[instr.rs()] | instr.imm())
             }
             op::XORI => {
-                if CPU_HOOK && instr.imm() == 0 {
-                    shadow_op = CpuShadowOp::Move(instr.rs_u8());
+                if CPU_HOOK {
+                    if instr.imm() == 0 {
+                        shadow_op = CpuShadowOp::Move(instr.rs_u8());
+                    } else {
+                        shadow_op = CpuShadowOp::FlagOp(instr.rs_u8(), 0);
+                    }
                 }
                 StepWrite::Reg(instr.rt_u8(), self.regs[instr.rs()] ^ instr.imm())
             }
@@ -1512,13 +1562,19 @@ impl Cpu {
         if CPU_HOOK {
             let preg = (pending_load >> 32) as u8;
             match outcome {
-                StepWrite::Reg(dst, val) => {
-                    if let CpuShadowOp::Move(src) = shadow_op {
-                        bus.on_cpu_gpr_move(dst, src, val, preg);
-                    } else {
-                        bus.on_cpu_gpr_invalidate(dst, preg);
+                StepWrite::Reg(dst, val) => match shadow_op {
+                    CpuShadowOp::Move(src) => bus.on_cpu_gpr_move(dst, src, val, preg),
+                    CpuShadowOp::ShiftLeft(src, shamt) => {
+                        bus.on_cpu_gpr_sll(dst, src, shamt, val, preg);
                     }
-                }
+                    CpuShadowOp::ShiftRightArith(src, shamt) => {
+                        bus.on_cpu_gpr_sra(dst, src, shamt, val, preg);
+                    }
+                    CpuShadowOp::FlagOp(src_a, src_b) => {
+                        bus.on_cpu_gpr_flag_op(dst, src_a, src_b, val, preg);
+                    }
+                    _ => bus.on_cpu_gpr_invalidate(dst, preg),
+                },
                 StepWrite::None => {
                     if preg != 0 {
                         bus.on_cpu_commit_load_delay(preg);

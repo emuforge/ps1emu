@@ -255,6 +255,31 @@ pub trait Bus {
     #[inline(always)]
     fn on_cpu_gpr_move(&mut self, _dst: u8, _src: u8, _val: u32, _pending_reg: u8) {}
 
+    /// Propagate a left-shifted GPR `dst <- src << shamt` (`SLL` with `shamt > 0`), committing
+    /// `pending_reg`. Used when games shift a packed `SXY` word left to pack clip flags into the
+    /// low bits.
+    #[inline(always)]
+    fn on_cpu_gpr_sll(&mut self, _dst: u8, _src: u8, _shamt: u8, _val: u32, _pending_reg: u8) {}
+
+    /// Propagate an arithmetic right shift `dst <- (src as i32) >> shamt` (`SRA` with
+    /// `shamt > 0`), committing `pending_reg`. Restores a previously left-shifted `SXY` shadow.
+    #[inline(always)]
+    fn on_cpu_gpr_sra(&mut self, _dst: u8, _src: u8, _shamt: u8, _val: u32, _pending_reg: u8) {}
+
+    /// Propagate a low-bit flag update (`ADDI`/`ADDIU`/`ORI`/`ANDI`/`XORI`/`ADD`/`ADDU`/`OR`/
+    /// `AND`/`XOR`) on a left-shifted GPR shadow when the upper shifted payload bits are
+    /// unchanged, committing `pending_reg`.
+    #[inline(always)]
+    fn on_cpu_gpr_flag_op(
+        &mut self,
+        _dst: u8,
+        _src_a: u8,
+        _src_b: u8,
+        _val: u32,
+        _pending_reg: u8,
+    ) {
+    }
+
     /// Invalidate GPR shadow `dst` after a non-copy register write, committing `pending_reg`.
     #[inline(always)]
     fn on_cpu_gpr_invalidate(&mut self, _dst: u8, _pending_reg: u8) {}

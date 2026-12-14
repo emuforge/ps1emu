@@ -1127,3 +1127,60 @@ fn vulkan_4x_uv_sampling_prevents_right_edge_seams_and_bilinear_black_fringes() 
         }
     }
 }
+
+#[test]
+fn vulkan_4x_partial_pgxp_shared_edge_is_crack_free() {
+    let Some((_sw, mut vk)) = open_pair() else { return };
+
+    vk.write_gp1(0x0300_0000);
+    vk.write_gp1(0x0800_0001);
+    vk.write_gp1(0x0500_0000);
+    vk.write_gp0(0xE300_0000);
+    vk.write_gp0(0xE400_0000 | (239 << 10) | 319);
+    vk.write_gp0(0xE500_0000);
+    vk.set_render_config(RenderConfig {
+        scale: 4,
+        pgxp_perspective: true,
+        ..RenderConfig::default()
+    });
+
+    // Clear background to bright green (RGB8 = 0, 255, 0) so any crack along the shared
+    // diagonal edge immediately stands out.
+    vk.write_gp0(0x0200_FF00);
+    vk.write_gp0(0);
+    vk.write_gp0((240 << 16) | 320);
+
+    // Two adjacent solid-red triangles sharing diagonal edge A(20, 20) -> B(60, 60):
+    // - Tri 1 (A, B, C) has full sub-pixel PGXP vertices.
+    // - Tri 2 (A, B, D) shares A and B (PGXP-valid) while D(20, 60) is CPU-computed (no PGXP).
+    let pa = Some(PgxpVert { x: 20.85, y: 20.75, z: 200.0, valid: true });
+    let pb = Some(PgxpVert { x: 60.90, y: 60.80, z: 240.0, valid: true });
+    let pc = Some(PgxpVert { x: 60.80, y: 20.70, z: 220.0, valid: true });
+
+    // Tri 1: full PGXP
+    vk.write_gp0_pgxp(0x2000_00FF, None);
+    vk.write_gp0_pgxp((20 << 16) | 20, pa);
+    vk.write_gp0_pgxp((20 << 16) | 60, pc);
+    vk.write_gp0_pgxp((60 << 16) | 60, pb);
+
+    // Tri 2: partial PGXP (A and B valid, D integer-only)
+    vk.write_gp0_pgxp(0x2000_00FF, None);
+    vk.write_gp0_pgxp((20 << 16) | 20, pa);
+    vk.write_gp0_pgxp((60 << 16) | 60, pb);
+    vk.write_gp0_pgxp((60 << 16) | 20, None);
+
+    let mut rgba = Vec::new();
+    let (w, _) = vk.present_rgba(&mut rgba);
+    // Interior box [24..56] x [24..56] in 1x coords -> [96..224] x [96..224] at 4x crosses the
+    // entire shared diagonal edge A -> B and must be 100% solid red with zero green cracks.
+    for y in 96..224 {
+        for x in 96..224 {
+            let i = (y * w + x) * 4;
+            let (r, g, b) = (rgba[i], rgba[i + 1], rgba[i + 2]);
+            assert!(
+                r > 200 && g < 16 && b < 16,
+                "crack along shared full/partial PGXP edge at 4x pixel ({x}, {y}): rgb=({r},{g},{b})"
+            );
+        }
+    }
+}

@@ -1598,6 +1598,27 @@ impl Bus for BusState {
     }
 
     #[inline(always)]
+    fn on_cpu_gpr_sll(&mut self, dst: u8, src: u8, shamt: u8, val: u32, pending_reg: u8) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_cpu_gpr_sll(dst, src, shamt, val, pending_reg);
+        }
+    }
+
+    #[inline(always)]
+    fn on_cpu_gpr_sra(&mut self, dst: u8, src: u8, shamt: u8, val: u32, pending_reg: u8) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_cpu_gpr_sra(dst, src, shamt, val, pending_reg);
+        }
+    }
+
+    #[inline(always)]
+    fn on_cpu_gpr_flag_op(&mut self, dst: u8, src_a: u8, src_b: u8, val: u32, pending_reg: u8) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_cpu_gpr_flag_op(dst, src_a, src_b, val, pending_reg);
+        }
+    }
+
+    #[inline(always)]
     fn on_cpu_gpr_invalidate(&mut self, dst: u8, pending_reg: u8) {
         if let Some(pgxp) = self.pgxp.as_mut() {
             pgxp.on_cpu_gpr_invalidate(dst, pending_reg);

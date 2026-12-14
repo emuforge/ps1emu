@@ -283,12 +283,43 @@ pub(crate) fn pack_draw_cmd_into(
             let mut v1 = v[1];
             let mut v2 = v[2];
 
-            // Validate optional PGXP vertices (all 3 must be finite with positive Z).
-            let valid_pgxp = if let (Some(pv), Some(_)) = (pgxp, dst_pgxp.as_ref()) {
-                if pv.iter().all(|p| {
-                    p.valid && p.x.is_finite() && p.y.is_finite() && p.z.is_finite() && p.z > 0.0
-                }) {
-                    Some(pv)
+            // Validate optional PGXP vertices:
+            // - When all 3 vertices carry finite `(x, y)` and finite positive `z`, use full PGXP
+            //   (including perspective-correct interpolation and optional depth testing).
+            // - When 1 or 2 vertices are PGXP-valid and the remaining vertices are CPU-computed
+            //   (e.g. LOD-morphed or subdivided terrain vertices), preserve the valid PGXP `(x, y)`
+            //   coordinates and fall back to exact integer `(v[i].x as f32, v[i].y as f32)` on the
+            //   non-PGXP vertices so shared edges match adjacent triangles without sub-pixel cracks.
+            //   Perspective correction and depth testing are disabled on partially-valid triangles
+            //   because the non-PGXP vertex has no authoritative Z.
+            let valid_pgxp = if let (Some(mut pv), Some(_)) = (pgxp, dst_pgxp.as_ref()) {
+                let mut any_valid = false;
+                let mut all_valid_z = true;
+                let mut ok = true;
+                for (i, p) in pv.iter_mut().enumerate() {
+                    if p.valid {
+                        if !p.x.is_finite() || !p.y.is_finite() {
+                            ok = false;
+                            break;
+                        }
+                        any_valid = true;
+                        if !p.z.is_finite() || p.z <= 0.0 {
+                            all_valid_z = false;
+                        }
+                    } else {
+                        all_valid_z = false;
+                        p.x = v[i].x as f32;
+                        p.y = v[i].y as f32;
+                        p.z = 1.0;
+                    }
+                }
+                if ok && any_valid {
+                    if !all_valid_z {
+                        for p in &mut pv {
+                            p.z = 1.0;
+                        }
+                    }
+                    Some((pv, all_valid_z))
                 } else {
                     None
                 }
@@ -297,7 +328,7 @@ pub(crate) fn pack_draw_cmd_into(
             };
 
             let (raw_min_x, raw_max_x, raw_min_y, raw_max_y, pgxp_wound) =
-                if let Some(mut pv) = valid_pgxp {
+                if let Some((mut pv, all_valid_z)) = valid_pgxp {
                     // Match PS1 GP0 hardware span rejection on integer (post-GTE-clamp) vertices
                     // so valid unclamped `preserve_projection` triangles near the camera are kept.
                     let int_min_x = v0.x.min(v1.x).min(v2.x);
@@ -325,7 +356,7 @@ pub(crate) fn pack_draw_cmd_into(
                         f_max_x.ceil().clamp(-16384.0, 16384.0) as i32,
                         f_min_y.floor().clamp(-16384.0, 16384.0) as i32,
                         f_max_y.ceil().clamp(-16384.0, 16384.0) as i32,
-                        Some(pv),
+                        Some((pv, all_valid_z)),
                     )
                 } else {
                     let raw_min_x = v0.x.min(v1.x).min(v2.x);
@@ -558,12 +589,12 @@ pub(crate) fn pack_draw_cmd_into(
             if const_rgb {
                 flags |= FLAG_CONST_RGB;
             }
-            if let (Some(pv), Some(pgxp_out)) = (pgxp_wound, dst_pgxp) {
+            if let (Some((pv, all_valid_z)), Some(pgxp_out)) = (pgxp_wound, dst_pgxp) {
                 flags |= FLAG_PGXP;
-                if pgxp_perspective {
+                if all_valid_z && pgxp_perspective {
                     flags |= FLAG_PGXP_PERSP;
                 }
-                if pgxp_depth_buffer {
+                if all_valid_z && pgxp_depth_buffer {
                     flags |= FLAG_PGXP_DEPTH;
                 }
                 let tl_mask = u32::from(pgxp_edge_is_top_left(pv[1].x, pv[1].y, pv[2].x, pv[2].y))
@@ -1216,5 +1247,83 @@ mod tests {
             .is_none(),
             "triangle exceeding PS1 GP0 integer span >= 1024 must be rejected"
         );
+    }
+
+    #[test]
+    fn partial_pgxp_triangle_preserves_valid_vertices_and_disables_perspective_and_depth() {
+        use ps1_gpu::{PgxpVert, Vertex};
+
+        let tex = TexParams {
+            page_x: 0,
+            page_y: 0,
+            clut_x: 0,
+            clut_y: 0,
+            depth: 2,
+            blend_mode: 0,
+            win_mask_x: 0xFF,
+            win_mask_y: 0xFF,
+            win_off_x: 0,
+            win_off_y: 0,
+        };
+        let mut prim_buf = [0u8; GPU_PRIM_BYTES];
+        let mut bbox_buf = [0u8; GPU_BBOX_BYTES];
+        let mut pgxp_buf = [0u8; GPU_PGXP_BYTES];
+
+        // v0 and v2 carry valid sub-pixel PGXP coords; v1 is CPU-computed (valid = false).
+        let partial_tri = GpuDrawCmd::Triangle {
+            v: [
+                Vertex { x: 10, y: 10, r: 255, g: 255, b: 255, u: 0, v: 0 },
+                Vertex { x: 40, y: 10, r: 255, g: 255, b: 255, u: 16, v: 0 },
+                Vertex { x: 10, y: 40, r: 255, g: 255, b: 255, u: 0, v: 16 },
+            ],
+            gouraud: false,
+            textured: true,
+            raw_tex: false,
+            semi_trans: false,
+            dither: false,
+            semi_trans_mode: 0,
+            set_mask_bit: false,
+            check_mask_bit: false,
+            draw_area: [0, 0, 319, 239],
+            tex,
+            pgxp: Some([
+                PgxpVert { x: 10.75, y: 10.25, z: 200.0, valid: true },
+                PgxpVert::default(),
+                PgxpVert { x: 10.5, y: 40.875, z: 250.0, valid: true },
+            ]),
+        };
+
+        assert!(
+            pack_draw_cmd_into(
+                &partial_tri,
+                &mut prim_buf,
+                &mut bbox_buf,
+                Some(&mut pgxp_buf),
+                true,
+                true,
+            )
+            .is_some()
+        );
+        let flags = u32::from_ne_bytes(prim_buf[5 * 4..6 * 4].try_into().unwrap());
+        assert_ne!(flags & FLAG_PGXP, 0, "partial PGXP triangle must keep FLAG_PGXP");
+        assert_eq!(
+            flags & FLAG_PGXP_PERSP,
+            0,
+            "partial PGXP triangle without valid Z on all vertices must disable perspective"
+        );
+        assert_eq!(
+            flags & FLAG_PGXP_DEPTH,
+            0,
+            "partial PGXP triangle without valid Z on all vertices must disable depth testing"
+        );
+        let v0x = f32::from_bits(u32::from_ne_bytes(pgxp_buf[0..4].try_into().unwrap()));
+        let v0y = f32::from_bits(u32::from_ne_bytes(pgxp_buf[4..8].try_into().unwrap()));
+        let v1x = f32::from_bits(u32::from_ne_bytes(pgxp_buf[16..20].try_into().unwrap()));
+        let v1y = f32::from_bits(u32::from_ne_bytes(pgxp_buf[20..24].try_into().unwrap()));
+        let v2x = f32::from_bits(u32::from_ne_bytes(pgxp_buf[32..36].try_into().unwrap()));
+        let v2y = f32::from_bits(u32::from_ne_bytes(pgxp_buf[36..40].try_into().unwrap()));
+        assert_eq!((v0x, v0y), (10.75, 10.25));
+        assert_eq!((v1x, v1y), (40.0, 10.0));
+        assert_eq!((v2x, v2y), (10.5, 40.875));
     }
 }

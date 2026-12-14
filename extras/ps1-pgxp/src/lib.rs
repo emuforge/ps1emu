@@ -41,6 +41,14 @@ pub const PGXP_FLAG_VALID_ALL: u32 = PGXP_FLAG_VALID_XY | PGXP_FLAG_VALID_Z;
 /// [`PgxpConfig::preserve_projection`] retained unclamped floating-point coordinates.
 pub const PGXP_FLAG_CLAMPED: u32 = 1 << 2;
 
+/// Bit shift of the 4-bit left-shift count packed in [`PgxpValue::flags`] when a game
+/// shifts a packed `SXY` word left (`SLL`) to store flag bits in the low bits before
+/// restoring it with `SRA`.
+const PGXP_SHIFT_POS: u32 = 8;
+
+/// Bitmask of the 4-bit left-shift count in [`PgxpValue::flags`].
+const PGXP_SHIFT_MASK: u32 = 0xF << PGXP_SHIFT_POS;
+
 /// PGXP geometry tracking mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PgxpMode {
@@ -149,14 +157,33 @@ impl PgxpValue {
             && self.z > 0.0
     }
 
+    /// Return the current left-shift count (`0..=15`) tracked for packed-flag `SLL`/`SRA` sequences.
+    #[inline]
+    const fn shift(&self) -> u8 {
+        ((self.flags & PGXP_SHIFT_MASK) >> PGXP_SHIFT_POS) as u8
+    }
+
+    /// Return a copy of this shadow entry with its tracked left-shift count updated to `shift`
+    /// and its expected packed 32-bit word set to `raw_xy`.
+    #[inline]
+    const fn with_shift(self, shift: u8, raw_xy: u32) -> Self {
+        Self {
+            x: self.x,
+            y: self.y,
+            z: self.z,
+            flags: (self.flags & !PGXP_SHIFT_MASK) | (((shift as u32) & 0xF) << PGXP_SHIFT_POS),
+            raw_xy,
+        }
+    }
+
     /// Validate this shadow entry against a 32-bit GP0 vertex `word` within `tolerance` pixels.
     ///
-    /// Rejects stale, overwritten, non-positive-Z, or out-of-tolerance entries so 2D sprites
-    /// and HUD overlays cleanly fall back to exact PlayStation integer coordinates.
+    /// Rejects stale, shifted, overwritten, non-positive-Z, or out-of-tolerance entries so 2D
+    /// sprites and HUD overlays cleanly fall back to exact PlayStation integer coordinates.
     #[must_use]
     #[inline]
     pub fn validate(&self, word: u32, tolerance: f32) -> Option<PgxpVert> {
-        if !self.is_valid() || self.raw_xy != word {
+        if !self.is_valid() || self.shift() != 0 || self.raw_xy != word {
             return None;
         }
         if (self.flags & PGXP_FLAG_CLAMPED) == 0 {
@@ -622,6 +649,76 @@ impl PgxpBusHook for PgxpState {
     }
 
     #[inline]
+    fn on_cpu_gpr_sll(&mut self, dst: u8, src: u8, shamt: u8, val: u32, pending_reg: u8) {
+        let src_val = self.gpr_shadow[(src & 31) as usize];
+        self.commit_pending_unless(pending_reg, dst);
+        if dst != 0 {
+            let new_shift = src_val.shift().saturating_add(shamt);
+            let entry = if src_val.is_valid()
+                && shamt > 0
+                && new_shift <= 15
+                && src_val.raw_xy.wrapping_shl(u32::from(shamt)) == val
+                && ((val as i32) >> shamt) as u32 == src_val.raw_xy
+            {
+                src_val.with_shift(new_shift, val)
+            } else {
+                PgxpValue::INVALID
+            };
+            self.gpr_shadow[(dst & 31) as usize] = entry;
+        }
+    }
+
+    #[inline]
+    fn on_cpu_gpr_sra(&mut self, dst: u8, src: u8, shamt: u8, val: u32, pending_reg: u8) {
+        let src_val = self.gpr_shadow[(src & 31) as usize];
+        self.commit_pending_unless(pending_reg, dst);
+        if dst != 0 {
+            let cur_shift = src_val.shift();
+            let entry = if src_val.is_valid()
+                && shamt > 0
+                && shamt <= cur_shift
+                && ((src_val.raw_xy as i32) >> shamt) as u32 == val
+            {
+                src_val.with_shift(cur_shift - shamt, val)
+            } else {
+                PgxpValue::INVALID
+            };
+            self.gpr_shadow[(dst & 31) as usize] = entry;
+        }
+    }
+
+    #[inline]
+    fn on_cpu_gpr_flag_op(&mut self, dst: u8, src_a: u8, src_b: u8, val: u32, pending_reg: u8) {
+        let a = self.gpr_shadow[(src_a & 31) as usize];
+        let b =
+            if src_b != 0 { self.gpr_shadow[(src_b & 31) as usize] } else { PgxpValue::INVALID };
+        self.commit_pending_unless(pending_reg, dst);
+        if dst != 0 {
+            let a_shifted = a.is_valid() && a.shift() > 0;
+            let b_shifted = b.is_valid() && b.shift() > 0;
+            // Preserve only when a single operand holds a left-shifted vertex word and the
+            // arithmetic/bitwise operation left all upper coordinate bits untouched.
+            let candidate = match (a_shifted, b_shifted) {
+                (true, false) => Some(a),
+                (false, true) => Some(b),
+                (true, true) if src_a == src_b => Some(a),
+                _ => None,
+            };
+            let entry = if let Some(src_val) = candidate {
+                let k = src_val.shift();
+                if ((val as i32) >> k) == ((src_val.raw_xy as i32) >> k) {
+                    src_val.with_shift(k, val)
+                } else {
+                    PgxpValue::INVALID
+                }
+            } else {
+                PgxpValue::INVALID
+            };
+            self.gpr_shadow[(dst & 31) as usize] = entry;
+        }
+    }
+
+    #[inline]
     fn on_cpu_gpr_invalidate(&mut self, dst: u8, pending_reg: u8) {
         self.commit_pending_unless(pending_reg, dst);
         if dst != 0 {
@@ -642,7 +739,11 @@ impl PgxpBusHook for PgxpState {
     #[inline]
     fn on_cpu_mtc2(&mut self, src: u8, gte_reg: u8, val: u32) {
         let gpr = self.gpr_shadow[(src & 31) as usize];
-        let entry = if gpr.is_valid() && gpr.raw_xy == val { gpr } else { PgxpValue::INVALID };
+        let entry = if gpr.is_valid() && gpr.shift() == 0 && gpr.raw_xy == val {
+            gpr
+        } else {
+            PgxpValue::INVALID
+        };
         self.write_gte_shadow(gte_reg, entry, val);
     }
 
@@ -1046,10 +1147,12 @@ mod tests {
 
         let tris = recorded.lock().unwrap();
         assert_eq!(tris.len(), 1);
-        assert!(
-            tris[0].0.is_none(),
-            "overwritten RAM vertex must invalidate PGXP shadow and fall back to integer"
+        let verts = tris[0].0.expect(
+            "untouched PGXP vertices must stay attached while invalidated vertex falls back",
         );
+        assert!(verts[0].valid, "untouched vertex 0 must retain valid PGXP");
+        assert!(!verts[1].valid, "overwritten RAM vertex must invalidate its PGXP shadow entry");
+        assert!(verts[2].valid, "untouched vertex 2 must retain valid PGXP");
         assert_eq!(tris[0].1[1], (50, 60));
     }
 
@@ -1263,5 +1366,136 @@ mod tests {
             raw_xy: pack_sxy_pair([100, 50]),
         };
         assert!(drifted.validate(pack_sxy_pair([100, 50]), 2.0).is_none());
+    }
+
+    #[test]
+    fn pgxp_memory_cpu_mode_tracks_sll_flag_packing_and_sra_unpacking() {
+        const fn insn_sll(rd: u32, rt: u32, sh: u32) -> u32 {
+            (rt << 16) | (rd << 11) | (sh << 6)
+        }
+        const fn insn_sra(rd: u32, rt: u32, sh: u32) -> u32 {
+            (rt << 16) | (rd << 11) | (sh << 6) | 0x03
+        }
+        const fn insn_and(rd: u32, rs: u32, rt: u32) -> u32 {
+            (rs << 21) | (rt << 16) | (rd << 11) | 0x24
+        }
+
+        let mut sys = System::default();
+        sys.cpu.cop0.sr |= 1 << 30;
+        sys.cpu.icache.control = 1 << 11;
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        sys.set_gpu_backend(Some(Box::new(RecordingBackend {
+            triangles: Arc::clone(&recorded),
+            config: RenderConfig::default(),
+        })));
+        sys.set_pgxp(Some(Box::new(PgxpState::new(PgxpConfig {
+            mode: PgxpMode::MemoryCpu,
+            vertex_cache: false,
+            ..PgxpConfig::default()
+        }))));
+
+        sys.bus.gpu.write_gp0(0xE300_0000);
+        sys.bus.gpu.write_gp0(0xE400_0000 | (239 << 10) | 319);
+        sys.bus.gpu.write_gp0(0xE500_0000);
+        let expected = setup_subpixel_gte(&mut sys.bus.gte);
+
+        // Exercises SLL 5 -> low-bit flag packing (ADDIU / ORI) -> SW -> LW -> SRA 5 -> DMA2,
+        // plus verifying that AND across two distinct packed vertices or carrying past bit 4
+        // invalidates cleanly.
+        let prog = [
+            insn_rtpt(),
+            insn_lui(4, 0x8002), // $a0 = 0x8002_0000 (DMA packet + vertex buffer)
+            insn_lui(5, 0x1F80), // $a1 = 0x1F80_0000 (I/O)
+            insn_mfc2(8, 12),    // $t0 <- SXY0
+            insn_mfc2(9, 13),    // $t1 <- SXY1
+            insn_mfc2(10, 14),   // $t2 <- SXY2
+            0,                   // nop (commit $t2)
+            // Shift left by 5 and pack frustum-clipping flag bits into bits 0..4.
+            insn_sll(11, 8, 5),       // $t3 = SXY0 << 5
+            insn_addiu(11, 11, 1),    // bit 0 flag
+            insn_addiu(11, 11, 4),    // bit 2 flag (total flags = 5 < 32)
+            insn_sll(12, 9, 5),       // $t4 = SXY1 << 5
+            insn_ori(12, 12, 0x13),   // low 5-bit flags
+            insn_sll(13, 10, 5),      // $t5 = SXY2 << 5
+            insn_addiu(13, 13, 0x0F), // low 4-bit flags
+            // Store packed words to RAM and reload them.
+            insn_sw(11, 4, 0x0100),
+            insn_sw(12, 4, 0x0104),
+            insn_sw(13, 4, 0x0108),
+            insn_lw(16, 4, 0x0100), // $s0
+            insn_lw(17, 4, 0x0104), // $s1
+            insn_lw(18, 4, 0x0108), // $s2
+            0,                      // nop (commit $s2)
+            // Combine two distinct packed vertices with AND (clip test) -> must invalidate $s4.
+            insn_and(20, 16, 17),
+            // Carry past bit 4 into coordinate bits -> must invalidate $s5.
+            insn_addiu(21, 16, 32),
+            // Unpack with SRA 5 back to exact SXY0..SXY2.
+            insn_sra(16, 16, 5),
+            insn_sra(17, 17, 5),
+            insn_sra(18, 18, 5),
+            insn_sra(20, 20, 5),
+            insn_sra(21, 21, 5),
+            // Build DMA2 linked-list packet #1 (valid unpacked vertices) -> packet #2 (corrupted).
+            insn_lui(22, 0x0402),
+            insn_ori(22, 22, 0x0040), // next = 0x0002_0040, len = 4
+            insn_sw(22, 4, 0),
+            insn_lui(23, 0x2000),
+            insn_ori(23, 23, 0x00FF),
+            insn_sw(23, 4, 4),
+            insn_sw(16, 4, 8),
+            insn_sw(17, 4, 12),
+            insn_sw(18, 4, 16),
+            // Packet #2 at 0x8002_0040 uses $s4 (AND of two vertices) and $s5 (carry-corrupted).
+            insn_lui(22, 0x04FF),
+            insn_ori(22, 22, 0xFFFF),
+            insn_sw(22, 4, 0x40),
+            insn_sw(23, 4, 0x44),
+            insn_sw(20, 4, 0x48),
+            insn_sw(21, 4, 0x4C),
+            insn_sw(20, 4, 0x50),
+            // Trigger DMA2
+            insn_ori(24, 0, 0x0800),
+            insn_sw(24, 5, 0x10F0),
+            insn_lui(25, 0x0002),
+            insn_sw(25, 5, 0x10A0),
+            insn_sw(0, 5, 0x10A4),
+            insn_lui(26, 0x0100),
+            insn_ori(26, 26, 0x0401),
+            insn_sw(26, 5, 0x10A8),
+            insn_beq_self(),
+            0,
+        ];
+        write_code(&mut sys, 0x8001_0000, &prog);
+        sys.cpu.set_pc(0x8001_0000);
+        sys.run_cycles(300);
+
+        let tris = recorded.lock().unwrap();
+        assert_eq!(tris.len(), 2);
+        let pgxp_verts = tris[0]
+            .0
+            .expect("SLL 5 + low-bit flag packing + RAM + SRA 5 must preserve PGXP coordinates");
+        for (i, &(ex, ey, ez)) in expected.iter().enumerate() {
+            assert!(pgxp_verts[i].valid, "v{i} must be valid");
+            assert!((pgxp_verts[i].x - ex).abs() < 1e-3, "v{i}.x mismatch");
+            assert!((pgxp_verts[i].y - ey).abs() < 1e-3, "v{i}.y mismatch");
+            assert!((pgxp_verts[i].z - ez).abs() < 1e-3, "v{i}.z mismatch");
+        }
+        assert!(
+            tris[1].0.is_none(),
+            "AND of distinct shifted vertices and carry past shift bits must invalidate PGXP"
+        );
+
+        // Shifted shadow entry must never validate directly against a raw GP0 word.
+        let shifted = PgxpValue {
+            x: 100.25,
+            y: 50.5,
+            z: 64.0,
+            flags: PGXP_FLAG_VALID_ALL,
+            raw_xy: pack_sxy_pair([100, 50]),
+        }
+        .with_shift(5, pack_sxy_pair([100, 50]) << 5);
+        assert!(shifted.validate(pack_sxy_pair([100, 50]) << 5, 2.0).is_none());
     }
 }
