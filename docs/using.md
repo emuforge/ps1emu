@@ -87,7 +87,7 @@ optional extras default to Off (or stock hardware behavior) with zero overhead w
 
 | Setting | Values (default first) | Applies | Notes |
 |---|---|---|---|
-| CPU | `Automatic`, `JIT`, `Interpreter` | Immediately | Native x86-64 Unix only; `Automatic` uses the cycle-exact `ps1-r3000-jit` (falling back to interpreter when `PGXP = Memory + CPU`) |
+| CPU | `Automatic`, `JIT`, `Interpreter` | Immediately | Native x86-64 Unix only; `Automatic` uses the cycle-exact `ps1-r3000-jit` (including with `PGXP = Memory` and `PGXP = Memory + CPU`) |
 | GPU | `Automatic`, `GPU (Vulkan)`, `CPU (Software)` | Immediately | Native builds only; `Automatic` prefers Vulkan 1.1 and falls back to exact 1x CPU software |
 | Render scale | `1x`, `2x`, `4x` | Immediately | Native Vulkan only; `1x` matches the software GPU bit-for-bit |
 | Texture filtering | `Nearest`, `Bilinear` | Immediately | Native Vulkan at `2x`/`4x` |
@@ -96,7 +96,7 @@ optional extras default to Off (or stock hardware behavior) with zero overhead w
 | Anti-aliasing (FXAA) | `Off`, `On` | Immediately | Native Vulkan post-process pass |
 | Downsampling (SSAA) | `Off`, `Box (1x SSAA)`, `Adaptive` | Immediately | Native Vulkan extra (`ps1-downsample`); box-averages upscaled output back to 1x (or 240p/480i adaptively) |
 | Color depth & dithering | `Native (15-bit + Dither)`, `Scaled Dithering (15-bit)`, `15-bit (No Dither)`, `True Color (24-bit)` | Immediately | Extra (`ps1-truecolor`); works on both Vulkan and CPU software GPU |
-| PGXP | `Off`, `Memory`, `Memory + CPU` | Immediately | Extra (`ps1-pgxp`); sub-pixel GTE vertex precision (`Memory` works with JIT; `Memory + CPU` tracks CPU register moves in interpreter mode) |
+| PGXP | `Off`, `Memory`, `Memory + CPU` | Immediately | Extra (`ps1-pgxp`); sub-pixel GTE vertex precision (`Memory` and `Memory + CPU` both run on the native JIT and interpreter) |
 | PGXP perspective correction | `Off`, `On` | Immediately | Perspective-correct `1/z` UV and Gouraud interpolation when PGXP is active |
 | PGXP culling correction | `Off`, `On` | Immediately | Re-evaluates GTE `NCLIP` with float coordinates when PGXP is active |
 | PGXP depth buffer (experimental) | `Off`, `On` | Immediately | Per-pixel Z-buffer test on Vulkan (`scale > 1`); off by default because games using painter's-algorithm skyboxes or layered 2D banners can clip behind closer fake Z |

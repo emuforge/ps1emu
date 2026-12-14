@@ -360,6 +360,12 @@ impl BusState {
         self.pgxp.as_deref().is_some_and(PgxpBusHook::needs_cpu_tracking)
     }
 
+    /// Bitmask of currently valid PGXP CPU GPR shadows (bits `1..=31` = GPRs, bit `0` = pending load).
+    #[inline(always)]
+    pub fn pgxp_gpr_shadow_mask(&self) -> u32 {
+        self.pgxp.as_deref().map_or(0, PgxpBusHook::gpr_shadow_mask)
+    }
+
     /// Reset any attached PGXP shadow state.
     pub fn reset_pgxp(&mut self) {
         if let Some(pgxp) = self.pgxp.as_mut() {

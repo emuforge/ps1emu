@@ -567,6 +567,13 @@ impl Asm {
         self.emit_u32(imm);
     }
 
+    pub(crate) fn test32_mi(&mut self, base: Reg, disp: i32, imm: u32) {
+        self.rex(false, 0, 0, base.hi());
+        self.emit(0xF7);
+        self.modrm_disp(0, base, disp);
+        self.emit_u32(imm);
+    }
+
     /// `setcc dst8` followed by `movzx dst32, dst8`.
     pub(crate) fn setcc_zext32(&mut self, cc: Cc, dst: Reg) {
         let force = matches!(dst, Reg::Rsp | Reg::Rbp | Reg::Rsi | Reg::Rdi);

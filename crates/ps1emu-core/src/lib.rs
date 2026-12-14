@@ -254,9 +254,7 @@ impl System {
     pub fn run_cycles(&mut self, cycles: u64) {
         let target = self.cpu.cycles.saturating_add(cycles);
         while self.cpu.cycles < target {
-            if let Some(runner) = self.cpu_runner.as_mut()
-                && !self.bus.pgxp_needs_cpu()
-            {
+            if let Some(runner) = self.cpu_runner.as_mut() {
                 runner.run_until(&mut self.cpu, &mut self.bus, target);
             } else {
                 self.cpu.run_until(&mut self.bus, target);
@@ -277,9 +275,7 @@ impl System {
             + 10_000;
         let deadline = self.cpu.cycles.saturating_add(max_cycles);
         while self.bus.frame_count == start_frame && self.cpu.cycles < deadline {
-            if let Some(runner) = self.cpu_runner.as_mut()
-                && !self.bus.pgxp_needs_cpu()
-            {
+            if let Some(runner) = self.cpu_runner.as_mut() {
                 runner.run_until(&mut self.cpu, &mut self.bus, deadline);
             } else {
                 self.cpu.run_until(&mut self.bus, deadline);

@@ -223,6 +223,8 @@ pub struct PgxpState {
     sz_shadow: [f32; 4],
     gpr_shadow: [PgxpValue; 32],
     pending_gpr_load: (u8, PgxpValue),
+    /// Bitmask of valid GPR shadows (bits `1..=31`) and valid pending load shadow (bit `0`).
+    gpr_valid_mask: u32,
     vertex_cache: Vec<PgxpValue>,
     direct_gp0_pending: Option<PgxpValue>,
     tolerance: f32,
@@ -256,6 +258,7 @@ impl PgxpState {
             sz_shadow: [0.0; 4],
             gpr_shadow: [PgxpValue::INVALID; 32],
             pending_gpr_load: (0, PgxpValue::INVALID),
+            gpr_valid_mask: 0,
             vertex_cache: Vec::new(),
             direct_gp0_pending: None,
             tolerance: DEFAULT_TOLERANCE,
@@ -298,6 +301,7 @@ impl PgxpState {
         if !config.mode.needs_cpu_tracking() {
             self.gpr_shadow.fill(PgxpValue::INVALID);
             self.pending_gpr_load = (0, PgxpValue::INVALID);
+            self.gpr_valid_mask = 0;
         }
     }
 
@@ -341,6 +345,7 @@ impl PgxpState {
         self.sz_shadow.fill(0.0);
         self.gpr_shadow.fill(PgxpValue::INVALID);
         self.pending_gpr_load = (0, PgxpValue::INVALID);
+        self.gpr_valid_mask = 0;
         self.direct_gp0_pending = None;
     }
 
@@ -439,13 +444,40 @@ impl PgxpState {
         self.lookup_vertex_cache(word)
     }
 
+    /// Write `val` into `gpr_shadow[reg]` and keep `gpr_valid_mask` in sync.
+    #[inline]
+    fn set_gpr_shadow(&mut self, reg: u8, val: PgxpValue) {
+        let idx = (reg & 31) as usize;
+        if idx == 0 {
+            return;
+        }
+        self.gpr_shadow[idx] = val;
+        let bit = 1u32 << idx;
+        if val.is_valid() {
+            self.gpr_valid_mask |= bit;
+        } else {
+            self.gpr_valid_mask &= !bit;
+        }
+    }
+
+    /// Update `pending_gpr_load` and keep bit `0` of `gpr_valid_mask` in sync.
+    #[inline]
+    fn set_pending_gpr_load(&mut self, reg: u8, val: PgxpValue) {
+        self.pending_gpr_load = (reg, val);
+        if reg != 0 && val.is_valid() {
+            self.gpr_valid_mask |= 1;
+        } else {
+            self.gpr_valid_mask &= !1;
+        }
+    }
+
     /// Commit any pending MIPS load-delay shadow to `pending_reg` unless skipped.
     #[inline]
     fn commit_pending_unless(&mut self, pending_reg: u8, skip_reg: u8) {
         let (preg, pval) = self.pending_gpr_load;
-        self.pending_gpr_load = (0, PgxpValue::INVALID);
+        self.set_pending_gpr_load(0, PgxpValue::INVALID);
         if pending_reg != 0 && preg == pending_reg && preg != skip_reg {
-            self.gpr_shadow[(preg & 31) as usize] = pval;
+            self.set_gpr_shadow(preg, pval);
         }
         self.gpr_shadow[0] = PgxpValue::INVALID;
     }
@@ -519,6 +551,11 @@ impl PgxpBusHook for PgxpState {
     #[inline]
     fn needs_cpu_tracking(&self) -> bool {
         self.config.mode.needs_cpu_tracking()
+    }
+
+    #[inline]
+    fn gpr_shadow_mask(&self) -> u32 {
+        self.gpr_valid_mask
     }
 
     fn reset(&mut self) {
@@ -640,11 +677,12 @@ impl PgxpBusHook for PgxpState {
         let src_val = self.gpr_shadow[(src & 31) as usize];
         self.commit_pending_unless(pending_reg, dst);
         if dst != 0 {
-            self.gpr_shadow[(dst & 31) as usize] = if src_val.is_valid() && src_val.raw_xy == val {
+            let entry = if src_val.is_valid() && src_val.raw_xy == val {
                 src_val
             } else {
                 PgxpValue::INVALID
             };
+            self.set_gpr_shadow(dst, entry);
         }
     }
 
@@ -664,7 +702,7 @@ impl PgxpBusHook for PgxpState {
             } else {
                 PgxpValue::INVALID
             };
-            self.gpr_shadow[(dst & 31) as usize] = entry;
+            self.set_gpr_shadow(dst, entry);
         }
     }
 
@@ -683,7 +721,7 @@ impl PgxpBusHook for PgxpState {
             } else {
                 PgxpValue::INVALID
             };
-            self.gpr_shadow[(dst & 31) as usize] = entry;
+            self.set_gpr_shadow(dst, entry);
         }
     }
 
@@ -714,7 +752,7 @@ impl PgxpBusHook for PgxpState {
             } else {
                 PgxpValue::INVALID
             };
-            self.gpr_shadow[(dst & 31) as usize] = entry;
+            self.set_gpr_shadow(dst, entry);
         }
     }
 
@@ -722,7 +760,7 @@ impl PgxpBusHook for PgxpState {
     fn on_cpu_gpr_invalidate(&mut self, dst: u8, pending_reg: u8) {
         self.commit_pending_unless(pending_reg, dst);
         if dst != 0 {
-            self.gpr_shadow[(dst & 31) as usize] = PgxpValue::INVALID;
+            self.set_gpr_shadow(dst, PgxpValue::INVALID);
         }
     }
 
@@ -732,7 +770,7 @@ impl PgxpBusHook for PgxpState {
         self.commit_pending_unless(pending_reg, dst);
         if dst != 0 {
             let entry = if src.is_valid() && src.raw_xy == val { src } else { PgxpValue::INVALID };
-            self.pending_gpr_load = (dst, entry);
+            self.set_pending_gpr_load(dst, entry);
         }
     }
 
@@ -753,7 +791,7 @@ impl PgxpBusHook for PgxpState {
         self.commit_pending_unless(pending_reg, dst);
         if dst != 0 {
             let entry = if mem.is_valid() && mem.raw_xy == val { mem } else { PgxpValue::INVALID };
-            self.pending_gpr_load = (dst, entry);
+            self.set_pending_gpr_load(dst, entry);
         }
     }
 
@@ -761,7 +799,7 @@ impl PgxpBusHook for PgxpState {
     fn on_cpu_load_invalidate(&mut self, dst: u8, pending_reg: u8) {
         self.commit_pending_unless(pending_reg, dst);
         if dst != 0 {
-            self.pending_gpr_load = (dst, PgxpValue::INVALID);
+            self.set_pending_gpr_load(dst, PgxpValue::INVALID);
         }
     }
 
@@ -1497,5 +1535,138 @@ mod tests {
         }
         .with_shift(5, pack_sxy_pair([100, 50]) << 5);
         assert!(shifted.validate(pack_sxy_pair([100, 50]) << 5, 2.0).is_none());
+    }
+
+    #[cfg(all(target_arch = "x86_64", unix))]
+    #[test]
+    fn pgxp_memory_cpu_mode_works_with_r3000_jit_and_matches_interpreter() {
+        const fn insn_sll(rd: u32, rt: u32, sh: u32) -> u32 {
+            (rt << 16) | (rd << 11) | (sh << 6)
+        }
+        const fn insn_sra(rd: u32, rt: u32, sh: u32) -> u32 {
+            (rt << 16) | (rd << 11) | (sh << 6) | 0x03
+        }
+        const fn insn_and(rd: u32, rs: u32, rt: u32) -> u32 {
+            (rs << 21) | (rt << 16) | (rd << 11) | 0x24
+        }
+        const fn insn_lb(rt: u32, rs: u32, off: i16) -> u32 {
+            (0x20 << 26) | (rs << 21) | (rt << 16) | ((off as u16) as u32)
+        }
+        const fn insn_mtc2(rt: u32, rd: u32) -> u32 {
+            (0x12 << 26) | (0x04 << 21) | (rt << 16) | (rd << 11)
+        }
+
+        let run_case = |use_jit: bool| -> Vec<RecordedTriangle> {
+            let mut sys = System::default();
+            sys.cpu.cop0.sr |= 1 << 30;
+            sys.cpu.icache.control = 1 << 11;
+
+            let recorded = Arc::new(Mutex::new(Vec::new()));
+            sys.set_gpu_backend(Some(Box::new(RecordingBackend {
+                triangles: Arc::clone(&recorded),
+                config: RenderConfig::default(),
+            })));
+            if use_jit {
+                let jit = ps1_r3000_jit::R3000Jit::new().expect("allocate JIT");
+                sys.set_cpu_runner(Some(Box::new(jit)));
+            }
+            sys.set_pgxp(Some(Box::new(PgxpState::new(PgxpConfig {
+                mode: PgxpMode::MemoryCpu,
+                vertex_cache: false,
+                ..PgxpConfig::default()
+            }))));
+
+            sys.bus.gpu.write_gp0(0xE300_0000);
+            sys.bus.gpu.write_gp0(0xE400_0000 | (239 << 10) | 319);
+            sys.bus.gpu.write_gp0(0xE500_0000);
+            let _ = setup_subpixel_gte(&mut sys.bus.gte);
+
+            let prog = [
+                insn_rtpt(),
+                insn_lui(4, 0x8002), // $a0 = 0x8002_0000
+                insn_lui(5, 0x1F80), // $a1 = 0x1F80_0000 (Scratchpad + I/O)
+                // MFC2 + load delay slot read of stale $t0
+                insn_mfc2(8, 12),
+                insn_addu(15, 8, 0), // reads OLD $t0 (invalid), commits $t0
+                insn_mfc2(9, 13),
+                insn_mfc2(10, 14),
+                // Move $t0 via ADDU, $t1 via OR, $t2 via ADDIU 0 (commits $t2)
+                insn_addu(16, 8, 0),
+                insn_or(17, 9, 0),
+                insn_addiu(18, 10, 0),
+                // Bounce $s0 through SLL 5 -> ADDIU flag -> Scratchpad SW/LW -> SRA 5
+                insn_sll(11, 16, 5),
+                insn_addiu(11, 11, 5),
+                insn_sw(11, 5, 0x0010),
+                insn_lw(16, 5, 0x0010),
+                0,
+                insn_sra(16, 16, 5),
+                // Bounce $s1 through MTC2 -> SWC2 -> LW
+                insn_mtc2(17, 12),
+                insn_swc2(12, 4, 0x0100),
+                insn_lw(17, 4, 0x0100),
+                0,
+                // Bounce $s2 through SLL 5 -> ORI flag -> RAM SW/LW -> SRA 5
+                insn_sll(12, 18, 5),
+                insn_ori(12, 12, 0x13),
+                insn_sw(12, 4, 0x0104),
+                insn_lw(18, 4, 0x0104),
+                0,
+                insn_sra(18, 18, 5),
+                // Corrupt $t6 via LB (must invalidate previously valid shadow) and $t7 via AND
+                insn_or(14, 16, 0),
+                insn_lb(14, 4, 0x0104),
+                0,
+                insn_and(20, 11, 12),
+                insn_sra(20, 20, 5),
+                // Packet #1 (all 3 valid) -> Packet #2 ($t6 LB-invalidated, $t7 AND-invalidated)
+                insn_lui(22, 0x0402),
+                insn_ori(22, 22, 0x0040),
+                insn_sw(22, 4, 0),
+                insn_lui(23, 0x2000),
+                insn_ori(23, 23, 0x00FF),
+                insn_sw(23, 4, 4),
+                insn_sw(16, 4, 8),
+                insn_sw(17, 4, 12),
+                insn_sw(18, 4, 16),
+                insn_lui(22, 0x04FF),
+                insn_ori(22, 22, 0xFFFF),
+                insn_sw(22, 4, 0x40),
+                insn_sw(23, 4, 0x44),
+                insn_sw(14, 4, 0x48),
+                insn_sw(20, 4, 0x4C),
+                insn_sw(15, 4, 0x50),
+                // Trigger DMA2
+                insn_ori(24, 0, 0x0800),
+                insn_sw(24, 5, 0x10F0),
+                insn_lui(25, 0x0002),
+                insn_sw(25, 5, 0x10A0),
+                insn_sw(0, 5, 0x10A4),
+                insn_lui(26, 0x0100),
+                insn_ori(26, 26, 0x0401),
+                insn_sw(26, 5, 0x10A8),
+                insn_beq_self(),
+                0,
+            ];
+            write_code(&mut sys, 0x8001_0000, &prog);
+            sys.cpu.set_pc(0x8001_0000);
+            sys.run_cycles(400);
+
+            if use_jit {
+                let summary = sys.cpu_runner_summary().expect("JIT summary");
+                assert!(
+                    !summary.contains("blocks=0 "),
+                    "PGXP Memory + CPU must compile and execute JIT blocks, got: {summary}"
+                );
+            }
+            recorded.lock().unwrap().clone()
+        };
+
+        let interp_tris = run_case(false);
+        let jit_tris = run_case(true);
+        assert_eq!(interp_tris.len(), 2);
+        assert_eq!(jit_tris, interp_tris, "JIT PGXP Memory + CPU must match interpreter exactly");
+        assert!(jit_tris[0].0.is_some(), "triangle 0 must carry valid PGXP vertices");
+        assert!(jit_tris[1].0.is_none(), "triangle 1 invalidated vertices must drop PGXP");
     }
 }

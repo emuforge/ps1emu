@@ -16,6 +16,14 @@ pub trait PgxpBusHook: GtePrecisionHook + Send {
     /// Returns `true` when CPU GPR shadow tracking (`Memory + CPU` mode) is active.
     fn needs_cpu_tracking(&self) -> bool;
 
+    /// Bitmask of currently valid CPU GPR shadows for fast JIT guard checks.
+    ///
+    /// Bits `1..=31` reflect `gpr_shadow[1..=31].is_valid()` and bit `0` reflects whether
+    /// a valid pending MIPS load-delay shadow is in flight.
+    fn gpr_shadow_mask(&self) -> u32 {
+        0
+    }
+
     /// Clear all transient shadow memory, register shadows, and caches (on reset or load state).
     fn reset(&mut self);
 
