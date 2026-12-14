@@ -27,7 +27,7 @@ that every emuforge core has, and emulates the PlayStation's hardware. **State**
 | A widescreen setting of the console's own | not for this console: it has none. See [Extras](#extras) |
 | Rumble, with a setting to turn it off | planned: the analog controller's motors. It stops while the menu is open |
 | The drive's own speed: authentic, or fast loading | done (authentic speed); fast-loading option planned |
-| A choice of ways to run the CPU (`--cpu`): interpreter first. A recompiler only where a profile shows the need | done (interpreter); recompiler deferred until profiling shows a need |
+| A choice of ways to run the CPU (`--cpu`): interpreter everywhere, plus cycle-exact native x86_64 Unix JIT (`Automatic` / `JIT` / `Interpreter` in native settings, live-switchable; omitted on WebAssembly and unsupported hosts) | done |
 | Asking the host for its performance profile | to be surveyed |
 
 ## The console's hardware

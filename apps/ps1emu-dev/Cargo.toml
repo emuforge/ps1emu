@@ -22,6 +22,7 @@ ps1-bios = { path = "../../crates/ps1-bios" }
 ps1-cdrom = { path = "../../crates/ps1-cdrom" }
 ps1-gpu = { path = "../../crates/ps1-gpu" }
 ps1-gpu-vk = { path = "../../crates/ps1-gpu-vk" }
+ps1-r3000-jit = { path = "../../crates/ps1-r3000-jit" }
 ps1emu-core = { path = "../../crates/ps1emu-core" }
 
 [lints]

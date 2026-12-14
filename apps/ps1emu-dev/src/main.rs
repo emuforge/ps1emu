@@ -72,6 +72,7 @@ fn print_usage() {
         "  boot-disc [disc] [options]              Boot a disc from reset (built-in BIOS by default)"
     );
     println!("    --frames N                            Number of frames to run (default 300)");
+    println!("    --cpu interp|jit|auto                 CPU backend (default interp)");
     println!("    --gpu cpu|vulkan|auto                 GPU backend (default cpu)");
     println!(
         "    --scale 1|2|4                         Render scale when using Vulkan (default 1)"
@@ -136,6 +137,7 @@ fn run_exe(args: &[String]) -> ExitCode {
     let mut frames: u32 = 120;
     let mut dump_vram: Option<&str> = None;
     let mut dump_screen: Option<&str> = None;
+    let mut cpu_mode = "interp";
     let mut gpu_mode = "cpu";
     let mut render_cfg = RenderConfig::default();
     let mut i = 0;
@@ -154,6 +156,14 @@ fn run_exe(args: &[String]) -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 }
+            }
+            "--cpu" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--cpu requires interp|jit|auto");
+                    return ExitCode::FAILURE;
+                }
+                cpu_mode = args[i].as_str();
             }
             "--gpu" => {
                 i += 1;
@@ -253,6 +263,22 @@ fn run_exe(args: &[String]) -> ExitCode {
 
     let mut sys = System::new(Region::Ntsc, Default::default());
 
+    if cpu_mode != "interp" {
+        match ps1_r3000_jit::R3000Jit::new() {
+            Ok(jit) => {
+                println!("cpu: R3000A native JIT (x86_64)");
+                sys.set_cpu_runner(Some(Box::new(jit)));
+            }
+            Err(e) => {
+                if cpu_mode == "jit" {
+                    eprintln!("failed to initialize R3000A JIT: {e}");
+                    return ExitCode::FAILURE;
+                }
+                eprintln!("cpu: JIT unavailable ({e}), falling back to interpreter");
+            }
+        }
+    }
+
     if gpu_mode != "cpu" {
         let allow_cpu_vk = gpu_mode == "vulkan";
         let picked = ps1_gpu_vk::enumerate_devices().ok().and_then(|devs| {
@@ -310,6 +336,10 @@ fn run_exe(args: &[String]) -> ExitCode {
             let _ = stdout.write_all(&tty);
             let _ = stdout.flush();
         }
+    }
+
+    if let Some(summary) = sys.cpu_runner_summary() {
+        println!("jit: {summary}");
     }
 
     if let Some(out_path) = dump_vram {
@@ -527,6 +557,7 @@ fn boot_disc(args: &[String]) -> ExitCode {
     let mut dump_vram: Option<&str> = None;
     let mut dump_screen: Option<&str> = None;
     let mut dump_wav: Option<&str> = None;
+    let mut cpu_mode = "interp";
     let mut gpu_mode = "cpu";
     let mut render_cfg = RenderConfig::default();
     let mut trace_bios = false;
@@ -553,6 +584,14 @@ fn boot_disc(args: &[String]) -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 }
+            }
+            "--cpu" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--cpu requires interp|jit|auto");
+                    return ExitCode::FAILURE;
+                }
+                cpu_mode = args[i].as_str();
             }
             "--gpu" => {
                 i += 1;
@@ -688,6 +727,22 @@ fn boot_disc(args: &[String]) -> ExitCode {
     }
 
     let mut sys = System::new(Region::Ntsc, Default::default());
+
+    if cpu_mode != "interp" {
+        match ps1_r3000_jit::R3000Jit::new() {
+            Ok(jit) => {
+                println!("cpu: R3000A native JIT (x86_64)");
+                sys.set_cpu_runner(Some(Box::new(jit)));
+            }
+            Err(e) => {
+                if cpu_mode == "jit" {
+                    eprintln!("failed to initialize R3000A JIT: {e}");
+                    return ExitCode::FAILURE;
+                }
+                eprintln!("cpu: JIT unavailable ({e}), falling back to interpreter");
+            }
+        }
+    }
 
     if gpu_mode != "cpu" {
         let allow_cpu_vk = gpu_mode == "vulkan";
@@ -936,6 +991,10 @@ fn boot_disc(args: &[String]) -> ExitCode {
                 }
             }
         }
+    }
+
+    if let Some(summary) = sys.cpu_runner_summary() {
+        println!("jit: {summary}");
     }
 
     if let Some(out_path) = dump_vram {

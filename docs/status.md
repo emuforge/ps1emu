@@ -7,7 +7,7 @@ on ps1emu belongs in its compatibility database on emuforge.org, and never here.
 
 | Subsystem | Crate | State |
 |---|---|---|
-| MIPS R3000A CPU, COP0, I-cache | `crates/ps1-r3000` | Implemented; passes all 55,000 `SingleStepTests/r3000` cases and unit tests |
+| MIPS R3000A CPU, COP0, I-cache (+ native x86_64 JIT) | `crates/ps1-r3000`, `crates/ps1-r3000-jit` | Implemented; interpreter passes all 55,000 `SingleStepTests/r3000` cases and unit tests; cycle-exact native x86_64 Unix dynamic recompiler (`ps1-r3000-jit` on `forge-jit-memory`) verified bit-exact against the interpreter on unit parity tests and real games |
 | Geometry Transformation Engine (COP2) | `crates/ps1-gte` | Implemented; passes 1150/1150 `ps1-tests/gte/test-all` tests |
 | Bus, RAM, IRQ, Timers, DMA, SIO0 | `crates/ps1emu-core` | Implemented; passes 15/15 `ps1-tests/dma/otc-test`, Digital/DualShock + 128 KiB Memory Card SIO0, DMA4/SPU mid-frame IRQ9 catch-up, and PS-X EXE sideloading |
 | GPU (exact 1x software + Vulkan 1.1 compute) | `crates/ps1-gpu`, `crates/ps1-gpu-vk` | Implemented; exact 1x software rasterizer (100% pixel-exact on 7 `ps1-tests/gpu` suites, 10/10 `gp0-e1`, 5/5 `mask-bit`), plus pluggable Vulkan 1.1 compute backend (`ps1-gpu-vk`) with 1x bit-exact mode, 2x/4x upscaling, nearest/bilinear texture filtering, 2x-16x anisotropic filtering, FXAA, and Unix zero-copy `Screen::share` presentation |
@@ -22,11 +22,11 @@ on ps1emu belongs in its compatibility database on emuforge.org, and never here.
 
 | App | Crate | State |
 |---|---|---|
-| Standalone desktop app | `apps/ps1emu` | Implemented on `forge-app`: window/fullscreen, menu overlay, live Vulkan/CPU GPU backend & render scale (1x/2x/4x, texture filtering, anisotropic filtering, FXAA) on native builds, DualShock/Digital controls with `ps1emu-controller.svg`, 10 savestate slots, two 128 KiB memory card slots, default-built extras (autofire, overscan, NTSC blend) |
+| Standalone desktop app | `apps/ps1emu` | Implemented on `forge-app`: window/fullscreen, menu overlay, live CPU execution mode (Automatic/JIT/Interpreter on x86_64 Unix) and Vulkan/CPU GPU backend & render scale (1x/2x/4x, texture filtering, anisotropic filtering, FXAA) on native builds, DualShock/Digital controls with `ps1emu-controller.svg`, 10 savestate slots, two 128 KiB memory card slots, default-built extras (autofire, overscan, NTSC blend) |
 | Libretro & C API core | `apps/ps1emu-libretro` | Implemented on `forge-libretro` and `forge-c` |
 | Compatibility lab | `apps/ps1emu-lab` | Implemented on `forge-sweep` |
 | WebAssembly build | `apps/ps1emu-wasm` | Implemented on `forge-wasm`: standalone `wasm32-unknown-unknown` core with zero host imports |
-| Developer CLI | `apps/ps1emu-dev` | Implemented: `info`, `disc-info`, `run-exe`, `boot-disc` (traces, dumps, savestate replay), `sweep-compare`, and opt-in `--features firmware` boundary tools |
+| Developer CLI | `apps/ps1emu-dev` | Implemented: `info`, `disc-info`, `run-exe`, `boot-disc` (traces, dumps, savestate replay, `--gpu`, `--cpu`), `sweep-compare`, and opt-in `--features firmware` boundary tools |
 
 ## Commandments not kept yet
 

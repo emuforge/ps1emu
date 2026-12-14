@@ -4,11 +4,12 @@ How ps1emu is put together, how its clocks and event horizon work, and how each 
 
 ## The crates
 
-Every hardware subsystem lives in its own pure-Rust `#![forbid(unsafe_code)]` crate with zero cross-dependencies between sibling hardware crates. `ps1emu-core` owns all subsystem instances and connects them through the monomorphized `ps1_r3000::Bus` trait, avoiding dynamic dispatch on hot memory and COP2 paths.
+Every hardware subsystem lives in its own pure-Rust `#![forbid(unsafe_code)]` crate with zero cross-dependencies between sibling hardware crates. Native host accelerators (`crates/ps1-gpu-vk` for Vulkan and `crates/ps1-r3000-jit` for the x86_64 JIT) are separate optional crates compiled only on native targets, keeping `ps1emu-core` and `apps/ps1emu-wasm` pure Rust with zero `unsafe`. `ps1emu-core` owns all subsystem instances and connects them through the monomorphized `ps1_r3000::Bus` trait, avoiding dynamic dispatch on hot memory and COP2 paths.
 
 | Crate / App | Owns |
 |---|---|
 | `crates/ps1-r3000` | MIPS R3000A CPU interpreter, COP0 (system control and exceptions), 4 KiB instruction cache, 1 KiB scratchpad, load/branch delay slots, and the `Bus` trait |
+| `crates/ps1-r3000-jit` | Cycle-exact native x86_64 Unix dynamic recompiler on `forge-jit-memory` (compiled only on native targets): plugs into `ps1emu-core::System` via `CpuRunner`, with exact load/branch delay slots, 4 KiB L1 I-cache refill timing, multiply/divide stalls, GTE latencies, and 2-level self-modifying code tracking |
 | `crates/ps1-gte` | Geometry Transformation Engine (COP2): 32 data registers, 32 control registers, all 23 commands, 44-bit MAC saturation, IR clamping, FLAG bits, and UNR division |
 | `crates/ps1-gpu` | PlayStation GPU: 1 MiB VRAM, GP0/GP1 command path, GPUSTAT, exact 1x software rasterizer, 15-bit and 24-bit display readout, scanline timing, and the zero-cost pluggable `GpuBackend` trait |
 | `crates/ps1-gpu-vk` | Native Vulkan 1.1 compute-shader GPU backend (`ash`, compiled only on non-WASM targets): 1x bit-exact mode, 2x/4x upscaling, nearest/bilinear/anisotropic texture filtering, FXAA, and Unix zero-copy `Screen::share` buffer sharing |

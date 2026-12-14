@@ -19,6 +19,8 @@ use ps1_cdrom::CdRegion;
 use ps1_gpu::{GpuBackend, RenderConfig, TexFilter};
 #[cfg(not(target_arch = "wasm32"))]
 use ps1_gpu_vk::VulkanGpu;
+#[cfg(all(target_arch = "x86_64", unix))]
+use ps1_r3000_jit::R3000Jit;
 use ps1emu_core::{
     ControllerKind, MAIN_RAM_BYTES, PowerOn, Region, System, buttons, detect_disc_region,
     disc_id_data,
@@ -95,6 +97,8 @@ const fn setting(
 
 /// Flat settings list ordered from common player options to video and controller options.
 static SETTINGS: &[Setting] = &[
+    #[cfg(all(target_arch = "x86_64", unix))]
+    setting("cpu", "CPU", Values::Choice(&["Automatic", "JIT", "Interpreter"]), 0, false, false),
     #[cfg(not(target_arch = "wasm32"))]
     setting(
         "gpu",
@@ -256,6 +260,8 @@ struct Game {
     analog_override: i32,
     rumble_enabled: bool,
     frame_buf: Vec<u8>,
+    #[cfg(all(target_arch = "x86_64", unix))]
+    cpu_mode: i32,
     #[cfg(not(target_arch = "wasm32"))]
     gpu_mode: i32,
     #[cfg(not(target_arch = "wasm32"))]
@@ -310,6 +316,8 @@ impl Game {
             // Pre-allocate for the maximum PlayStation display resolution (640x512 RGBA8)
             // so interlaced PAL/NTSC mode switches never reallocate during frame presentation.
             frame_buf: Vec::with_capacity(640 * 512 * 4),
+            #[cfg(all(target_arch = "x86_64", unix))]
+            cpu_mode: -1,
             #[cfg(not(target_arch = "wasm32"))]
             gpu_mode: -1,
             #[cfg(not(target_arch = "wasm32"))]
@@ -391,6 +399,25 @@ impl Game {
         false
     }
 
+    #[cfg(all(target_arch = "x86_64", unix))]
+    fn apply_cpu_mode(&mut self, mode: i32) {
+        if mode == self.cpu_mode {
+            return;
+        }
+        self.cpu_mode = mode;
+        if mode == 2 {
+            self.system.set_cpu_runner(None);
+            return;
+        }
+        match R3000Jit::new() {
+            Ok(jit) => self.system.set_cpu_runner(Some(Box::new(jit))),
+            Err(e) => {
+                eprintln!("ps1emu: R3000A JIT unavailable ({e}), using interpreter");
+                self.system.set_cpu_runner(None);
+            }
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn apply_gpu_mode(&mut self, mode: i32) {
         if mode == self.gpu_mode {
@@ -439,6 +466,7 @@ impl Console for Game {
             Region::Pal => "PAL 50 Hz",
         };
         let media = if self.is_disc { "CD-ROM" } else { "PS-X EXE" };
+        let cpu = if self.system.has_cpu_runner() { ", CPU: JIT" } else { "" };
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref gpu) = self.gpu_label {
             #[cfg(unix)]
@@ -449,9 +477,12 @@ impl Console for Game {
             };
             #[cfg(not(unix))]
             let mode = "";
-            return ("System", format!("PlayStation ({region}, {media}, Vulkan: {gpu}{mode})"));
+            return (
+                "System",
+                format!("PlayStation ({region}, {media}{cpu}, Vulkan: {gpu}{mode})"),
+            );
         }
-        ("System", format!("PlayStation ({region}, {media})"))
+        ("System", format!("PlayStation ({region}, {media}{cpu})"))
     }
 
     fn axes(&self) -> &'static [Axis] {
@@ -657,6 +688,10 @@ impl Console for Game {
             return;
         };
         match info.name {
+            #[cfg(all(target_arch = "x86_64", unix))]
+            "cpu" => {
+                self.apply_cpu_mode(value);
+            }
             #[cfg(not(target_arch = "wasm32"))]
             "gpu" => {
                 self.apply_gpu_mode(value);
@@ -931,5 +966,27 @@ mod tests {
         game.set(fxaa_idx, 0);
         game.set(gpu_idx, 2);
         assert!(!game.system.bus.gpu.has_backend());
+    }
+
+    #[cfg(all(target_arch = "x86_64", unix))]
+    #[test]
+    fn native_cpu_mode_switches_live() {
+        let mut game = Game::load_exe(&minimal_psx_exe(), &Start::for_tests(&default_values()))
+            .expect("loads");
+        let cpu_idx = setting_index("cpu").expect("cpu setting on x86_64 unix");
+        assert!(game.system.has_cpu_runner(), "Automatic enables JIT on x86_64 unix");
+
+        let input = [Input::default(); PLAYERS];
+        game.step(&input).expect("step jit");
+
+        // Switch live to Interpreter and step.
+        game.set(cpu_idx, 2);
+        assert!(!game.system.has_cpu_runner());
+        game.step(&input).expect("step interp");
+
+        // Switch live back to JIT and step.
+        game.set(cpu_idx, 1);
+        assert!(game.system.has_cpu_runner());
+        game.step(&input).expect("step jit again");
     }
 }
