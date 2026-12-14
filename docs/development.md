@@ -102,6 +102,11 @@ cargo build --release -p ps1emu-dev --features firmware
 # Compare a single disc against a local dump at the BIOS boundary (forge-firmware)
 ./target/release/ps1emu-dev compare-bios path/to/game.chd --firmware /path/to/own_dump.bin --frames 600
 
+# The same for a call a game only reaches after input: skip the boot, then hold buttons
+# on frames counted from power-on, as `boot-disc --press` counts them
+./target/release/ps1emu-dev compare-bios path/to/game.chd --firmware /path/to/own_dump.bin \
+  --boot-frames 680 --frames 1200 --only 0xA051 --press 700:12:start --press 760:12:cross
+
 # Run a single disc with a local dump for side-by-side frame/audio comparison
 ./target/release/ps1emu-dev boot-disc path/to/game.chd --firmware /path/to/own_dump.bin --frames 2400
 
