@@ -1433,6 +1433,7 @@ impl KernelState {
                 let n = a2 as usize;
                 if let (Some(src), Some(dst)) = (main_ram_range(a0, n), main_ram_range(a1, n)) {
                     host.ram_mut().copy_within(src..src + n, dst);
+                    host.mark_ram_dirty(dst, n);
                 } else {
                     let mut tmp = vec![0u8; n];
                     for (i, slot) in tmp.iter_mut().enumerate() {
@@ -1448,6 +1449,7 @@ impl KernelState {
                 let n = a1 as usize;
                 if let Some(dst) = main_ram_range(a0, n) {
                     host.ram_mut()[dst..dst + n].fill(0);
+                    host.mark_ram_dirty(dst, n);
                 } else {
                     for i in 0..a1 {
                         host.mem_write8(a0.wrapping_add(i), 0);
@@ -1483,6 +1485,7 @@ impl KernelState {
                 let n = a2 as usize;
                 if let (Some(dst), Some(src)) = (main_ram_range(a0, n), main_ram_range(a1, n)) {
                     host.ram_mut().copy_within(src..src + n, dst);
+                    host.mark_ram_dirty(dst, n);
                 } else {
                     let mut tmp = vec![0u8; n];
                     for (i, slot) in tmp.iter_mut().enumerate() {
@@ -1500,6 +1503,7 @@ impl KernelState {
                 let n = a2 as usize;
                 if let Some(dst) = main_ram_range(a0, n) {
                     host.ram_mut()[dst..dst + n].fill(fill);
+                    host.mark_ram_dirty(dst, n);
                 } else {
                     for i in 0..a2 {
                         host.mem_write8(a0.wrapping_add(i), fill);
@@ -1756,6 +1760,7 @@ impl KernelState {
             0x9C => {
                 self.stack_top = a2;
                 self.install_ram_kernel(host.ram_mut(), a1, a0);
+                host.mark_ram_dirty(0, 0x1_0000);
             }
             // GetConf(evcb_out, tcb_out, sp_out)
             0x9D => {
@@ -1801,6 +1806,7 @@ impl KernelState {
                     for (j, &b) in raw[start..start + 2048].iter().enumerate() {
                         write_ram8(ram, dst.wrapping_add(j as u32), b);
                     }
+                    host.mark_ram_dirty((dst & 0x001F_FFFF) as usize, 2048);
                     read_count += 1;
                 }
                 host.regs_mut()[2] = read_count;

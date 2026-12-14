@@ -7,87 +7,152 @@
 //! sub-field reads.
 
 /// Dense `u8` opcode discriminants for pre-decoded MIPS I instructions.
-pub(crate) mod op {
+pub mod op {
+    /// No-operation (`sll $0, $0, 0` or folded `$0`-destination ALU op).
     pub const NOP: u8 = 0;
-    // Immediate & variable shifts
+    /// Shift word left logical (`sll`).
     pub const SLL: u8 = 1;
+    /// Shift word right logical (`srl`).
     pub const SRL: u8 = 2;
+    /// Shift word right arithmetic (`sra`).
     pub const SRA: u8 = 3;
+    /// Shift word left logical variable (`sllv`).
     pub const SLLV: u8 = 4;
+    /// Shift word right logical variable (`srlv`).
     pub const SRLV: u8 = 5;
+    /// Shift word right arithmetic variable (`srav`).
     pub const SRAV: u8 = 6;
-    // Jumps & branches
+    /// Jump register (`jr`).
     pub const JR: u8 = 7;
+    /// Jump and link register (`jalr`).
     pub const JALR: u8 = 8;
+    /// Branch on less than zero (`bltz`).
     pub const BLTZ: u8 = 9;
+    /// Branch on greater than or equal to zero (`bgez`).
     pub const BGEZ: u8 = 10;
+    /// Branch on less than zero and link (`bltzal`).
     pub const BLTZAL: u8 = 11;
+    /// Branch on greater than or equal to zero and link (`bgezal`).
     pub const BGEZAL: u8 = 12;
+    /// Unconditional jump (`j`).
     pub const J: u8 = 13;
+    /// Jump and link (`jal`).
     pub const JAL: u8 = 14;
+    /// Branch on equal (`beq`).
     pub const BEQ: u8 = 15;
+    /// Branch on not equal (`bne`).
     pub const BNE: u8 = 16;
+    /// Branch on less than or equal to zero (`blez`).
     pub const BLEZ: u8 = 17;
+    /// Branch on greater than zero (`bgtz`).
     pub const BGTZ: u8 = 18;
-    // HI/LO & multiply/divide
+    /// Move from `HI` (`mfhi`).
     pub const MFHI: u8 = 19;
+    /// Move to `HI` (`mthi`).
     pub const MTHI: u8 = 20;
+    /// Move from `LO` (`mflo`).
     pub const MFLO: u8 = 21;
+    /// Move to `LO` (`mtlo`).
     pub const MTLO: u8 = 22;
+    /// Signed multiply (`mult`).
     pub const MULT: u8 = 23;
+    /// Unsigned multiply (`multu`).
     pub const MULTU: u8 = 24;
+    /// Signed divide (`div`).
     pub const DIV: u8 = 25;
+    /// Unsigned divide (`divu`).
     pub const DIVU: u8 = 26;
-    // R-type ALU
+    /// Add signed with overflow trap (`add`).
     pub const ADD: u8 = 27;
+    /// Add unsigned without trap (`addu`).
     pub const ADDU: u8 = 28;
+    /// Subtract signed with overflow trap (`sub`).
     pub const SUB: u8 = 29;
+    /// Subtract unsigned without trap (`subu`).
     pub const SUBU: u8 = 30;
+    /// Bitwise AND (`and`).
     pub const AND: u8 = 31;
+    /// Bitwise OR (`or`).
     pub const OR: u8 = 32;
+    /// Bitwise XOR (`xor`).
     pub const XOR: u8 = 33;
+    /// Bitwise NOR (`nor`).
     pub const NOR: u8 = 34;
+    /// Set on less than signed (`slt`).
     pub const SLT: u8 = 35;
+    /// Set on less than unsigned (`sltu`).
     pub const SLTU: u8 = 36;
-    // I-type ALU
+    /// Add immediate signed with overflow trap (`addi`).
     pub const ADDI: u8 = 37;
+    /// Add immediate unsigned without trap (`addiu`).
     pub const ADDIU: u8 = 38;
+    /// Set on less than immediate signed (`slti`).
     pub const SLTI: u8 = 39;
+    /// Set on less than immediate unsigned (`sltiu`).
     pub const SLTIU: u8 = 40;
+    /// Bitwise AND immediate (`andi`).
     pub const ANDI: u8 = 41;
+    /// Bitwise OR immediate (`ori`).
     pub const ORI: u8 = 42;
+    /// Bitwise XOR immediate (`xori`).
     pub const XORI: u8 = 43;
+    /// Load upper immediate (`lui`).
     pub const LUI: u8 = 44;
-    // Loads
+    /// Load byte signed (`lb`).
     pub const LB: u8 = 45;
+    /// Load halfword signed (`lh`).
     pub const LH: u8 = 46;
+    /// Load word left (`lwl`).
     pub const LWL: u8 = 47;
+    /// Load word (`lw`).
     pub const LW: u8 = 48;
+    /// Load byte unsigned (`lbu`).
     pub const LBU: u8 = 49;
+    /// Load halfword unsigned (`lhu`).
     pub const LHU: u8 = 50;
+    /// Load word right (`lwr`).
     pub const LWR: u8 = 51;
-    // Stores
+    /// Store byte (`sb`).
     pub const SB: u8 = 52;
+    /// Store halfword (`sh`).
     pub const SH: u8 = 53;
+    /// Store word left (`swl`).
     pub const SWL: u8 = 54;
+    /// Store word (`sw`).
     pub const SW: u8 = 55;
+    /// Store word right (`swr`).
     pub const SWR: u8 = 56;
-    // System & coprocessors
+    /// System call exception (`syscall`).
     pub const SYSCALL: u8 = 57;
+    /// Breakpoint exception (`break`).
     pub const BREAK: u8 = 58;
+    /// Move from COP0 register (`mfc0`).
     pub const MFC0: u8 = 59;
+    /// Move to COP0 register (`mtc0`).
     pub const MTC0: u8 = 60;
+    /// Return from exception (`rfe`).
     pub const RFE: u8 = 61;
+    /// Reserved COP0 encoding.
     pub const COP0_RESERVED: u8 = 62;
+    /// Execute COP2 (GTE) command (`cop2`).
     pub const COP2_CMD: u8 = 63;
+    /// Move from COP2 data register (`mfc2`).
     pub const MFC2: u8 = 64;
+    /// Move from COP2 control register (`cfc2`).
     pub const CFC2: u8 = 65;
+    /// Move to COP2 data register (`mtc2`).
     pub const MTC2: u8 = 66;
+    /// Move to COP2 control register (`ctc2`).
     pub const CTC2: u8 = 67;
+    /// Reserved COP2 encoding.
     pub const COP2_RESERVED: u8 = 68;
+    /// Load word to COP2 data register (`lwc2`).
     pub const LWC2: u8 = 69;
+    /// Store word from COP2 data register (`swc2`).
     pub const SWC2: u8 = 70;
+    /// Unusable coprocessor (`cop1`/`cop3`/`lwc*`/`swc*`).
     pub const COP_UNUSABLE: u8 = 71;
+    /// Reserved / illegal instruction (`RI`).
     pub const RESERVED: u8 = 72;
 }
 
@@ -102,7 +167,7 @@ pub(crate) mod op {
 ///   or full 32-bit opcode for `COP2_CMD`)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(transparent)]
-pub(crate) struct DecodedInstr(u64);
+pub struct DecodedInstr(u64);
 
 const _: () = assert!(core::mem::size_of::<DecodedInstr>() == 8);
 const _: () = assert!(core::mem::align_of::<DecodedInstr>() == 8);
@@ -150,6 +215,12 @@ impl DecodedInstr {
     #[inline(always)]
     pub const fn rs(self) -> usize {
         ((self.0 >> 8) & 31) as usize
+    }
+
+    /// Source register 1 (`0..=31`) as `u8`.
+    #[inline(always)]
+    pub const fn rs_u8(self) -> u8 {
+        ((self.0 >> 8) & 31) as u8
     }
 
     /// Shift amount (`0..=31`) stored in `rs`.

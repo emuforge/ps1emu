@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cop0;
-mod decode;
+pub mod decode;
 mod exec;
 pub mod icache;
 

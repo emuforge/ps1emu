@@ -130,6 +130,32 @@ impl ICache {
         (self.control & CACHE_CTRL_ICACHE_ENABLE) != 0
     }
 
+    /// Raw pointer to the 256 x 64-byte `CacheLine` array (`tag: u32` at offset 0, `valid: u8`
+    /// at offset 4) for fast inline tag/valid checks from a native JIT.
+    #[inline(always)]
+    pub fn lines_ptr(&self) -> *const u8 {
+        self.lines.as_ptr().cast::<u8>()
+    }
+
+    /// Return the currently cached instruction word at `phys_addr` if present and valid in L1,
+    /// without triggering a refill (used by a native JIT to detect stale L1-vs-RAM mismatches).
+    #[inline(always)]
+    pub fn peek_line_word(&self, phys_addr: u32) -> Option<u32> {
+        let line = &self.lines[((phys_addr >> 4) & 0xFF) as usize];
+        let wi = ((phys_addr >> 2) & 3) as usize;
+        let tag = phys_addr & 0xFFFF_F000;
+        if line.tag == tag && (line.valid & (1u8 << wi)) != 0 { Some(line.words[wi]) } else { None }
+    }
+
+    /// Refill a missed instruction cache line from `bus` and return the extra stall cycles
+    /// beyond the base 1-cycle instruction cost (`cost - 1`).
+    #[cold]
+    #[inline(never)]
+    pub fn jit_miss_refill<B: Bus>(&mut self, phys_addr: u32, bus: &mut B) -> u32 {
+        let (_d, cost) = self.refill_decoded(phys_addr, bus);
+        cost.saturating_sub(1)
+    }
+
     /// Populate `line.decoded[fill_start..4]` from `line.words[fill_start..4]`,
     /// reusing verified entries from the L2 pre-decoded line cache whenever raw
     /// instruction words match.

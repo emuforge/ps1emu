@@ -686,6 +686,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-jit-memory"
+version = "0.1.0"
+source = "git+https://github.com/emuforge/forge?rev=553a376549544f9180f0247fca648b7d3852c354#553a376549544f9180f0247fca648b7d3852c354"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "forge-lab"
 version = "0.1.0"
 source = "git+https://github.com/emuforge/forge?rev=553a376549544f9180f0247fca648b7d3852c354#553a376549544f9180f0247fca648b7d3852c354"
@@ -1995,6 +2003,15 @@ name = "ps1-r3000"
 version = "0.1.0"
 dependencies = [
  "forge-state",
+]
+
+[[package]]
+name = "ps1-r3000-jit"
+version = "0.1.0"
+dependencies = [
+ "forge-jit-memory",
+ "ps1-r3000",
+ "ps1emu-core",
 ]
 
 [[package]]

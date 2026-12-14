@@ -91,6 +91,10 @@ pub struct BusState {
     pub watch_bios_reads: bool,
     /// Developer-only: recorded BIOS ROM byte offsets read while `watch_bios_reads` is active.
     pub watched_bios_reads: Vec<u32>,
+    /// Derived 4 KiB Main RAM page dirty bitmap (`512` pages = `2 MiB`) for native JIT invalidation.
+    jit_dirty_pages: [u64; 8],
+    /// Derived full-invalidation flag set by BIOS `FlushCache`, reset, or savestate load.
+    jit_flush_all: bool,
 }
 
 forge_state::state_struct!(BusState {
@@ -118,7 +122,7 @@ forge_state::state_struct!(BusState {
     spu_dma_done_cycle,
     frame_count,
     power_on,
-} skip { audio_samples, watch_bios_reads, watched_bios_reads });
+} skip { audio_samples, watch_bios_reads, watched_bios_reads, jit_dirty_pages, jit_flush_all });
 
 impl BusState {
     /// Allocate and reset all PlayStation memories and peripherals.
@@ -167,6 +171,8 @@ impl BusState {
             power_on,
             watch_bios_reads: false,
             watched_bios_reads: Vec::new(),
+            jit_dirty_pages: [0; 8],
+            jit_flush_all: true,
         };
         bus.cdrom.set_region(match region {
             Region::Ntsc => CdRegion::NtscU,
@@ -199,7 +205,45 @@ impl BusState {
         self.spu_dma_done_cycle = u64::MAX;
         self.frame_count = 0;
         self.audio_samples.clear();
+        self.jit_dirty_pages = [0; 8];
+        self.jit_flush_all = true;
         self.recompute_next_event();
+    }
+
+    /// Mark a physical Main RAM byte range `[start..start + len]` dirty for JIT invalidation.
+    #[inline]
+    pub fn mark_ram_dirty(&mut self, start: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let first = (start & (MAIN_RAM_BYTES - 1)) >> 12;
+        let last = ((start + len - 1) & (MAIN_RAM_BYTES - 1)) >> 12;
+        if first <= last {
+            for p in first..=last {
+                self.jit_dirty_pages[p >> 6] |= 1u64 << (p & 63);
+            }
+        } else {
+            for p in first..512 {
+                self.jit_dirty_pages[p >> 6] |= 1u64 << (p & 63);
+            }
+            for p in 0..=last {
+                self.jit_dirty_pages[p >> 6] |= 1u64 << (p & 63);
+            }
+        }
+    }
+
+    /// Mark every compiled JIT block invalid (used on `FlushCache`, `reset`, `load_state`).
+    #[inline]
+    pub fn mark_jit_flush_all(&mut self) {
+        self.jit_flush_all = true;
+    }
+
+    /// Drain pending JIT invalidation state: `(flush_all, dirty_4k_page_bitmap)`.
+    #[inline]
+    pub fn take_jit_dirty(&mut self) -> (bool, [u64; 8]) {
+        let all = core::mem::take(&mut self.jit_flush_all);
+        let pages = core::mem::take(&mut self.jit_dirty_pages);
+        (all, pages)
     }
 
     /// Clone full motherboard state while sharing the underlying CD-ROM disc handle
@@ -234,6 +278,8 @@ impl BusState {
             power_on: self.power_on,
             watch_bios_reads: false,
             watched_bios_reads: Vec::new(),
+            jit_dirty_pages: [0; 8],
+            jit_flush_all: true,
         }
     }
 
@@ -364,6 +410,8 @@ impl BusState {
         self.ram[idx + 1] = b1;
         self.ram[idx + 2] = b2;
         self.ram[idx + 3] = b3;
+        let page = idx >> 12;
+        self.jit_dirty_pages[page >> 6] |= 1u64 << (page & 63);
     }
 
     /// Execute an active DMA channel transfer.
@@ -393,6 +441,7 @@ impl BusState {
                         *slot = prev.to_le_bytes();
                         prev += 4;
                     }
+                    self.mark_ram_dirty(lo, byte_len);
                     addr = addr.wrapping_sub(words * 4) & 0x00FF_FFFF;
                 } else {
                     for i in 0..words {
@@ -498,6 +547,7 @@ impl BusState {
                 let start = (addr & 0x001F_FFFC) as usize;
                 if step == 4 && start + byte_len <= MAIN_RAM_BYTES {
                     self.cdrom.read_dma_slice(&mut self.ram[start..start + byte_len]);
+                    self.mark_ram_dirty(start, byte_len);
                 } else {
                     for _ in 0..words {
                         let word = self.cdrom.read_dma_word();
@@ -559,6 +609,7 @@ impl BusState {
                         }
                     } else if step == 4 && start + byte_len <= MAIN_RAM_BYTES {
                         self.spu.read_dma_bytes(&mut self.ram[start..start + byte_len]);
+                        self.mark_ram_dirty(start, byte_len);
                         addr = addr.wrapping_add(words * 4) & 0x00FF_FFFC;
                     } else {
                         for _ in 0..words {
@@ -961,7 +1012,10 @@ impl Bus for BusState {
 
     #[inline(always)]
     fn ram_write8(&mut self, phys_addr: u32, value: u8) {
-        self.ram[(phys_addr & 0x001F_FFFF) as usize] = value;
+        let idx = (phys_addr & 0x001F_FFFF) as usize;
+        self.ram[idx] = value;
+        let page = idx >> 12;
+        self.jit_dirty_pages[page >> 6] |= 1u64 << (page & 63);
     }
 
     #[inline(always)]
@@ -970,6 +1024,8 @@ impl Bus for BusState {
         let b = value.to_le_bytes();
         self.ram[idx] = b[0];
         self.ram[idx + 1] = b[1];
+        let page = idx >> 12;
+        self.jit_dirty_pages[page >> 6] |= 1u64 << (page & 63);
     }
 
     #[inline(always)]
@@ -980,6 +1036,8 @@ impl Bus for BusState {
         self.ram[idx + 1] = b[1];
         self.ram[idx + 2] = b[2];
         self.ram[idx + 3] = b[3];
+        let page = idx >> 12;
+        self.jit_dirty_pages[page >> 6] |= 1u64 << (page & 63);
     }
 
     #[inline(always)]
@@ -1077,7 +1135,10 @@ impl Bus for BusState {
     #[inline(always)]
     fn write8(&mut self, phys_addr: u32, value: u8) {
         if phys_addr < 0x0080_0000 {
-            self.ram[(phys_addr & 0x001F_FFFF) as usize] = value;
+            let idx = (phys_addr & 0x001F_FFFF) as usize;
+            self.ram[idx] = value;
+            let page = idx >> 12;
+            self.jit_dirty_pages[page >> 6] |= 1u64 << (page & 63);
             return;
         }
         if (0x1F80_0000..0x1F80_0400).contains(&phys_addr) {
@@ -1094,6 +1155,8 @@ impl Bus for BusState {
             let [b0, b1] = value.to_le_bytes();
             self.ram[idx] = b0;
             self.ram[idx + 1] = b1;
+            let page = idx >> 12;
+            self.jit_dirty_pages[page >> 6] |= 1u64 << (page & 63);
             return;
         }
         if (0x1F80_0000..0x1F80_0400).contains(&phys_addr) {
@@ -1115,6 +1178,8 @@ impl Bus for BusState {
             self.ram[idx + 1] = b1;
             self.ram[idx + 2] = b2;
             self.ram[idx + 3] = b3;
+            let page = idx >> 12;
+            self.jit_dirty_pages[page >> 6] |= 1u64 << (page & 63);
             return;
         }
         if (0x1F80_0000..0x1F80_0400).contains(&phys_addr) {
@@ -1188,6 +1253,8 @@ impl Bus for BusState {
                 current_cycle: self.current_cycle,
                 tty: &mut self.kernel.tty,
                 events_dirty: false,
+                jit_dirty_pages: &mut self.jit_dirty_pages,
+                jit_flush_all: &mut self.jit_flush_all,
             };
             let handled = bios.handle_trap(&mut view, code);
             let dirty = view.events_dirty;
@@ -1218,6 +1285,8 @@ struct BusHostView<'a> {
     current_cycle: u64,
     tty: &'a mut Vec<u8>,
     events_dirty: bool,
+    jit_dirty_pages: &'a mut [u64; 8],
+    jit_flush_all: &'a mut bool,
 }
 
 impl BiosHost for BusHostView<'_> {
@@ -1280,6 +1349,7 @@ impl BiosHost for BusHostView<'_> {
     fn flush_icache(&mut self) {
         self.cpu.icache.flush_l1();
         self.cpu.icache.control = 0x0001_E988;
+        *self.jit_flush_all = true;
     }
 
     #[inline]
@@ -1290,6 +1360,27 @@ impl BiosHost for BusHostView<'_> {
     #[inline]
     fn ram_mut(&mut self) -> &mut [u8] {
         &mut self.ram[..]
+    }
+
+    #[inline]
+    fn mark_ram_dirty(&mut self, start: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let first = (start & (MAIN_RAM_BYTES - 1)) >> 12;
+        let last = ((start + len - 1) & (MAIN_RAM_BYTES - 1)) >> 12;
+        if first <= last {
+            for p in first..=last {
+                self.jit_dirty_pages[p >> 6] |= 1u64 << (p & 63);
+            }
+        } else {
+            for p in first..512 {
+                self.jit_dirty_pages[p >> 6] |= 1u64 << (p & 63);
+            }
+            for p in 0..=last {
+                self.jit_dirty_pages[p >> 6] |= 1u64 << (p & 63);
+            }
+        }
     }
 
     #[inline]

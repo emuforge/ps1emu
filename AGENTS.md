@@ -26,6 +26,7 @@ work together. They all hold here. MUST, SHOULD and MAY are used as in RFC 2119.
 - Every crate has `#![forbid(unsafe_code)]`. A crate that cannot is named here,
   with the reason, and each `unsafe` block says why it is sound:
   - `crates/ps1-gpu-vk/src/vulkan.rs`: calls Vulkan 1.1 C FFI via `ash` (device/buffer/pipeline/queue management and Unix external-memory FD export). The rest of `ps1-gpu-vk` denies `unsafe_code`.
+  - `crates/ps1-r3000-jit/src/jit.rs`: enters executable x86_64 code allocated by `forge-jit-memory` and bridges synchronous SysV AMD64 C-ABI helpers back into `Cpu`/`BusState`. The x86_64 encoder (`x64.rs`) forbids `unsafe_code` and `lib.rs` denies `unsafe_code`.
   - `apps/ps1emu/src/lib.rs`: `#[unsafe(no_mangle)] fn android_main` entry point on Android (`feature = "activity"`).
 - `crates/ps1emu-core` is a core that others build on, through emuforge's own
   interface. It has no code for libretro or any other front end. Its settings are

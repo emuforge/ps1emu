@@ -47,6 +47,9 @@ pub trait BiosHost {
     fn ram(&self) -> &[u8];
     /// Mutable view of 2 MiB Main RAM.
     fn ram_mut(&mut self) -> &mut [u8];
+    /// Notify any native CPU JIT that bytes `[start..start + len]` in Main RAM were overwritten.
+    #[inline]
+    fn mark_ram_dirty(&mut self, _start: usize, _len: usize) {}
     /// Immutable view of 1 KiB Scratchpad SRAM (`0x1F80_0000..0x1F80_03FF`).
     fn scratchpad(&self) -> &[u8];
     /// Mutable view of 1 KiB Scratchpad SRAM (`0x1F80_0000..0x1F80_03FF`).
@@ -72,7 +75,9 @@ pub trait BiosHost {
         if (0x1F80_0000..0x1F80_0400).contains(&phys) {
             self.scratchpad_mut()[(phys & 0x3FF) as usize] = val;
         } else {
-            self.ram_mut()[(phys & 0x001F_FFFF) as usize] = val;
+            let idx = (phys & 0x001F_FFFF) as usize;
+            self.ram_mut()[idx] = val;
+            self.mark_ram_dirty(idx, 1);
         }
     }
 
@@ -99,6 +104,7 @@ pub trait BiosHost {
         } else {
             let idx = (phys & 0x001F_FFFC) as usize;
             self.ram_mut()[idx..idx + 4].copy_from_slice(&val.to_le_bytes());
+            self.mark_ram_dirty(idx, 4);
         }
     }
 

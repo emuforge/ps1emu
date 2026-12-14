@@ -1,0 +1,18 @@
+[package]
+name = "ps1-r3000-jit"
+description = "Cycle-exact native x86_64 dynamic recompiler for the PlayStation MIPS R3000A CPU."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+forge-jit-memory.workspace = true
+ps1-r3000 = { path = "../ps1-r3000" }
+ps1emu-core = { path = "../ps1emu-core" }

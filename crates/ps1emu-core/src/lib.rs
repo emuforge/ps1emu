@@ -104,12 +104,27 @@ pub struct PowerOn {
 
 forge_state::state_struct!(PowerOn { ram_fill, seed });
 
+/// External native CPU execution backend (such as `ps1-r3000-jit`) attached to [`System`].
+///
+/// When `None`, [`System`] executes the pure-Rust [`ps1_r3000::Cpu`] interpreter with zero
+/// dispatch overhead.
+pub trait CpuRunner: Send {
+    /// Execute instructions on `cpu` against `bus` until `cpu.cycles >= target_cycle.min(bus.next_event())`
+    /// or an event requires returning to the scheduler.
+    fn run_until(&mut self, cpu: &mut Cpu, bus: &mut BusState, target_cycle: u64);
+
+    /// Invalidate all compiled code (called on `reset`, `load_state`, or EXE sideload).
+    fn invalidate_all(&mut self);
+}
+
 /// Complete PlayStation hardware instance.
 pub struct System {
     /// MIPS R3000A CPU.
     pub cpu: Cpu,
     /// System bus owning RAM, scratchpad, GTE, GPU, SPU, CD-ROM, MDEC, DMA, Timers, and BIOS.
     pub bus: BusState,
+    /// Optional native CPU execution backend (not serialized; zero cost when `None`).
+    cpu_runner: Option<Box<dyn CpuRunner>>,
 }
 
 impl Default for System {
@@ -121,13 +136,29 @@ impl Default for System {
 impl System {
     /// Allocate and reset a PlayStation console instance.
     pub fn new(region: Region, power_on: PowerOn) -> Self {
-        Self { cpu: Cpu::new(), bus: BusState::new(region, power_on) }
+        Self { cpu: Cpu::new(), bus: BusState::new(region, power_on), cpu_runner: None }
+    }
+
+    /// Attach or detach a native [`CpuRunner`] (such as `ps1-r3000-jit`).
+    pub fn set_cpu_runner(&mut self, runner: Option<Box<dyn CpuRunner>>) {
+        self.cpu_runner = runner;
+        self.bus.mark_jit_flush_all();
+    }
+
+    /// Returns `true` when an external native CPU runner (JIT) is attached.
+    #[must_use]
+    #[inline]
+    pub fn has_cpu_runner(&self) -> bool {
+        self.cpu_runner.is_some()
     }
 
     /// Reset all subsystems back to power-on state without reallocating buffers.
     pub fn reset(&mut self) {
         self.cpu.reset();
         self.bus.reset();
+        if let Some(runner) = self.cpu_runner.as_mut() {
+            runner.invalidate_all();
+        }
     }
 
     /// Insert a `forge-disc` CD image into the CD-ROM drive.
@@ -140,7 +171,11 @@ impl System {
     pub fn run_cycles(&mut self, cycles: u64) {
         let target = self.cpu.cycles.saturating_add(cycles);
         while self.cpu.cycles < target {
-            self.cpu.run_until(&mut self.bus, target);
+            if let Some(runner) = self.cpu_runner.as_mut() {
+                runner.run_until(&mut self.cpu, &mut self.bus, target);
+            } else {
+                self.cpu.run_until(&mut self.bus, target);
+            }
             if self.cpu.cycles >= self.bus.next_event() {
                 self.bus.service_events(self.cpu.cycles);
             }
@@ -157,7 +192,11 @@ impl System {
             + 10_000;
         let deadline = self.cpu.cycles.saturating_add(max_cycles);
         while self.bus.frame_count == start_frame && self.cpu.cycles < deadline {
-            self.cpu.run_until(&mut self.bus, deadline);
+            if let Some(runner) = self.cpu_runner.as_mut() {
+                runner.run_until(&mut self.cpu, &mut self.bus, deadline);
+            } else {
+                self.cpu.run_until(&mut self.bus, deadline);
+            }
             if self.cpu.cycles >= self.bus.next_event() {
                 self.bus.service_events(self.cpu.cycles);
             }
@@ -188,7 +227,7 @@ impl System {
     /// (for developer `forge-firmware` boundary comparison).
     #[must_use]
     pub fn clone_shared(&self) -> Self {
-        Self { cpu: self.cpu.clone(), bus: self.bus.clone_shared() }
+        Self { cpu: self.cpu.clone(), bus: self.bus.clone_shared(), cpu_runner: None }
     }
 
     /// Exact video frame rate in Hz matching CPU cycles per frame and `44_100 Hz` SPU timing.
@@ -284,6 +323,7 @@ impl System {
     /// Mutable view of 2 MiB Main RAM (for cheats, achievements, and memory tools).
     #[must_use]
     pub fn ram_mut(&mut self) -> &mut [u8] {
+        self.bus.mark_jit_flush_all();
         self.bus.ram.as_mut_slice()
     }
 
@@ -379,6 +419,10 @@ impl System {
             return Err(format!("failed to load ps1emu savestate: {err}"));
         }
         self.bus.audio_samples.clear();
+        self.bus.mark_jit_flush_all();
+        if let Some(runner) = self.cpu_runner.as_mut() {
+            runner.invalidate_all();
+        }
         Ok(())
     }
 }
