@@ -273,7 +273,7 @@ const fn cache_slot(raw_xy: u32) -> usize {
 
 /// Evaluate PGXP shadow propagation for bitwise / flag / halfword-pack operations
 /// (`AND`/`ANDI`/`OR`/`ORI`/`XOR`/`XORI`, plus shifted-flag and X/Y recombine paths of `ADD`/`ADDU`).
-#[inline]
+#[inline(always)]
 fn eval_bitwise_shadow(a: PgxpValue, b: PgxpValue, src_a: u8, src_b: u8, val: u32) -> PgxpValue {
     // 1. Shifted low-bit flag packing (`SLL` + flag op + `SRA`).
     let a_shifted = a.is_valid() && a.shift() > 0;
@@ -356,7 +356,7 @@ fn eval_bitwise_shadow(a: PgxpValue, b: PgxpValue, src_a: u8, src_b: u8, val: u3
 
 /// Apply an integer screen-offset adjustment (`ADD`/`ADDU`/`ADDI`/`ADDIU`/`SUB`/`SUBU`) to an
 /// unshifted full vertex or single X/Y coordinate component while preserving sub-pixel fractions.
-#[inline]
+#[inline(always)]
 fn apply_screen_offset(v: PgxpValue, val: u32) -> PgxpValue {
     if v.is_valid() {
         let old_x = v.raw_xy as i16;
@@ -552,12 +552,15 @@ impl PgxpState {
     }
 
     /// Read a shadow entry from Main RAM or Scratchpad by physical address.
-    #[inline]
+    #[inline(always)]
     fn read_mem_shadow(&self, phys_addr: u32) -> PgxpValue {
         if phys_addr < 0x0080_0000 {
             if !self.ram_shadow.is_empty() {
                 let mask = self.ram_shadow.len() - 1;
                 let word_idx = ((phys_addr >> 2) as usize) & mask;
+                if (self.ram_valid_bitmap[word_idx >> 6] & (1u64 << (word_idx & 63))) == 0 {
+                    return PgxpValue::INVALID;
+                }
                 return self.ram_shadow[word_idx];
             }
         } else if (0x1F80_0000..0x1F80_0400).contains(&phys_addr)
@@ -569,48 +572,56 @@ impl PgxpState {
         PgxpValue::INVALID
     }
 
-    /// Set or clear the `ram_valid_bitmap` bit for Main RAM word `word_idx`.
-    #[inline(always)]
-    fn set_ram_valid_bit(&mut self, word_idx: usize, valid: bool) {
-        let slot = &mut self.ram_valid_bitmap[word_idx >> 6];
-        let bit = 1u64 << (word_idx & 63);
-        if valid {
-            *slot |= bit;
-        } else {
-            *slot &= !bit;
-        }
-    }
-
-    /// Clear `ram_valid_bitmap` bits for inclusive word range `first..=last`.
+    /// Clear `ram_valid_bitmap` bits and invalidate only previously-valid `ram_shadow` entries
+    /// in inclusive word range `first..=last`.
     #[inline]
     fn clear_ram_valid_range(&mut self, first: usize, last: usize) {
         let first_word = first >> 6;
         let last_word = last >> 6;
+        let mut clear_masked = |bw: usize, mask: u64| {
+            let mut bits = self.ram_valid_bitmap[bw] & mask;
+            if bits != 0 {
+                self.ram_valid_bitmap[bw] &= !bits;
+                let base = bw << 6;
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    self.ram_shadow[base + tz].flags = 0;
+                    bits &= bits - 1;
+                }
+            }
+        };
         if first_word == last_word {
             let count = (last - first + 1) as u32;
             let mask = if count == 64 { u64::MAX } else { ((1u64 << count) - 1) << (first & 63) };
-            self.ram_valid_bitmap[first_word] &= !mask;
+            clear_masked(first_word, mask);
             return;
         }
         let first_mask = !0u64 << (first & 63);
-        self.ram_valid_bitmap[first_word] &= !first_mask;
-        if first_word + 1 < last_word {
-            self.ram_valid_bitmap[first_word + 1..last_word].fill(0);
+        clear_masked(first_word, first_mask);
+        for bw in first_word + 1..last_word {
+            clear_masked(bw, u64::MAX);
         }
         let last_bits = (last & 63) as u32 + 1;
         let last_mask = if last_bits == 64 { u64::MAX } else { (1u64 << last_bits) - 1 };
-        self.ram_valid_bitmap[last_word] &= !last_mask;
+        clear_masked(last_word, last_mask);
     }
 
     /// Write a shadow entry to Main RAM or Scratchpad by physical address.
-    #[inline]
+    #[inline(always)]
     fn write_mem_shadow(&mut self, phys_addr: u32, val: PgxpValue) {
         if phys_addr < 0x0080_0000 {
             if !self.ram_shadow.is_empty() {
                 let mask = self.ram_shadow.len() - 1;
                 let word_idx = ((phys_addr >> 2) as usize) & mask;
-                self.ram_shadow[word_idx] = val;
-                self.set_ram_valid_bit(word_idx, val.has_any_valid());
+                let bw = word_idx >> 6;
+                let bit = 1u64 << (word_idx & 63);
+                if val.has_any_valid() {
+                    self.ram_shadow[word_idx] = val;
+                    self.ram_valid_bitmap[bw] |= bit;
+                } else if (self.ram_valid_bitmap[bw] & bit) != 0 {
+                    self.ram_valid_bitmap[bw] &= !bit;
+                    self.ram_shadow[word_idx].flags = 0;
+                }
             }
         } else if (0x1F80_0000..0x1F80_0400).contains(&phys_addr)
             && !self.scratchpad_shadow.is_empty()
@@ -675,42 +686,69 @@ impl PgxpState {
         self.lookup_vertex_cache(word)
     }
 
+    /// Clear `gpr_shadow[reg]` only if its validity bit is currently set.
+    #[inline(always)]
+    fn clear_gpr_shadow(&mut self, reg: u8) {
+        let idx = (reg & 31) as usize;
+        let bit = 1u32 << idx;
+        if idx != 0 && (self.gpr_valid_mask & bit) != 0 {
+            self.gpr_valid_mask &= !bit;
+            self.gpr_shadow[idx].flags = 0;
+        }
+    }
+
     /// Write `val` into `gpr_shadow[reg]` and keep `gpr_valid_mask` in sync.
-    #[inline]
+    #[inline(always)]
     fn set_gpr_shadow(&mut self, reg: u8, val: PgxpValue) {
         let idx = (reg & 31) as usize;
         if idx == 0 {
             return;
         }
-        self.gpr_shadow[idx] = val;
         let bit = 1u32 << idx;
         if val.has_any_valid() {
+            self.gpr_shadow[idx] = val;
             self.gpr_valid_mask |= bit;
-        } else {
+        } else if (self.gpr_valid_mask & bit) != 0 {
             self.gpr_valid_mask &= !bit;
+            self.gpr_shadow[idx].flags = 0;
         }
     }
 
     /// Update `pending_gpr_load` and keep bit `0` of `gpr_valid_mask` in sync.
-    #[inline]
+    #[inline(always)]
     fn set_pending_gpr_load(&mut self, reg: u8, val: PgxpValue) {
-        self.pending_gpr_load = (reg, val);
-        if reg != 0 && val.has_any_valid() {
+        let idx = reg & 31;
+        if idx != 0 && val.has_any_valid() {
+            self.pending_gpr_load = (idx, val);
             self.gpr_valid_mask |= 1;
+        } else if idx != 0 && (self.gpr_valid_mask & (1u32 << idx)) != 0 {
+            self.pending_gpr_load.0 = idx;
+            self.pending_gpr_load.1.flags = 0;
+            self.gpr_valid_mask &= !1;
         } else {
+            self.pending_gpr_load.0 = 0;
             self.gpr_valid_mask &= !1;
         }
     }
 
     /// Commit any pending MIPS load-delay shadow to `pending_reg` unless skipped.
-    #[inline]
+    #[inline(always)]
     fn commit_pending_unless(&mut self, pending_reg: u8, skip_reg: u8) {
-        let (preg, pval) = self.pending_gpr_load;
-        self.set_pending_gpr_load(0, PgxpValue::INVALID);
-        if pending_reg != 0 && preg == pending_reg && preg != skip_reg {
-            self.set_gpr_shadow(preg, pval);
+        let preg = self.pending_gpr_load.0;
+        if preg == 0 {
+            return;
         }
-        self.gpr_shadow[0] = PgxpValue::INVALID;
+        self.pending_gpr_load.0 = 0;
+        let had_valid = (self.gpr_valid_mask & 1) != 0;
+        self.gpr_valid_mask &= !1;
+        if pending_reg != 0 && preg == pending_reg && preg != skip_reg {
+            if had_valid {
+                let pval = self.pending_gpr_load.1;
+                self.set_gpr_shadow(preg, pval);
+            } else {
+                self.clear_gpr_shadow(preg);
+            }
+        }
     }
 }
 
@@ -840,8 +878,12 @@ impl PgxpBusHook for PgxpState {
         if !self.ram_shadow.is_empty() {
             let mask = self.ram_shadow.len() - 1;
             let word_idx = (ram_offset >> 2) & mask;
-            self.ram_shadow[word_idx] = PgxpValue::INVALID;
-            self.set_ram_valid_bit(word_idx, false);
+            let bw = word_idx >> 6;
+            let bit = 1u64 << (word_idx & 63);
+            if (self.ram_valid_bitmap[bw] & bit) != 0 {
+                self.ram_valid_bitmap[bw] &= !bit;
+                self.ram_shadow[word_idx].flags = 0;
+            }
         }
     }
 
@@ -852,18 +894,14 @@ impl PgxpBusHook for PgxpState {
         let words = self.ram_shadow.len();
         let mask = words - 1;
         if len >= words * 4 {
-            self.ram_shadow.fill(PgxpValue::INVALID);
-            self.ram_valid_bitmap.fill(0);
+            self.clear_ram_valid_range(0, words - 1);
             return;
         }
         let first = (start >> 2) & mask;
         let last = ((start + len - 1) >> 2) & mask;
         if first <= last {
-            self.ram_shadow[first..=last].fill(PgxpValue::INVALID);
             self.clear_ram_valid_range(first, last);
         } else {
-            self.ram_shadow[first..words].fill(PgxpValue::INVALID);
-            self.ram_shadow[..=last].fill(PgxpValue::INVALID);
             self.clear_ram_valid_range(first, words - 1);
             self.clear_ram_valid_range(0, last);
         }
@@ -944,20 +982,31 @@ impl PgxpBusHook for PgxpState {
 
     #[inline]
     fn on_cpu_gpr_move(&mut self, dst: u8, src: u8, val: u32, pending_reg: u8) {
+        let src_bit = (1u32 << (src & 31)) & !1;
+        if (self.gpr_valid_mask & src_bit) == 0 {
+            self.commit_pending_unless(pending_reg, dst);
+            self.clear_gpr_shadow(dst);
+            return;
+        }
         let src_val = self.gpr_shadow[(src & 31) as usize];
         self.commit_pending_unless(pending_reg, dst);
         if dst != 0 {
-            let entry = if src_val.has_any_valid() && src_val.raw_xy == val {
-                src_val
+            if src_val.raw_xy == val {
+                self.set_gpr_shadow(dst, src_val);
             } else {
-                PgxpValue::INVALID
-            };
-            self.set_gpr_shadow(dst, entry);
+                self.clear_gpr_shadow(dst);
+            }
         }
     }
 
     #[inline]
     fn on_cpu_gpr_sll(&mut self, dst: u8, src: u8, shamt: u8, val: u32, pending_reg: u8) {
+        let src_bit = (1u32 << (src & 31)) & !1;
+        if (self.gpr_valid_mask & src_bit) == 0 {
+            self.commit_pending_unless(pending_reg, dst);
+            self.clear_gpr_shadow(dst);
+            return;
+        }
         let src_val = self.gpr_shadow[(src & 31) as usize];
         self.commit_pending_unless(pending_reg, dst);
         if dst != 0 {
@@ -1007,6 +1056,12 @@ impl PgxpBusHook for PgxpState {
 
     #[inline]
     fn on_cpu_gpr_sra(&mut self, dst: u8, src: u8, shamt: u8, val: u32, pending_reg: u8) {
+        let src_bit = (1u32 << (src & 31)) & !1;
+        if (self.gpr_valid_mask & src_bit) == 0 {
+            self.commit_pending_unless(pending_reg, dst);
+            self.clear_gpr_shadow(dst);
+            return;
+        }
         let src_val = self.gpr_shadow[(src & 31) as usize];
         self.commit_pending_unless(pending_reg, dst);
         if dst != 0 {
@@ -1057,6 +1112,12 @@ impl PgxpBusHook for PgxpState {
 
     #[inline]
     fn on_cpu_gpr_srl(&mut self, dst: u8, src: u8, shamt: u8, val: u32, pending_reg: u8) {
+        let src_bit = (1u32 << (src & 31)) & !1;
+        if (self.gpr_valid_mask & src_bit) == 0 {
+            self.commit_pending_unless(pending_reg, dst);
+            self.clear_gpr_shadow(dst);
+            return;
+        }
         let src_val = self.gpr_shadow[(src & 31) as usize];
         self.commit_pending_unless(pending_reg, dst);
         if dst != 0 {
@@ -1081,9 +1142,24 @@ impl PgxpBusHook for PgxpState {
 
     #[inline]
     fn on_cpu_gpr_flag_op(&mut self, dst: u8, src_a: u8, src_b: u8, val: u32, pending_reg: u8) {
-        let a = self.gpr_shadow[(src_a & 31) as usize];
-        let b =
-            if src_b != 0 { self.gpr_shadow[(src_b & 31) as usize] } else { PgxpValue::INVALID };
+        let a_bit = (1u32 << (src_a & 31)) & !1;
+        let b_bit = (1u32 << (src_b & 31)) & !1;
+        let active = self.gpr_valid_mask & (a_bit | b_bit);
+        if active == 0 {
+            self.commit_pending_unless(pending_reg, dst);
+            self.clear_gpr_shadow(dst);
+            return;
+        }
+        let a = if (active & a_bit) != 0 {
+            self.gpr_shadow[(src_a & 31) as usize]
+        } else {
+            PgxpValue::INVALID
+        };
+        let b = if (active & b_bit) != 0 {
+            self.gpr_shadow[(src_b & 31) as usize]
+        } else {
+            PgxpValue::INVALID
+        };
         self.commit_pending_unless(pending_reg, dst);
         if dst != 0 {
             let entry = eval_bitwise_shadow(a, b, src_a, src_b, val);
@@ -1093,9 +1169,24 @@ impl PgxpBusHook for PgxpState {
 
     #[inline]
     fn on_cpu_gpr_add_op(&mut self, dst: u8, src_a: u8, src_b: u8, val: u32, pending_reg: u8) {
-        let a = self.gpr_shadow[(src_a & 31) as usize];
-        let b =
-            if src_b != 0 { self.gpr_shadow[(src_b & 31) as usize] } else { PgxpValue::INVALID };
+        let a_bit = (1u32 << (src_a & 31)) & !1;
+        let b_bit = (1u32 << (src_b & 31)) & !1;
+        let active = self.gpr_valid_mask & (a_bit | b_bit);
+        if active == 0 {
+            self.commit_pending_unless(pending_reg, dst);
+            self.clear_gpr_shadow(dst);
+            return;
+        }
+        let a = if (active & a_bit) != 0 {
+            self.gpr_shadow[(src_a & 31) as usize]
+        } else {
+            PgxpValue::INVALID
+        };
+        let b = if (active & b_bit) != 0 {
+            self.gpr_shadow[(src_b & 31) as usize]
+        } else {
+            PgxpValue::INVALID
+        };
         self.commit_pending_unless(pending_reg, dst);
         if dst != 0 {
             let mut entry = eval_bitwise_shadow(a, b, src_a, src_b, val);
@@ -1120,9 +1211,7 @@ impl PgxpBusHook for PgxpState {
     #[inline]
     fn on_cpu_gpr_invalidate(&mut self, dst: u8, pending_reg: u8) {
         self.commit_pending_unless(pending_reg, dst);
-        if dst != 0 {
-            self.set_gpr_shadow(dst, PgxpValue::INVALID);
-        }
+        self.clear_gpr_shadow(dst);
     }
 
     #[inline]
@@ -1137,9 +1226,14 @@ impl PgxpBusHook for PgxpState {
 
     #[inline]
     fn on_cpu_mtc2(&mut self, src: u8, gte_reg: u8, val: u32) {
-        let gpr = self.gpr_shadow[(src & 31) as usize];
-        let entry = if gpr.is_valid() && gpr.shift() == 0 && gpr.raw_xy == val {
-            gpr
+        let src_bit = (1u32 << (src & 31)) & !1;
+        let entry = if (self.gpr_valid_mask & src_bit) != 0 {
+            let gpr = self.gpr_shadow[(src & 31) as usize];
+            if gpr.is_valid() && gpr.shift() == 0 && gpr.raw_xy == val {
+                gpr
+            } else {
+                PgxpValue::INVALID
+            }
         } else {
             PgxpValue::INVALID
         };
@@ -1199,6 +1293,15 @@ impl PgxpBusHook for PgxpState {
 
     #[inline]
     fn on_cpu_sw(&mut self, src: u8, phys_addr: u32, val: u32) {
+        let src_bit = (1u32 << (src & 31)) & !1;
+        if (self.gpr_valid_mask & src_bit) == 0 {
+            if phys_addr == 0x1F80_1810 {
+                self.direct_gp0_pending = None;
+            } else {
+                self.write_mem_shadow(phys_addr, PgxpValue::INVALID);
+            }
+            return;
+        }
         let gpr = self.gpr_shadow[(src & 31) as usize];
         if phys_addr == 0x1F80_1810 {
             let entry = if gpr.is_valid() && gpr.raw_xy == val { Some(gpr) } else { None };
@@ -1214,8 +1317,16 @@ impl PgxpBusHook for PgxpState {
     fn on_cpu_sh(&mut self, src: u8, phys_addr: u32, val: u32) {
         let word_addr = phys_addr & !3;
         let hi_half = (phys_addr & 2) != 0;
-        let gpr = self.gpr_shadow[(src & 31) as usize];
+        let src_bit = (1u32 << (src & 31)) & !1;
+        let gpr = if (self.gpr_valid_mask & src_bit) != 0 {
+            self.gpr_shadow[(src & 31) as usize]
+        } else {
+            PgxpValue::INVALID
+        };
         let mut mem = self.read_mem_shadow(word_addr);
+        if !gpr.has_any_valid() && !mem.has_any_valid() {
+            return;
+        }
         if mem.shift() != 0 || (mem.flags & (PGXP_FLAG_HALF_Y_LO | PGXP_FLAG_X_IN_HI)) != 0 {
             mem = PgxpValue::INVALID;
         }
