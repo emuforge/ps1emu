@@ -1638,7 +1638,7 @@ impl KernelState {
             // Load(filename, headerbuf)
             0x42 => {
                 let name = read_cstr(host.ram(), a0);
-                let clean = strip_cdrom_prefix(&name);
+                let clean = &self.cdrom_path(&name);
                 if let Some(exe) = read_iso_file(host, clean) {
                     if exe.len() >= 0x800 && &exe[..8] == b"PS-X EXE" {
                         let ram = host.ram_mut();
@@ -1740,7 +1740,7 @@ impl KernelState {
             // LoadExec(filename, stackbase, stackoffset)
             0x51 => {
                 let name = read_cstr(host.ram(), a0);
-                let clean = strip_cdrom_prefix(&name);
+                let clean = &self.cdrom_path(&name);
                 let stack = a1.wrapping_add(a2);
                 if let Some(exe) = read_iso_file(host, clean)
                     && let Some((pc, gp, sp)) = load_psx_exe_into_ram(
@@ -1801,7 +1801,7 @@ impl KernelState {
             // CdGetLbn(filename)
             0xA4 => {
                 let name = read_cstr(host.ram(), a0);
-                let clean = strip_cdrom_prefix(&name);
+                let clean = &self.cdrom_path(&name);
                 host.regs_mut()[2] = find_iso_entry(host, clean).map_or(0xFFFF_FFFF, |e| e.lba);
             }
             // CdReadSector(count, sector, buffer)
@@ -2197,7 +2197,7 @@ impl KernelState {
             }
             // cd(name)
             0x40 => {
-                self.cwd = strip_cdrom_prefix(&read_cstr(host.ram(), a0)).to_string();
+                self.cwd = self.cdrom_path(&read_cstr(host.ram(), a0));
                 host.regs_mut()[2] = 1;
             }
             // format(devicename)
@@ -2554,6 +2554,23 @@ impl KernelState {
         }
     }
 
+    /// A disc path without its device name. A name that starts with a backslash is taken
+    /// from the root; any other is taken from the directory `B(40h) chdir` set.
+    fn cdrom_path(&self, path: &str) -> String {
+        let trimmed = path.trim();
+        let after_dev = if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("cdrom:") {
+            &trimmed[6..]
+        } else {
+            trimmed
+        };
+        let name = after_dev.trim_start_matches(['\\', '/']);
+        if name.len() != after_dev.len() || self.cwd.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}\\{name}", self.cwd)
+        }
+    }
+
     fn svc_open<H: BiosHost>(&mut self, host: &mut H, path_ptr: u32, mode: u32) {
         self.last_error = 0;
         let path = read_cstr(host.ram(), path_ptr);
@@ -2593,7 +2610,7 @@ impl KernelState {
                 })
             }
         } else {
-            let clean = strip_cdrom_prefix(&path);
+            let clean = &self.cdrom_path(&path);
             find_iso_entry(host, clean).map(|e| OpenFile::Cdrom {
                 lba: e.lba,
                 size: e.size,

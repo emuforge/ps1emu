@@ -188,10 +188,19 @@ pub fn run(
     frames: usize,
     detail: usize,
     only: Option<u32>,
+    presses: &[(u32, u32, u16)],
 ) -> Result<(), String> {
+    // Buttons held on a frame counted from power-on, as `boot-disc --press` counts them.
+    let held = |frame: usize| -> u16 {
+        presses
+            .iter()
+            .filter(|&&(start, len, _)| frame >= start as usize && frame < (start + len) as usize)
+            .fold(0, |all, &(_, _, mask)| all | mask)
+    };
     let region = ps1emu_core::detect_disc_region(&mut disc).unwrap_or(Region::Ntsc);
     let mut machine = WatchedSystem::new(disc, firmware_rom, region);
-    for _ in 0..boot_frames {
+    for frame in 0..boot_frames {
+        machine.sys.set_controller_state(0, !held(frame), [0x80; 4]);
         machine.sys.step_frame();
     }
     let opts = Options {
@@ -204,7 +213,11 @@ pub fn run(
         digits: 4,
         ..Options::default()
     };
-    let report = forge_firmware::compare(&mut machine, &|_| 0, &opts);
+    let report = forge_firmware::compare(
+        &mut machine,
+        &|frame| u32::from(held(boot_frames + frame - 1)),
+        &opts,
+    );
     print!("{}", report.text());
     Ok(())
 }
