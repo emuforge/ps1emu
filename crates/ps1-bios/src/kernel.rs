@@ -2603,10 +2603,9 @@ impl KernelState {
     /// from the root; any other is taken from the directory `B(40h) chdir` set.
     fn cdrom_path(&self, path: &str) -> String {
         let trimmed = path.trim();
-        let after_dev = if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("cdrom:") {
-            &trimmed[6..]
-        } else {
-            trimmed
+        let after_dev = match trimmed.split_at_checked(6) {
+            Some((dev, rest)) if dev.eq_ignore_ascii_case("cdrom:") => rest,
+            _ => trimmed,
         };
         let name = after_dev.trim_start_matches(['\\', '/']);
         if name.len() != after_dev.len() || self.cwd.is_empty() {

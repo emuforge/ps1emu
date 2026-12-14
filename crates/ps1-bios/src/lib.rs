@@ -451,6 +451,19 @@ mod tests {
         assert_eq!(a0_entry0, rom::stub_addr(0, 0));
     }
 
+    /// A path whose bytes are not text is looked up and not found; the kernel goes on.
+    #[test]
+    fn disc_path_with_bytes_that_are_not_text_is_not_found() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+        let path = b"ABCD\xFF\xFEEF\0";
+        host.ram[0x2000..0x2000 + path.len()].copy_from_slice(path);
+        host.regs[4] = 0x8000_2000;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0xA4));
+        assert_eq!(host.regs[2], 0xFFFF_FFFF);
+    }
+
     /// A name without a leading backslash is looked up in the directory `chdir` set; a
     /// name with one is looked up from the root.
     #[test]
