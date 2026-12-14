@@ -1823,19 +1823,34 @@ impl CmdRecorder<'_> {
     }
 
     /// Copy full 2D color image `src` (in `TRANSFER_SRC_OPTIMAL`) to `dst` (`TRANSFER_DST_OPTIMAL`).
-    pub(crate) fn copy_image_2d(&self, src: &Image2D, dst: &Image2D) {
+    pub(crate) fn copy_image_2d_rect(
+        &self,
+        src: &Image2D,
+        dst: &Image2D,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) {
+        let max_w = src.width.min(dst.width);
+        let max_h = src.height.min(dst.height);
+        if x >= max_w || y >= max_h || width == 0 || height == 0 {
+            return;
+        }
+        let w = width.min(max_w - x);
+        let h = height.min(max_h - y);
         let sub = vk::ImageSubresourceLayers::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR)
             .mip_level(0)
             .base_array_layer(0)
             .layer_count(1);
-        let region = vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(
-            vk::Extent3D {
-                width: src.width.min(dst.width),
-                height: src.height.min(dst.height),
-                depth: 1,
-            },
-        );
+        let offset = vk::Offset3D { x: x as i32, y: y as i32, z: 0 };
+        let region = vk::ImageCopy::default()
+            .src_subresource(sub)
+            .src_offset(offset)
+            .dst_subresource(sub)
+            .dst_offset(offset)
+            .extent(vk::Extent3D { width: w, height: h, depth: 1 });
         // SAFETY: `cmd` is recording and both images are in transfer layouts.
         unsafe {
             self.device.cmd_copy_image(

@@ -64,6 +64,46 @@ const HIRES_MASK_BYTES: u64 = 256 * 4;
 /// IEEE-754 bit pattern of `f32::MAX` used to clear `depth_hi` on compute-only fallback.
 const DEPTH_CLEAR_BITS: u32 = 0x7F7F_FFFF;
 
+#[inline]
+fn rects_intersect_1x(a: [i32; 4], b: [i32; 4]) -> bool {
+    a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
+}
+
+#[inline]
+fn union_rect_1x(slot: &mut Option<[i32; 4]>, x0: i32, y0: i32, x1: i32, y1: i32) {
+    let x0 = x0.clamp(0, (VRAM_WIDTH - 1) as i32);
+    let y0 = y0.clamp(0, (VRAM_HEIGHT - 1) as i32);
+    let x1 = x1.clamp(0, (VRAM_WIDTH - 1) as i32);
+    let y1 = y1.clamp(0, (VRAM_HEIGHT - 1) as i32);
+    if x0 > x1 || y0 > y1 {
+        return;
+    }
+    *slot = Some(match *slot {
+        Some([ax0, ay0, ax1, ay1]) => [ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1)],
+        None => [x0, y0, x1, y1],
+    });
+}
+
+#[inline]
+fn union_wrapping_rect_1x(slot: &mut Option<[i32; 4]>, x: usize, y: usize, w: usize, h: usize) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let x0 = x & (VRAM_WIDTH - 1);
+    let y0 = y & (VRAM_HEIGHT - 1);
+    let (rx0, rx1) = if x0 + w <= VRAM_WIDTH {
+        (x0 as i32, (x0 + w - 1) as i32)
+    } else {
+        (0, (VRAM_WIDTH - 1) as i32)
+    };
+    let (ry0, ry1) = if y0 + h <= VRAM_HEIGHT {
+        (y0 as i32, (y0 + h - 1) as i32)
+    } else {
+        (0, (VRAM_HEIGHT - 1) as i32)
+    };
+    union_rect_1x(slot, rx0, ry0, rx1, ry1);
+}
+
 #[derive(Clone, Copy)]
 struct HwDrawRun {
     first_vertex: u32,
@@ -87,7 +127,11 @@ enum QueuedOp {
     HwDrawBatch {
         run_start: usize,
         run_count: usize,
-        needs_rtt_copy: bool,
+        /// Optional inclusive 1x VRAM sub-rect `[x0, y0, x1, y1]` to copy from `vram_hi` into
+        /// `vram_hi_rtt` before executing this batch.
+        rtt_copy_rect: Option<[i32; 4]>,
+        /// True when any draw in this batch samples `vram_hi_rtt` (needs `hires_mask` synced).
+        uses_rtt: bool,
     },
     CpuUpload {
         dst_x: u16,
@@ -182,6 +226,9 @@ pub struct VulkanGpu {
     hires_mask_cpu: [u32; 256],
     hires_tiles_cpu: TileMask,
     hires_mask_dirty: Cell<bool>,
+    /// Inclusive 1x VRAM bounding box `[x0, y0, x1, y1]` of pixels modified in `vram_hi` since
+    /// the last `vram_hi -> vram_hi_rtt` snapshot copy (`None` when `vram_hi_rtt` is up to date).
+    rtt_dirty_rect: Option<[i32; 4]>,
 
     // Host-visible staging/readback and GPU post-processing ping-pong / history buffers.
     vram_staging: Buffer,
@@ -588,6 +635,7 @@ impl VulkanGpu {
             hires_mask_cpu: [0; 256],
             hires_tiles_cpu: TileMask::default(),
             hires_mask_dirty: Cell::new(false),
+            rtt_dirty_rect: None,
             vram_staging,
             display_out,
             post_tmp_a,
@@ -953,6 +1001,7 @@ impl VulkanGpu {
             self.hires_mask_cpu = [0; 256];
             self.hires_tiles_cpu.clear();
             self.hires_mask_dirty.set(false);
+            self.rtt_dirty_rect = Some([0, 0, (VRAM_WIDTH - 1) as i32, (VRAM_HEIGHT - 1) as i32]);
 
             let _ = self.vk.submit_sync(None, None, |rec| {
                 self.ensure_vram_hi_layout(rec, vk::ImageLayout::GENERAL);
@@ -999,6 +1048,7 @@ impl VulkanGpu {
             self.vk.destroy_image_2d(old);
             self.vram_hi_rtt_scale = self.vram_hi_scale;
             self.vram_hi_rtt_layout.set(vk::ImageLayout::UNDEFINED);
+            self.rtt_dirty_rect = Some([0, 0, (VRAM_WIDTH - 1) as i32, (VRAM_HEIGHT - 1) as i32]);
             self.rebind_vram_hi_sets();
         }
     }
@@ -1333,11 +1383,11 @@ impl VulkanGpu {
 
         for (i, op) in self.ops.iter().enumerate() {
             match *op {
-                QueuedOp::HwDrawBatch { run_start, run_count, needs_rtt_copy } => {
+                QueuedOp::HwDrawBatch { run_start, run_count, rtt_copy_rect, uses_rtt } => {
                     let Some(hp) = self.hw_pipes.as_ref() else {
                         continue;
                     };
-                    if needs_rtt_copy {
+                    if let Some([rx0, ry0, rx1, ry1]) = rtt_copy_rect {
                         if rp_open {
                             rec.end_render_pass();
                             rp_open = false;
@@ -1359,7 +1409,14 @@ impl VulkanGpu {
                             vk::AccessFlags::SHADER_READ,
                             vk::AccessFlags::TRANSFER_WRITE,
                         );
-                        rec.copy_image_2d(&self.vram_hi, &self.vram_hi_rtt);
+                        rec.copy_image_2d_rect(
+                            &self.vram_hi,
+                            &self.vram_hi_rtt,
+                            (rx0 as u32) * scale,
+                            (ry0 as u32) * scale,
+                            ((rx1 - rx0 + 1) as u32) * scale,
+                            ((ry1 - ry0 + 1) as u32) * scale,
+                        );
                         rec.transition_image(
                             &self.vram_hi_rtt,
                             vk::ImageAspectFlags::COLOR,
@@ -1371,6 +1428,15 @@ impl VulkanGpu {
                             vk::AccessFlags::SHADER_READ,
                         );
                         self.vram_hi_rtt_layout.set(vk::ImageLayout::GENERAL);
+                    } else if uses_rtt && self.hires_mask_dirty.get() {
+                        if rp_open {
+                            rec.end_render_pass();
+                            rp_open = false;
+                            bound_pipe = vk::Pipeline::null();
+                            cur_stp_filter = u32::MAX;
+                            cur_scissor = [-1; 4];
+                        }
+                        self.upload_hires_mask_if_dirty(rec);
                     }
 
                     for idx in run_start..run_start + run_count {
@@ -1951,8 +2017,8 @@ impl VulkanGpu {
             return;
         };
 
-        let needs_rtt = meta.is_15bpp_tex && self.hires_tiles_cpu.intersects(meta.src_tiles);
-        if needs_rtt {
+        let uses_rtt = meta.is_15bpp_tex && self.hires_tiles_cpu.intersects(meta.src_tiles);
+        if uses_rtt {
             self.ensure_vram_hi_rtt();
         }
 
@@ -1976,10 +2042,22 @@ impl VulkanGpu {
             (first_vert, meta_idx)
         };
 
+        let rtt_copy_rect = if uses_rtt {
+            let needs_copy = match (self.rtt_dirty_rect, meta.src_rect_1x) {
+                (Some(d), Some(s)) => rects_intersect_1x(d, s),
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if needs_copy { self.rtt_dirty_rect.take() } else { None }
+        } else {
+            None
+        };
+
         self.hw_vert_count = first_vert + meta.vertex_count;
         self.hw_meta_count = meta_idx + meta.meta_count;
         self.hires_mask_set_rect(meta.min_x, meta.min_y, meta.max_x, meta.max_y);
         self.hires_tiles_cpu.union_with(meta.dst_tiles);
+        union_rect_1x(&mut self.rtt_dirty_rect, meta.min_x, meta.min_y, meta.max_x, meta.max_y);
 
         let depth_opaque = if meta.is_quick_fill && pgxp_depth {
             3u8
@@ -2060,13 +2138,14 @@ impl VulkanGpu {
             1
         };
 
-        if needs_rtt {
+        if rtt_copy_rect.is_some() {
             let run_start = self.hw_runs.len();
             self.hw_runs.extend_from_slice(&runs_buf[..run_cnt]);
             self.ops.push(QueuedOp::HwDrawBatch {
                 run_start,
                 run_count: run_cnt,
-                needs_rtt_copy: true,
+                rtt_copy_rect,
+                uses_rtt: true,
             });
             return;
         }
@@ -2074,9 +2153,15 @@ impl VulkanGpu {
         // Coalesce consecutive single-pass runs sharing identical pipeline state + scissor into
         // one big `vkCmdDraw`!
         if run_cnt == 1
-            && let Some(QueuedOp::HwDrawBatch { run_start, run_count, .. }) = self.ops.last_mut()
+            && let Some(QueuedOp::HwDrawBatch {
+                run_start,
+                run_count,
+                uses_rtt: batch_uses_rtt,
+                ..
+            }) = self.ops.last_mut()
             && *run_count > 0
         {
+            *batch_uses_rtt |= uses_rtt;
             let last_idx = *run_start + *run_count - 1;
             let last = &mut self.hw_runs[last_idx];
             let r = runs_buf[0];
@@ -2096,7 +2181,10 @@ impl VulkanGpu {
             return;
         }
 
-        if let Some(QueuedOp::HwDrawBatch { run_count, .. }) = self.ops.last_mut() {
+        if let Some(QueuedOp::HwDrawBatch { run_count, uses_rtt: batch_uses_rtt, .. }) =
+            self.ops.last_mut()
+        {
+            *batch_uses_rtt |= uses_rtt;
             self.hw_runs.extend_from_slice(&runs_buf[..run_cnt]);
             *run_count += run_cnt;
         } else {
@@ -2105,7 +2193,8 @@ impl VulkanGpu {
             self.ops.push(QueuedOp::HwDrawBatch {
                 run_start,
                 run_count: run_cnt,
-                needs_rtt_copy: false,
+                rtt_copy_rect: None,
+                uses_rtt,
             });
         }
     }
@@ -2129,6 +2218,13 @@ impl GpuBackend for VulkanGpu {
                 self.hires_mask_copy_wrapping(
                     usize::from(src_x),
                     usize::from(src_y),
+                    usize::from(dst_x),
+                    usize::from(dst_y),
+                    usize::from(w),
+                    usize::from(h),
+                );
+                union_wrapping_rect_1x(
+                    &mut self.rtt_dirty_rect,
                     usize::from(dst_x),
                     usize::from(dst_y),
                     usize::from(w),
@@ -2273,6 +2369,13 @@ impl GpuBackend for VulkanGpu {
                 usize::from(w),
                 usize::from(h),
             );
+            union_wrapping_rect_1x(
+                &mut self.rtt_dirty_rect,
+                usize::from(dst_x),
+                usize::from(dst_y),
+                usize::from(w),
+                usize::from(h),
+            );
         }
 
         let half_offset = self.upload_halfs_used as u32;
@@ -2299,6 +2402,7 @@ impl GpuBackend for VulkanGpu {
         self.hires_mask_cpu = [0; 256];
         self.hires_tiles_cpu.clear();
         self.hires_mask_dirty.set(false);
+        self.rtt_dirty_rect = Some([0, 0, (VRAM_WIDTH - 1) as i32, (VRAM_HEIGHT - 1) as i32]);
         let _ = self.vk.submit_sync(None, None, |rec| {
             rec.copy_buffer(&self.vram_staging, 0, &self.vram_1x, 0, VRAM_1X_BYTES);
             if use_hi {

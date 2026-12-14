@@ -1457,3 +1457,75 @@ fn odd_integer_scales_3x_5x_9x_have_no_cracks_and_exact_ssaa_downsample() {
         );
     }
 }
+
+#[test]
+fn vulkan_6x_rtt_dirty_rect_handles_non_overlapping_and_overlapping_strips() {
+    let Some((_sw, mut vk)) = open_pair() else { return };
+    vk.write_gp1(0x0300_0000);
+    vk.write_gp1(0x0800_0001); // 320x240
+    vk.write_gp1(0x0500_0000);
+    vk.write_gp0(0xE300_0000);
+    vk.write_gp0(0xE400_0000 | (239 << 10) | 319);
+    vk.write_gp0(0xE500_0000);
+    vk.set_render_config(RenderConfig { scale: 4, ..RenderConfig::default() });
+
+    // Fill top half (y=0..40) with distinct horizontal color bands:
+    // y=0..10 black, y=10..20 red, y=20..30 green, y=30..40 blue.
+    let bands = [(0u32, 0x0000_0000u32), (10, 0x0000_00FF), (20, 0x0000_FF00), (30, 0x00FF_0000)];
+    for (y, bgr) in bands {
+        vk.write_gp0(0x6000_0000 | bgr);
+        vk.write_gp0(y << 16);
+        vk.write_gp0((10 << 16) | 160);
+    }
+
+    // Select 15bpp texture page at (0, 0) (`depth=2` -> bits 8:7 = 2, page_x=0, page_y=0).
+    vk.write_gp0(0xE100_0100);
+
+    // 1. Non-overlapping top-to-bottom 15bpp RTT strips (Metal Gear Solid water-ripple pattern):
+    //    dst y=0..2 reads src y=10..12 (red), dst y=2..4 reads src y=20..22 (green),
+    //    dst y=4..6 reads src y=30..32 (blue). None of these sources overlap earlier dst writes,
+    //    so all three coalesce after a single sub-rect RTT copy.
+    let strips = [(0u32, 10u32), (2, 20), (4, 30)];
+    for (dy, sy) in strips {
+        vk.write_gp0(0x6500_0000); // Raw textured variable rect
+        vk.write_gp0(dy << 16);
+        vk.write_gp0(sy << 8);
+        vk.write_gp0((2 << 16) | 160);
+    }
+
+    // 2. Overlapping downward feedback strip: reads src y=0..2 (which was just rewritten red by
+    //    strip #1 above!) and copies it to dst y=60..62. Dirty-rect tracking must trigger a fresh
+    //    sub-rect RTT copy so dst y=60..62 receives red, not the stale pre-strip black!
+    vk.write_gp0(0x6500_0000);
+    vk.write_gp0(60 << 16);
+    vk.write_gp0(0);
+    vk.write_gp0((2 << 16) | 160);
+
+    let mut rgba = Vec::new();
+    let (w, h) = vk.present_rgba(&mut rgba);
+    assert_eq!((w, h), (320 * 4, 240 * 4));
+    let px = |x1: usize, y1: usize| -> (u8, u8, u8) {
+        let i = ((y1 * 4 + 2) * w + (x1 * 4 + 2)) * 4;
+        (rgba[i], rgba[i + 1], rgba[i + 2])
+    };
+    assert!(
+        px(40, 1).0 > 240 && px(40, 1).1 < 16 && px(40, 1).2 < 16,
+        "strip 0 red: {:?}",
+        px(40, 1)
+    );
+    assert!(
+        px(40, 3).0 < 16 && px(40, 3).1 > 240 && px(40, 3).2 < 16,
+        "strip 1 green: {:?}",
+        px(40, 3)
+    );
+    assert!(
+        px(40, 5).0 < 16 && px(40, 5).1 < 16 && px(40, 5).2 > 240,
+        "strip 2 blue: {:?}",
+        px(40, 5)
+    );
+    assert!(
+        px(40, 61).0 > 240 && px(40, 61).1 < 16 && px(40, 61).2 < 16,
+        "feedback strip at y=61 must see updated red from y=0..2, got {:?}",
+        px(40, 61)
+    );
+}

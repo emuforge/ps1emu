@@ -993,8 +993,43 @@ pub(crate) struct HwPackedMeta {
     pub set_mask: bool,
     pub check_mask: bool,
     pub is_15bpp_tex: bool,
+    /// Exact inclusive 1x VRAM source rect `[x0, y0, x1, y1]` for non-wrapping 15bpp textured draws
+    /// without a texture window, or `None` when conservative full-tile/dirty overlap must be assumed.
+    pub src_rect_1x: Option<[i32; 4]>,
     pub dst_tiles: TileMask,
     pub src_tiles: TileMask,
+}
+
+#[inline]
+fn compute_15bpp_src_rect(
+    textured: bool,
+    tex: &TexParams,
+    has_texwin: bool,
+    u_min: i32,
+    v_min: i32,
+    u_max: i32,
+    v_max: i32,
+) -> Option<[i32; 4]> {
+    if !textured || tex.depth < 2 || has_texwin {
+        return None;
+    }
+    let px = tex.page_x as i32;
+    let py = tex.page_y as i32;
+    let x0 = px + u_min;
+    let y0 = py + v_min;
+    let x1 = px + u_max;
+    let y1 = py + v_max;
+    if x0 >= 0
+        && y0 >= 0
+        && x1 < (VRAM_WIDTH as i32)
+        && y1 < (VRAM_HEIGHT as i32)
+        && x0 <= x1
+        && y0 <= y1
+    {
+        Some([x0, y0, x1, y1])
+    } else {
+        None
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1199,6 +1234,7 @@ pub(crate) fn pack_hw_draw_cmd_into(
                 set_mask: false,
                 check_mask: false,
                 is_15bpp_tex: false,
+                src_rect_1x: None,
                 dst_tiles,
                 src_tiles: TileMask::default(),
             })
@@ -1356,7 +1392,7 @@ pub(crate) fn pack_hw_draw_cmd_into(
                 flags |= FLAG_HAS_TEXWIN;
             }
 
-            let (uv_bounds, u_const_off, v_const_off) = if textured {
+            let (uv_bounds, u_const_off, v_const_off, src_rect_1x) = if textured {
                 let u_min = v[0].u.min(v[1].u).min(v[2].u).clamp(0, 255);
                 let v_min = v[0].v.min(v[1].v).min(v[2].v).clamp(0, 255);
                 let raw_u_max = v[0].u.max(v[1].u).max(v[2].u).clamp(0, 255);
@@ -1390,9 +1426,12 @@ pub(crate) fn pack_hw_draw_cmd_into(
                     | ((v_max as u32) << 24);
                 let u_off = if scale > 1 && u_min == raw_u_max { 0.5f32 } else { 0.0f32 };
                 let v_off = if scale > 1 && v_min == raw_v_max { 0.5f32 } else { 0.0f32 };
-                (bounds, u_off, v_off)
+                let src_rect = compute_15bpp_src_rect(
+                    true, &tex, has_texwin, u_min, v_min, raw_u_max, raw_v_max,
+                );
+                (bounds, u_off, v_off, src_rect)
             } else {
-                (0, 0.0, 0.0)
+                (0, 0.0, 0.0, None)
             };
 
             write_hw_meta(dst_metas, 0, &[flags, tpage_xy, clut_xy, texwin, uv_bounds, 0]);
@@ -1441,6 +1480,7 @@ pub(crate) fn pack_hw_draw_cmd_into(
                 set_mask: set_mask_bit,
                 check_mask: check_mask_bit,
                 is_15bpp_tex: textured && tex.depth >= 2,
+                src_rect_1x,
                 dst_tiles,
                 src_tiles,
             })
@@ -1556,6 +1596,7 @@ pub(crate) fn pack_hw_draw_cmd_into(
                 set_mask: set_mask_bit,
                 check_mask: check_mask_bit,
                 is_15bpp_tex: false,
+                src_rect_1x: None,
                 dst_tiles,
                 src_tiles: TileMask::default(),
             })
@@ -1624,7 +1665,7 @@ pub(crate) fn pack_hw_draw_cmd_into(
             }
 
             let u_start = if tex_x_flip { u0 + 1 } else { u0 };
-            let uv_bounds = if textured {
+            let (uv_bounds, src_rect_1x) = if textured {
                 let (raw_u_min, raw_u_max) = if tex_x_flip {
                     (u_start - (w - 1), u_start)
                 } else {
@@ -1642,9 +1683,21 @@ pub(crate) fn pack_hw_draw_cmd_into(
                 } else {
                     (0, 255)
                 };
-                u_min | (v_min << 8) | (u_max << 16) | (v_max << 24)
+                let (rtt_u_min, rtt_u_max) =
+                    if tex_x_flip { (u0 - w, u0 + 1) } else { (u_min as i32, u_max as i32) };
+                let (rtt_v_min, rtt_v_max) =
+                    if tex_y_flip { (v0 - h, v0 + 1) } else { (v_min as i32, v_max as i32) };
+                let src_rect =
+                    if rtt_u_min >= 0 && rtt_u_max <= 255 && rtt_v_min >= 0 && rtt_v_max <= 255 {
+                        compute_15bpp_src_rect(
+                            true, &tex, has_texwin, rtt_u_min, rtt_v_min, rtt_u_max, rtt_v_max,
+                        )
+                    } else {
+                        None
+                    };
+                (u_min | (v_min << 8) | (u_max << 16) | (v_max << 24), src_rect)
             } else {
-                0
+                (0, None)
             };
             write_hw_meta(dst_metas, 0, &[flags, tpage_xy, clut_xy, texwin, uv_bounds, 0]);
 
@@ -1698,6 +1751,7 @@ pub(crate) fn pack_hw_draw_cmd_into(
                 set_mask: set_mask_bit,
                 check_mask: check_mask_bit,
                 is_15bpp_tex: textured && tex.depth >= 2,
+                src_rect_1x,
                 dst_tiles,
                 src_tiles,
             })
