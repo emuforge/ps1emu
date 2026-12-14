@@ -67,9 +67,9 @@ Facts only are taken from documents. A test that is committed has a license that
 
 | What | By | License | Used for |
 |---|---|---|---|
-| [psx-spx](https://psx-spx.consoledev.net/), `stable` version, at `6d7d1bc106a7e0b616b0330fe58401ab1ba57f0f` (re-pin when the first hardware page uses it) | Martin Korth and its maintainers | none granted: [see the caveat](#a-caveat-about-psx-spx) | the memory map, the processor's coprocessors, the GTE, GPU, SPU, MDEC, CD-ROM, DMA, timers, interrupts and the controller and memory card protocols. Facts only |
+| [psx-spx](https://psx-spx.consoledev.net/), `stable` version, at `6d7d1bc106a7e0b616b0330fe58401ab1ba57f0f` | Martin Korth and its maintainers | none granted: [see the caveat](#a-caveat-about-psx-spx) | the memory map, the processor's coprocessors, the GTE, GPU, SPU, MDEC, CD-ROM, DMA, timers, interrupts and the controller and memory card protocols. Facts only |
 | ECMA-119 (ISO 9660) and ECMA-130 (CD-ROM sector formats) | Ecma International | public standards | the disc's file system, sector headers, Mode 2 Form 1 and Form 2 |
-| [SingleStepTests/r3000](https://github.com/SingleStepTests/r3000), at `51e227447d0b93882a8f13c87c6cee72819efdd3` (proposed pin) | its authors | MIT | one-instruction tests for the processor's instructions only: no coprocessors (so no GTE), no address exceptions and no I/O, with all memory treated as flat RAM. **Its expected results were generated with ares' CPU interpreter** ([its README](https://github.com/SingleStepTests/r3000#readme)), so they are test data and never proof: where they differ from hardware tests or the documents, those decide. Run in CI from a checkout at the pinned commit |
+| [SingleStepTests/r3000](https://github.com/SingleStepTests/r3000), at `51e227447d0b93882a8f13c87c6cee72819efdd3` | its authors | MIT | one-instruction tests for the processor's instructions only: no coprocessors (so no GTE), no address exceptions and no I/O, with all memory treated as flat RAM. **Its expected results were generated with ares' CPU interpreter** ([its README](https://github.com/SingleStepTests/r3000#readme)), so they are test data and never proof: where they differ from hardware tests or the documents, those decide. Run in CI from a checkout at the pinned commit |
 | [JaCzekanski/ps1-tests](https://github.com/JaCzekanski/ps1-tests), at `f727802fead11f1daa7549285548392ef87749cb` (pinned; `build-158/tests.zip` SHA-256 `5de0e82854c1a511697a7ade381c2d778ec4b2fff4a7d7ac79e8098c35eb859b`) | Jakub Czekanski | MIT. A part that it links, PSn00bSDK, is MPL-2.0 | tests for the GPU, GTE, CPU, SPU, CD-ROM, MDEC, timers and DMA, with the reference pictures and logs that ship with them. Before a reference counts as hardware evidence, it is checked per test that it was captured on a console (some are generated, for example `gte/test-all` by gte-fuzz). The repository holds sources only; local runs and CI use the pinned `build-158/tests.zip` release asset verified by SHA-256 |
 | AmiDog's PlayStation tests | AmiDog | **not in the repository, and not used now:** no copy with a stated license has been found | would be used only if a copy with a stated license turns up. Then it is run from a folder outside the repository, never committed, and this table says so |
 | TAS movies | their authors | to be checked for each | **later.** They were recorded on the console maker's BIOS and will not stay in sync on ours. Our own input logs come first |
@@ -90,12 +90,14 @@ and no value of it is allowed yet (each would be listed here when allowed). Each
 
 | Crate | By | License | Used for |
 |---|---|---|---|
-| [forge](https://github.com/emuforge/forge) (`forge-app`, `forge-disc`, `forge-state`, `forge-sweep`, `forge-firmware`, `forge-jit-memory`, `forge-libretro`, `forge-wasm` and the `forge-extra-*` crates) | emuforge | MPL-2.0. `forge-libretro` has libretro's types and numbers from `libretro.h` (MIT, the RetroArch team) | the app, discs, how state is saved, the lab, the firmware watch, executable JIT memory, the libretro core, WebAssembly and the extras |
+| [forge](https://github.com/emuforge/forge) (`forge-app`, `forge-c`, `forge-disc`, `forge-state`, `forge-sweep`, `forge-firmware`, `forge-jit-memory`, `forge-libretro`, `forge-wasm`, and the `forge-extra-*` crates) | emuforge | MPL-2.0. `forge-libretro` has libretro's types and numbers from `libretro.h` (MIT, the RetroArch team) | the app, C v0.2 core API, discs, how state is saved, the lab, the firmware watch, executable JIT memory, the libretro core, WebAssembly, and shared extras |
 | [ash](https://github.com/ash-rs/ash) | the ash contributors | MIT or Apache-2.0 | Vulkan 1.1 loader and bindings for the optional native GPU backend (`crates/ps1-gpu-vk`, omitted on WebAssembly) |
+
+All seven PlayStation-specific optional extra crates (`extras/ps1-pgxp`, `extras/ps1-texfilter`,
+`extras/ps1-truecolor`, `extras/ps1-downsample`, `extras/ps1-deinterlace`, `extras/ps1-mdec-chroma`,
+and `extras/ps1-ram8m`) are our own pure-Rust MPL-2.0 implementations with no external third-party
+dependencies.
 
 This software is based in part on the work of the Independent JPEG Group (through the `jpeg-encoder` crate, which writes
 screenshots).
-
-To do: name the exact public document for the R3000 manual and for the CD-ROM XA audio format when the code that uses it
-is written (if no public XA document turns up, that part rests on psx-spx and tests). List each other crate that matters when the first one is added.
 
