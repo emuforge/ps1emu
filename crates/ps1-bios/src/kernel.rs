@@ -478,10 +478,10 @@ impl KernelState {
             }
             TRAP_EXEC_RET => {
                 if let Some(hdr) = self.exec_stack.pop() {
-                    let ra = read_ram32(host.ram(), hdr + 0x28);
-                    let sp = read_ram32(host.ram(), hdr + 0x2C);
-                    let fp = read_ram32(host.ram(), hdr + 0x30);
-                    let gp = read_ram32(host.ram(), hdr + 0x34);
+                    let sp = read_ram32(host.ram(), hdr + 0x28);
+                    let fp = read_ram32(host.ram(), hdr + 0x2C);
+                    let gp = read_ram32(host.ram(), hdr + 0x30);
+                    let ra = read_ram32(host.ram(), hdr + 0x34);
                     let s0 = read_ram32(host.ram(), hdr + 0x38);
                     let regs = host.regs_mut();
                     regs[31] = ra;
@@ -1461,7 +1461,10 @@ impl KernelState {
             // bzero(dst, len)
             0x28 => {
                 let n = a1 as usize;
-                if let Some(dst) = main_ram_range(a0, n) {
+                if a0 == 0 || a1 as i32 <= 0 {
+                    // A null pointer or a length that is not positive: nothing is written.
+                    host.regs_mut()[2] = 0;
+                } else if let Some(dst) = main_ram_range(a0, n) {
                     host.ram_mut()[dst..dst + n].fill(0);
                     host.mark_ram_dirty(dst, n);
                 } else {
@@ -1515,7 +1518,9 @@ impl KernelState {
             0x2B => {
                 let fill = a1 as u8;
                 let n = a2 as usize;
-                if let Some(dst) = main_ram_range(a0, n) {
+                if a0 == 0 || a2 as i32 <= 0 {
+                    // A null pointer or a length that is not positive: nothing is written.
+                } else if let Some(dst) = main_ram_range(a0, n) {
                     host.ram_mut()[dst..dst + n].fill(fill);
                     host.mark_ram_dirty(dst, n);
                 } else {
@@ -1639,6 +1644,22 @@ impl KernelState {
                 host.regs_mut()[2] = formatted.len() as u32;
             }
             // sprintf(dst, fmt, ...) -> A(2Bh) is memset; sprintf is A(3Bh)? Wait: A(12h) is atob, sprintf is A(3Bh) in some docs; safe to leave 0x3F as printf.
+            // LoadTest(filename, headerbuf): reads the header alone, and loads nothing.
+            0x41 => {
+                let name = read_cstr(host.ram(), a0);
+                let clean = &self.cdrom_path(&name);
+                let mut ok = 0;
+                if let Some(head) = read_iso_file_head(host, clean)
+                    && &head[..8] == b"PS-X EXE"
+                {
+                    let ram = host.ram_mut();
+                    for i in 0..0x3Cu32 {
+                        write_ram8(ram, a1.wrapping_add(i), head[0x10 + i as usize]);
+                    }
+                    ok = 1;
+                }
+                host.regs_mut()[2] = ok;
+            }
             // Load(filename, headerbuf)
             0x42 => {
                 let name = read_cstr(host.ram(), a0);
@@ -1669,13 +1690,14 @@ impl KernelState {
                 let sp_base = read_ram32(host.ram(), a0 + 0x20);
                 let sp_off = read_ram32(host.ram(), a0 + 0x24);
                 let sp = sp_base.wrapping_add(sp_off);
-                // Save caller registers in headerbuf[0x28..0x3C] (PS-X EXE 0x38..0x4B) per PS1 ABI.
+                // Save the caller's registers in headerbuf[0x28..0x3C] (PS-X EXE 0x38..0x4B),
+                // in the order a console leaves them: programs read them back themselves.
                 let caller = *host.regs();
                 let ram = host.ram_mut();
-                write_ram32(ram, a0 + 0x28, caller[31]); // ra
-                write_ram32(ram, a0 + 0x2C, caller[29]); // sp
-                write_ram32(ram, a0 + 0x30, caller[30]); // fp
-                write_ram32(ram, a0 + 0x34, caller[28]); // gp
+                write_ram32(ram, a0 + 0x28, caller[29]); // sp
+                write_ram32(ram, a0 + 0x2C, caller[30]); // fp
+                write_ram32(ram, a0 + 0x30, caller[28]); // gp
+                write_ram32(ram, a0 + 0x34, caller[31]); // ra
                 write_ram32(ram, a0 + 0x38, caller[16]); // s0
                 // Zero-fill the memfill (BSS) region specified in headerbuf per PS1 BIOS Exec spec.
                 if bss_addr != 0 && bss_size > 0 && bss_size <= 0x20_0000 {
@@ -1688,6 +1710,7 @@ impl KernelState {
                 let regs = host.regs_mut();
                 regs[4] = a1;
                 regs[5] = a2;
+                regs[16] = a0;
                 regs[28] = gp;
                 regs[31] = EXEC_RET_PC;
                 if sp != 0 {
@@ -1746,6 +1769,10 @@ impl KernelState {
                 let name = read_cstr(host.ram(), a0);
                 let clean = &self.cdrom_path(&name);
                 let stack = a1.wrapping_add(a2);
+                // A console reads the file through the drive for about a second, so whatever
+                // the caller left the drive doing is over before the new program starts.
+                host.cdrom_settle();
+                host.set_i_stat(host.i_stat() & !0x0004);
                 if let Some(exe) = read_iso_file(host, clean)
                     && let Some((pc, gp, sp)) = load_psx_exe_into_ram(
                         host.ram_mut(),
@@ -1754,6 +1781,8 @@ impl KernelState {
                     )
                 {
                     let regs = host.regs_mut();
+                    regs[4] = 1;
+                    regs[5] = 0;
                     regs[28] = gp;
                     regs[29] = sp;
                     regs[30] = sp;
@@ -1831,6 +1860,10 @@ impl KernelState {
             0xA6 => host.regs_mut()[2] = 0,
             // _card_info(chan) / _card_load(chan) (deliver both HwCARD and SwCARD async on VBlank,
             // matching retail BIOS where libmcrd waits on HwCARD callbacks for _card_info/_card_load)
+            0xAB | 0xAC if !self.pending_card_events.is_empty() => {
+                // The card call before this one has not finished: nothing is started.
+                host.regs_mut()[2] = 0;
+            }
             0xAB | 0xAC => {
                 self.card_last_chan = a0;
                 let spec = match Self::card_port(a0) {
@@ -2138,6 +2171,8 @@ impl KernelState {
                 self.pad_started = true;
                 host.set_i_mask(host.i_mask() | 1);
                 self.poll_pads_into_ram(host);
+                // Returns with interrupts enabled, whatever SR it was entered with.
+                host.set_sr(host.sr() | 0x0401);
                 host.regs_mut()[2] = 2;
             }
             // OutdatedPadGetButtons() / PAD_dr()
@@ -3180,6 +3215,22 @@ fn read_iso_file<H: BiosHost>(host: &mut H, path: &str) -> Option<Vec<u8>> {
         let take = remain.min(2048);
         out.extend_from_slice(&raw[start..start + take]);
     }
+    Some(out)
+}
+
+/// The first sector of a file, for a caller that wants its header only.
+fn read_iso_file_head<H: BiosHost>(host: &mut H, path: &str) -> Option<[u8; 2048]> {
+    let entry = find_iso_entry(host, path)?;
+    if entry.is_dir || entry.size < 2048 {
+        return None;
+    }
+    let mut raw = [0u8; 2352];
+    if !host.cdrom_read_raw_sector(entry.lba, &mut raw) {
+        return None;
+    }
+    let start = if raw[15] == 1 { 16 } else { 24 };
+    let mut out = [0u8; 2048];
+    out.copy_from_slice(&raw[start..start + 2048]);
     Some(out)
 }
 

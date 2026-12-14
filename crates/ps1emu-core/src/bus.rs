@@ -1572,6 +1572,10 @@ impl BiosHost for BusHostView<'_> {
         self.cdrom.read_raw_sector(lba, buf)
     }
 
+    fn cdrom_settle(&mut self) {
+        self.cdrom.settle();
+    }
+
     fn pad_poll(&self, port: usize) -> Option<(u8, u16, [u8; 4])> {
         let pad = self.sio0.controllers.get(port)?;
         if pad.kind == ControllerKind::None {
