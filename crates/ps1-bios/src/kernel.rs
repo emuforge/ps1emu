@@ -1609,20 +1609,32 @@ impl KernelState {
                 }
                 host.regs_mut()[2] = ptr;
             }
+            // realloc(old, size): the old block is given up first, so a block that shrinks
+            // or can grow where it is keeps its address.
             0x38 => {
-                let ptr = self.heap_alloc(host.ram_mut(), a1);
-                if ptr != 0 && a0 != 0 {
-                    let old = read_ram32(host.ram(), a0.wrapping_sub(4)) & !3;
-                    let mut tmp = vec![0u8; a1.min(old) as usize];
-                    for (i, slot) in tmp.iter_mut().enumerate() {
-                        *slot = read_ram8(host.ram(), a0.wrapping_add(i as u32));
-                    }
-                    let ram = host.ram_mut();
-                    for (i, &b) in tmp.iter().enumerate() {
-                        write_ram8(ram, ptr.wrapping_add(i as u32), b);
-                    }
+                let ptr = if a0 == 0 {
+                    self.heap_alloc(host.ram_mut(), a1)
+                } else if a1 == 0 {
                     self.heap_free(host.ram_mut(), a0);
-                }
+                    0
+                } else {
+                    let old_header = read_ram32(host.ram(), a0.wrapping_sub(4));
+                    let keep = a1.min(old_header & !3);
+                    let saved: Vec<u8> =
+                        (0..keep).map(|i| read_ram8(host.ram(), a0.wrapping_add(i))).collect();
+                    self.heap_free(host.ram_mut(), a0);
+                    let ptr = self.heap_alloc(host.ram_mut(), a1);
+                    let ram = host.ram_mut();
+                    if ptr == 0 {
+                        // Nothing fits: the old block stays as it was.
+                        write_ram32(ram, a0.wrapping_sub(4), old_header);
+                    } else if ptr != a0 {
+                        for (i, &b) in saved.iter().enumerate() {
+                            write_ram8(ram, ptr.wrapping_add(i as u32), b);
+                        }
+                    }
+                    ptr
+                };
                 host.regs_mut()[2] = ptr;
             }
             0x39 => {
