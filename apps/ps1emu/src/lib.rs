@@ -23,6 +23,8 @@ use ps1_gpu::DisplayDownsample;
 use ps1_gpu::{GpuBackend, RenderConfig, TexFilter};
 #[cfg(not(target_arch = "wasm32"))]
 use ps1_gpu_vk::VulkanGpu;
+#[cfg(feature = "mdec_chroma")]
+use ps1_mdec_chroma::ChromaSmoothing;
 #[cfg(all(target_arch = "x86_64", unix))]
 use ps1_r3000_jit::R3000Jit;
 use ps1emu_core::{
@@ -183,6 +185,15 @@ static SETTINGS: &[Setting] = &[
         false,
         false,
     ),
+    #[cfg(feature = "mdec_chroma")]
+    setting(
+        ps1_mdec_chroma::SETTING_NAME,
+        ps1_mdec_chroma::SETTING_LABEL,
+        Values::Choice(ps1_mdec_chroma::CHOICES),
+        0,
+        false,
+        false,
+    ),
 ];
 
 fn setting_index(name: &str) -> Option<usize> {
@@ -289,6 +300,8 @@ struct Game {
     ntsc_mode: NtscMode,
     #[cfg(feature = "ntsc")]
     ntsc_filter: NtscFilter,
+    #[cfg(feature = "mdec_chroma")]
+    mdec_chroma: ChromaSmoothing,
     #[cfg(feature = "autofire")]
     turbo_cross: TurboRate,
     #[cfg(feature = "autofire")]
@@ -345,6 +358,8 @@ impl Game {
             ntsc_mode: NtscMode::Off,
             #[cfg(feature = "ntsc")]
             ntsc_filter: NtscFilter::new(),
+            #[cfg(feature = "mdec_chroma")]
+            mdec_chroma: ChromaSmoothing::Off,
             #[cfg(feature = "autofire")]
             turbo_cross: TurboRate::Off,
             #[cfg(feature = "autofire")]
@@ -802,6 +817,16 @@ impl Console for Game {
                     self.ntsc_filter.reset();
                 }
             }
+            #[cfg(feature = "mdec_chroma")]
+            ps1_mdec_chroma::SETTING_NAME => {
+                self.mdec_chroma = ChromaSmoothing::from_index(usize::try_from(value).unwrap_or(0));
+                let hook = if self.mdec_chroma.is_enabled() {
+                    Some(ps1_mdec_chroma::yuv_to_rgb_bilinear as ps1emu_core::YuvToRgbHook)
+                } else {
+                    None
+                };
+                self.system.set_mdec_yuv_hook(hook);
+            }
             _ => {}
         }
     }
@@ -1031,5 +1056,84 @@ mod tests {
         game.set(cpu_idx, 1);
         assert!(game.system.has_cpu_runner());
         game.step(&input).expect("step jit again");
+    }
+
+    #[cfg(feature = "mdec_chroma")]
+    #[test]
+    fn mdec_chroma_setting_toggles_live_and_smooths_macroblock_edges() {
+        let mut game = Game::load_exe(&minimal_psx_exe(), &Start::for_tests(&default_values()))
+            .expect("loads");
+        let idx = setting_index(ps1_mdec_chroma::SETTING_NAME).expect("mdec_chroma setting");
+        assert!(!game.system.has_mdec_yuv_hook());
+        assert!(!game.video_postprocess_active());
+
+        // Upload flat quant tables and standard PS1 cosine scale table to MDEC.
+        let standard_scale: [i16; 64] = [
+            0x5A82, 0x5A82, 0x5A82, 0x5A82, 0x5A82, 0x5A82, 0x5A82, 0x5A82, 0x7D8A, 0x6A6D, 0x471C,
+            0x18F8, -0x18F8, -0x471C, -0x6A6D, -0x7D8A, 0x7641, 0x30FB, -0x30FB, -0x7641, -0x7641,
+            -0x30FB, 0x30FB, 0x7641, 0x6A6D, -0x18F8, -0x7D8A, -0x471C, 0x471C, 0x7D8A, 0x18F8,
+            -0x6A6D, 0x5A82, -0x5A82, -0x5A82, 0x5A82, 0x5A82, -0x5A82, -0x5A82, 0x5A82, 0x471C,
+            -0x7D8A, 0x18F8, 0x6A6D, -0x6A6D, -0x18F8, 0x7D8A, -0x471C, 0x30FB, -0x7641, 0x7641,
+            -0x30FB, -0x30FB, 0x7641, -0x7641, 0x30FB, 0x18F8, -0x471C, 0x6A6D, -0x7D8A, 0x7D8A,
+            -0x6A6D, 0x471C, -0x18F8,
+        ];
+        let decode_step_macroblock = |sys: &mut System| -> Vec<u8> {
+            let m = &mut sys.bus.mdec;
+            m.write_control(0x8000_0000);
+            m.write_command(0x4000_0001);
+            for _ in 0..32 {
+                m.write_command(0x0101_0101);
+            }
+            m.write_command(0x6000_0000);
+            for i in 0..32 {
+                let w = u32::from(standard_scale[i * 2] as u16)
+                    | (u32::from(standard_scale[i * 2 + 1] as u16) << 16);
+                m.write_command(w);
+            }
+            // Cr: q_scale=0, DC=0, horizontal AC (k=1) = +200 -> strong +69..-69 left-to-right gradient.
+            // Cb: q_scale=0, DC=0, horizontal AC (k=1) = -200 -> strong -69..+69 left-to-right gradient.
+            // Y1..Y4: flat DC=0.
+            // 24-bit unsigned macroblock: Cr(3) + Cb(3) + 4*Y(2) = 14 halfwords = 7 words.
+            let hws: [u16; 14] = [
+                0x0000, 0x00C8, 0xFE00, // Cr: q=0, dc=0; skip=0, ac=+200; EOB
+                0x0000, 0x0338, 0xFE00, // Cb: q=0, dc=0; skip=0, ac=-200; EOB
+                0x0000, 0xFE00, // Y1
+                0x0000, 0xFE00, // Y2
+                0x0000, 0xFE00, // Y3
+                0x0000, 0xFE00, // Y4
+            ];
+            m.write_command(0x3000_0007);
+            for pair in hws.as_chunks::<2>().0 {
+                m.write_command(u32::from(pair[0]) | (u32::from(pair[1]) << 16));
+            }
+            let mut rgb = Vec::with_capacity(768);
+            while m.has_output() {
+                rgb.extend_from_slice(&m.read_data().to_le_bytes());
+            }
+            rgb
+        };
+
+        let stock_rgb = decode_step_macroblock(&mut game.system);
+        assert_eq!(stock_rgb.len(), 768);
+        // Stock 2x2 nearest: px=6 and px=7 share identical chroma -> identical R channel.
+        assert_eq!(stock_rgb[6 * 3], stock_rgb[7 * 3]);
+
+        // Toggle ON live; postprocess remains inactive and reset preserves the hook.
+        game.set(idx, 1);
+        assert!(game.system.has_mdec_yuv_hook());
+        assert!(!game.video_postprocess_active());
+        assert!(game.reset());
+        assert!(game.system.has_mdec_yuv_hook());
+
+        let smooth_rgb = decode_step_macroblock(&mut game.system);
+        assert_eq!(smooth_rgb.len(), 768);
+        // Bilinear chroma produces distinct smoothly decreasing R values across px=6 -> px=7 -> px=8.
+        assert!(smooth_rgb[6 * 3] > smooth_rgb[7 * 3]);
+        assert!(smooth_rgb[7 * 3] > smooth_rgb[8 * 3]);
+
+        // Toggle OFF live restores bit-exact stock MDEC output.
+        game.set(idx, 0);
+        assert!(!game.system.has_mdec_yuv_hook());
+        assert_eq!(decode_step_macroblock(&mut game.system), stock_rgb);
     }
 }

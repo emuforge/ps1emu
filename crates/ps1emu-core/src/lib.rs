@@ -15,6 +15,7 @@ pub mod timers;
 
 pub use bus::BusState;
 pub use exe::PsxExeHeader;
+pub use ps1_mdec::YuvToRgbHook;
 pub use sio::{Controller, ControllerKind, MEMCARD_BYTES, MemoryCard, Sio0, buttons};
 
 use ps1_r3000::{Bus, Cpu};
@@ -292,6 +293,19 @@ impl System {
     #[must_use]
     pub fn render_config(&self) -> ps1_gpu::RenderConfig {
         self.bus.gpu.render_config()
+    }
+
+    /// Attach or detach a custom MDEC YCbCr-to-RGB conversion hook (such as bilinear
+    /// chroma upsampling). When `None`, MDEC runs its exact hardware 2x2 nearest path.
+    pub fn set_mdec_yuv_hook(&mut self, hook: Option<YuvToRgbHook>) {
+        self.bus.mdec.set_yuv_hook(hook);
+    }
+
+    /// Returns `true` when a custom MDEC YCbCr-to-RGB conversion hook is attached.
+    #[must_use]
+    #[inline]
+    pub fn has_mdec_yuv_hook(&self) -> bool {
+        self.bus.mdec.has_yuv_hook()
     }
 
     /// Render the active display region into `out` as `RGBA8888`, using the attached hardware
@@ -758,5 +772,40 @@ mod tests {
         let mut probe_subq = forge_state::StateIo::save();
         restored_v2.bus.cdrom.state_subq(&mut probe_subq);
         assert_eq!(probe_subq.into_bytes(), vec![0u8; 9]);
+    }
+
+    #[test]
+    fn mdec_yuv_hook_toggles_live_without_breaking_savestate_determinism() {
+        fn noop_hook(
+            _cr: &[i32; 64],
+            _cb: &[i32; 64],
+            _y: &[i32; 64],
+            _xx: usize,
+            _yy: usize,
+            _signed: bool,
+            _rgb: &mut [[u8; 3]; 256],
+        ) {
+        }
+
+        let mut a = System::default();
+        let mut b = System::default();
+        a.cpu.set_pc(ps1_bios::rom::IDLE_LOOP_PC);
+        b.cpu.set_pc(ps1_bios::rom::IDLE_LOOP_PC);
+
+        assert!(!a.has_mdec_yuv_hook());
+        a.set_mdec_yuv_hook(Some(noop_hook));
+        assert!(a.has_mdec_yuv_hook());
+
+        // Reset preserves the live MDEC hook setting.
+        a.reset();
+        a.cpu.set_pc(ps1_bios::rom::IDLE_LOOP_PC);
+        assert!(a.has_mdec_yuv_hook());
+
+        // Detaching returns to exact stock determinism and identical savestates.
+        a.set_mdec_yuv_hook(None);
+        assert!(!a.has_mdec_yuv_hook());
+        a.step_frame();
+        b.step_frame();
+        assert_eq!(a.save_state(), b.save_state());
     }
 }
