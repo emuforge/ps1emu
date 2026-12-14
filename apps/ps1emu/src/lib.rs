@@ -527,7 +527,7 @@ impl Game {
         !pressed
     }
 
-    fn video_postprocess_active(&self) -> bool {
+    fn cpu_postprocess_active(&self) -> bool {
         #[cfg(feature = "deinterlace")]
         if self.deinterlacer.mode().needs_postprocess()
             && self.system.display_info().is_interlaced_480i()
@@ -538,11 +538,42 @@ impl Game {
         if !self.ntsc_mode.is_off() {
             return true;
         }
+        false
+    }
+
+    fn video_postprocess_active(&self) -> bool {
+        if self.cpu_postprocess_active() {
+            return true;
+        }
         #[cfg(feature = "overscan")]
         if !self.overscan.is_off() {
             return true;
         }
         false
+    }
+
+    /// Apply active overscan crop to a zero-copy GPU [`SharedPicture`] purely via buffer offset
+    /// and dimensions, avoiding any GPU-to-CPU readback or row copy.
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    fn crop_shared_picture(
+        #[cfg(feature = "overscan")] overscan: OverscanPreset,
+        mut picture: SharedPicture,
+    ) -> SharedPicture {
+        #[cfg(feature = "overscan")]
+        if !overscan.is_off() && picture.size.0 > 0 && picture.size.1 > 0 {
+            let w = picture.size.0 as usize;
+            let h = picture.size.1 as usize;
+            let crop = overscan.crop_for_dimensions(w, h);
+            if !crop.is_empty() {
+                let clamped = forge_extra_overscan::clamp_crop(w, h, crop);
+                let cw = w - clamped.left - clamped.right;
+                let ch = h - clamped.top - clamped.bottom;
+                picture.offset +=
+                    (clamped.top as u64) * u64::from(picture.stride) + (clamped.left as u64) * 4;
+                picture.size = (cw as u32, ch as u32);
+            }
+        }
+        picture
     }
 
     #[cfg(feature = "pgxp")]
@@ -749,7 +780,7 @@ impl Console for Game {
     }
 
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
-        if !self.video_postprocess_active() {
+        if !self.cpu_postprocess_active() {
             #[cfg(feature = "deinterlace")]
             if self.deinterlacer.mode().needs_postprocess() {
                 // Left 480i mode: clear temporal field history so returning later starts fresh.
@@ -799,16 +830,19 @@ impl Console for Game {
                                         ok = false;
                                     }
                                 }
-                                if ok
-                                    && screen
-                                        .shared(SharedPicture {
-                                            id: present.frame.id,
-                                            size: present.frame.size,
-                                            offset: present.frame.offset,
-                                            stride: present.frame.stride,
-                                        })
-                                        .is_ok()
-                                {
+                                #[cfg(feature = "overscan")]
+                                let overscan = self.overscan;
+                                let shared_pic = Self::crop_shared_picture(
+                                    #[cfg(feature = "overscan")]
+                                    overscan,
+                                    SharedPicture {
+                                        id: present.frame.id,
+                                        size: present.frame.size,
+                                        offset: present.frame.offset,
+                                        stride: present.frame.stride,
+                                    },
+                                );
+                                if ok && screen.shared(shared_pic).is_ok() {
                                     if self.sharing_state == 0 {
                                         eprintln!(
                                             "ps1emu: Vulkan/OpenGL zero-copy buffer sharing active ({})",
@@ -833,10 +867,12 @@ impl Console for Game {
                 }
             }
 
-            let (w, h) = self.system.output_resolution();
-            let dst = screen.pixels(w as u32, h as u32);
-            self.system.present_rgba_into(dst);
-            return Ok(());
+            if !self.video_postprocess_active() {
+                let (w, h) = self.system.output_resolution();
+                let dst = screen.pixels(w as u32, h as u32);
+                self.system.present_rgba_into(dst);
+                return Ok(());
+            }
         }
 
         let (w, h) = self.system.present_rgba(&mut self.frame_buf);
@@ -1580,5 +1616,29 @@ mod tests {
             assert!(!game.render_config.pgxp_perspective);
             assert!(!game.render_config.pgxp_depth_buffer);
         }
+    }
+
+    #[cfg(all(unix, feature = "overscan", not(target_arch = "wasm32")))]
+    #[test]
+    fn overscan_crops_zero_copy_shared_picture_without_cpu_postprocess() {
+        let mut game = Game::load_exe(&minimal_psx_exe(), &Start::for_tests(&default_values()))
+            .expect("loads");
+        let ov_idx = setting_index("overscan").expect("overscan setting");
+        let full = SharedPicture { id: 7, size: (2048, 960), offset: 0, stride: 2048 * 4 };
+
+        // Off: untouched and no CPU postprocess.
+        assert!(!game.cpu_postprocess_active());
+        assert_eq!(Game::crop_shared_picture(game.overscan, full), full);
+
+        // Both: still keeps cpu_postprocess_active() == false so zero-copy sharing stays active,
+        // and adjusts offset/size cleanly while preserving the buffer stride.
+        game.set(ov_idx, 3);
+        assert!(!game.cpu_postprocess_active());
+        assert!(game.video_postprocess_active());
+        let cropped = Game::crop_shared_picture(game.overscan, full);
+        assert_eq!(cropped.id, 7);
+        assert_eq!(cropped.stride, 2048 * 4);
+        assert!(cropped.size.0 < 2048 && cropped.size.1 < 960);
+        assert!(cropped.offset > 0 && cropped.offset.is_multiple_of(4));
     }
 }
