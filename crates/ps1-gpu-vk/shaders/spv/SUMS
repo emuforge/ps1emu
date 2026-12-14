@@ -3,7 +3,7 @@ shaderc 2025.2-1;spirv-tools 2025.1~rc1-1;glslang 15.1.0+1.4.309.0-1;;Target: SP
 1290530595 1958 downsample.comp
 986262935 3170 fxaa.comp
 4197607876 12350 raster_1x.comp
-3033097524 46562 raster_hi.comp
+3243912296 46764 raster_hi.comp
 683009227 7027 vram_ops.comp
 1334018686 6832 common.glsl
 1201785136 718 build.sh
@@ -11,5 +11,5 @@ shaderc 2025.2-1;spirv-tools 2025.1~rc1-1;glslang 15.1.0+1.4.309.0-1;;Target: SP
 4006560630 3804 spv/downsample.spv
 3584293435 12340 spv/fxaa.spv
 1355464278 30756 spv/raster_1x.spv
-3085601057 393000 spv/raster_hi.spv
+1086187039 392244 spv/raster_hi.spv
 1120255945 12212 spv/vram_ops.spv

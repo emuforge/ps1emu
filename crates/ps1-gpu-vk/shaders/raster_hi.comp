@@ -451,9 +451,15 @@ bool sample_filtered_tex(
         return true;
     }
 
+    ivec4 bounds = (pc.scale > 1u || pc.filter_mode == 2u || pc.filter_mode >= 4u)
+        ? unpack_uv_bounds(p)
+        : ivec4(0, 0, 255, 255);
+    int cu = clamp(int(floor(uf)), bounds.x, bounds.z);
+    int cv = clamp(int(floor(vf)), bounds.y, bounds.w);
+
     bool is_nearest = (pc.filter_mode == 0u) || (pc.filter_mode == 3u && p.kind == PRIM_RECT);
     if (is_nearest && (!allow_aniso || pc.anisotropy <= 1u)) {
-        uint texel = sample_texel_1x_raw(p, int(floor(uf)), int(floor(vf)));
+        uint texel = sample_texel_1x_raw(p, cu, cv);
         if (texel == 0u) {
             return false;
         }
@@ -462,16 +468,17 @@ bool sample_filtered_tex(
         return true;
     }
 
-    bool use_bounds = (pc.filter_mode == 2u || pc.filter_mode >= 4u);
-    ivec4 bounds = use_bounds ? unpack_uv_bounds(p) : ivec4(0, 0, 255, 255);
-    int cu = use_bounds ? clamp(int(floor(uf)), bounds.x, bounds.z) : int(floor(uf));
-    int cv = use_bounds ? clamp(int(floor(vf)), bounds.y, bounds.w) : int(floor(vf));
     uint center = sample_texel_1x_raw(p, cu, cv);
     if (center == 0u) {
         return false;
     }
     uint center_stp = center & 0x8000u;
     out_stp = center_stp;
+
+    if (pc.scale > 1u) {
+        uf = clamp(uf, float(bounds.x), float(bounds.z) + 0.9999);
+        vf = clamp(vf, float(bounds.y), float(bounds.w) + 0.9999);
+    }
 
     if (allow_aniso && pc.anisotropy > 1u) {
         float lx = length(duv_dx);
@@ -487,7 +494,9 @@ bool sample_filtered_tex(
                 float frac = (float(t) + 0.5) / float(taps) - 0.5;
                 vec2 uv_t = vec2(uf, vf) + major * frac;
                 if (is_nearest) {
-                    uint c_t = sample_texel_1x_raw(p, int(floor(uv_t.x)), int(floor(uv_t.y)));
+                    int tu = clamp(int(floor(uv_t.x)), bounds.x, bounds.z);
+                    int tv = clamp(int(floor(uv_t.y)), bounds.y, bounds.w);
+                    uint c_t = sample_texel_1x_raw(p, tu, tv);
                     if (c_t != 0u) {
                         acc += unpack_rgb555_f(c_t);
                         wsum += 1.0;

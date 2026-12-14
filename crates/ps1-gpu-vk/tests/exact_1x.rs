@@ -1184,3 +1184,83 @@ fn vulkan_4x_partial_pgxp_shared_edge_is_crack_free() {
         }
     }
 }
+
+#[test]
+fn vulkan_4x_diagonal_nearest_and_bilinear_triangles_clamp_uv_to_prevent_transparent_edge_cracks() {
+    let Some((_sw, mut vk)) = open_pair() else { return };
+
+    // Upload a 64x64 15bpp texture at VRAM (512, 0) where [16..32, 16..32] is solid orange
+    // surrounded on all four sides by transparent 0x0000 texels (typical PS1 atlas layout).
+    let orange: u16 = 31 | (15 << 5);
+    let mut tex = [0u16; 64 * 64];
+    for v in 16..32 {
+        for u in 16..32 {
+            tex[v * 64 + u] = orange;
+        }
+    }
+    vk.write_gp0(0xE600_0000);
+    vk.write_gp0(0xA000_0000);
+    vk.write_gp0(512);
+    vk.write_gp0((64 << 16) | 64);
+    for pair in tex.as_chunks::<2>().0 {
+        vk.write_gp0(u32::from(pair[0]) | (u32::from(pair[1]) << 16));
+    }
+
+    vk.write_gp1(0x0300_0000);
+    vk.write_gp1(0x0800_0001);
+    vk.write_gp1(0x0500_0000);
+    vk.write_gp0(0xE300_0000);
+    vk.write_gp0(0xE400_0000 | (239 << 10) | 319);
+    vk.write_gp0(0xE500_0000);
+    let tpage_15bpp = 8u32 | (2u32 << 7);
+    vk.write_gp0(0xE100_0000 | tpage_15bpp);
+    vk.write_gp0(0xE200_0000);
+
+    // Tilted quad split into two triangles along a steep diagonal where subpixel-center UV
+    // sampling `(dx_hi + 0.5) / s` extrapolates past u_min=16 / v_min=16 without clamping.
+    for filter in [TexFilter::Nearest, TexFilter::Bilinear, TexFilter::Bilinear3dOnly] {
+        vk.set_render_config(RenderConfig { scale: 4, filter, ..RenderConfig::default() });
+        // Clear to bright green so any transparent 0x0000 texel bleed shows as green holes.
+        vk.write_gp0(0x0200_FF00);
+        vk.write_gp0(0);
+        vk.write_gp0((240 << 16) | 320);
+
+        // Two adjacent tilted triangles sharing diagonal edge (40, 20) -> (60, 100):
+        //   v0 = (40, 20), uv=(16, 16)
+        //   v1 = (80, 30), uv=(31, 16)
+        //   v2 = (60, 100), uv=(16, 31)
+        //   v3 = (20, 90), uv=(31, 31)
+        // Tri A: (v0, v1, v2)
+        vk.write_gp0(0x2500_0000);
+        vk.write_gp0((20 << 16) | 40);
+        vk.write_gp0((16 << 8) | 16);
+        vk.write_gp0((30 << 16) | 80);
+        vk.write_gp0((tpage_15bpp << 16) | (16 << 8) | 31);
+        vk.write_gp0((100 << 16) | 60);
+        vk.write_gp0((31 << 8) | 16);
+
+        // Tri B: (v0, v2, v3)
+        vk.write_gp0(0x2500_0000);
+        vk.write_gp0((20 << 16) | 40);
+        vk.write_gp0((16 << 8) | 16);
+        vk.write_gp0((100 << 16) | 60);
+        vk.write_gp0((tpage_15bpp << 16) | (31 << 8) | 16);
+        vk.write_gp0((90 << 16) | 20);
+        vk.write_gp0((31 << 8) | 31);
+
+        let mut rgba = Vec::new();
+        let (w, _) = vk.present_rgba(&mut rgba);
+        // Check a band strictly inside the union of both triangles crossing the entire shared
+        // diagonal edge (x_1x in 46..54, y_1x in 45..75 -> 4x x in 184..216, y in 180..300).
+        for y in 180..300 {
+            for x in 184..216 {
+                let i = (y * w + x) * 4;
+                let (r, g, b) = (rgba[i], rgba[i + 1], rgba[i + 2]);
+                assert!(
+                    r > 200 && g > 90 && g < 160 && b < 16,
+                    "transparent UV overshoot crack on tilted 4x edge (filter={filter:?}) at ({x}, {y}): rgb=({r},{g},{b})"
+                );
+            }
+        }
+    }
+}
