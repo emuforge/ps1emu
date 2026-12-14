@@ -286,6 +286,7 @@ mod tests {
         mc_fresh: [bool; 2],
         mc_data: [Vec<u8>; 2],
         tty: Vec<u8>,
+        disc: Vec<(u32, [u8; 2048])>,
     }
 
     impl MockHost {
@@ -306,6 +307,7 @@ mod tests {
                 mc_fresh: [true, true],
                 mc_data: [vec![0u8; 128 * 1024], vec![0u8; 128 * 1024]],
                 tty: Vec::new(),
+                disc: Vec::new(),
             }
         }
     }
@@ -381,8 +383,13 @@ mod tests {
         fn cdrom_has_disc(&self) -> bool {
             false
         }
-        fn cdrom_read_raw_sector(&mut self, _lba: u32, _buf: &mut [u8; 2352]) -> bool {
-            false
+        fn cdrom_read_raw_sector(&mut self, lba: u32, buf: &mut [u8; 2352]) -> bool {
+            let Some((_, data)) = self.disc.iter().find(|(at, _)| *at == lba) else {
+                return false;
+            };
+            buf[15] = 2;
+            buf[24..24 + 2048].copy_from_slice(data);
+            true
         }
         fn pad_poll(&self, port: usize) -> Option<(u8, u16, [u8; 4])> {
             if port == 0 { Some((0x41, 0xBFFF, [0x80; 4])) } else { None }
@@ -434,6 +441,56 @@ mod tests {
         assert_eq!(pcb_ptr, rom::RAM_PCB_SLOT);
         let a0_entry0 = u32::from_le_bytes(host.ram[0x200..0x204].try_into().unwrap());
         assert_eq!(a0_entry0, rom::stub_addr(0, 0));
+    }
+
+    /// A name without a leading backslash is looked up in the directory `chdir` set; a
+    /// name with one is looked up from the root.
+    #[test]
+    fn chdir_sets_the_directory_for_relative_disc_paths() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // A disc with a directory SUB that holds GAME.EXE;1 at sector 30.
+        let record = |name: &[u8], lba: u32, len: u32, is_dir: bool| {
+            let mut dir = [0u8; 2048];
+            dir[0] = 33 + name.len() as u8;
+            dir[2..6].copy_from_slice(&lba.to_le_bytes());
+            dir[10..14].copy_from_slice(&len.to_le_bytes());
+            dir[25] = if is_dir { 2 } else { 0 };
+            dir[32] = name.len() as u8;
+            dir[33..33 + name.len()].copy_from_slice(name);
+            dir
+        };
+        let mut pvd = [0u8; 2048];
+        pvd[0] = 1;
+        pvd[1..6].copy_from_slice(b"CD001");
+        pvd[156 + 2..156 + 6].copy_from_slice(&18u32.to_le_bytes());
+        pvd[156 + 10..156 + 14].copy_from_slice(&2048u32.to_le_bytes());
+        host.disc = vec![
+            (16, pvd),
+            (18, record(b"SUB", 19, 2048, true)),
+            (19, record(b"GAME.EXE;1", 30, 4096, false)),
+        ];
+        let get_lbn = |bios: &mut Bios, host: &mut MockHost, path: &[u8]| {
+            host.ram[0x2000..0x2000 + path.len()].copy_from_slice(path);
+            host.ram[0x2000 + path.len()] = 0;
+            host.regs[4] = 0x8000_2000;
+            assert!(bios.handle_trap(host, rom::TRAP_A0_BASE + 0xA4));
+            host.regs[2]
+        };
+
+        assert_eq!(get_lbn(&mut bios, &mut host, b"cdrom:GAME.EXE;1"), 0xFFFF_FFFF);
+        assert_eq!(get_lbn(&mut bios, &mut host, b"cdrom:\\SUB\\GAME.EXE;1"), 30);
+
+        let dir = b"cdrom:\\SUB\0";
+        host.ram[0x2100..0x2100 + dir.len()].copy_from_slice(dir);
+        host.regs[4] = 0x8000_2100;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x40));
+
+        assert_eq!(get_lbn(&mut bios, &mut host, b"cdrom:GAME.EXE;1"), 30);
+        assert_eq!(get_lbn(&mut bios, &mut host, b"cdrom:\\GAME.EXE;1"), 0xFFFF_FFFF);
+        assert_eq!(get_lbn(&mut bios, &mut host, b"cdrom:\\SUB\\GAME.EXE;1"), 30);
     }
 
     #[test]
