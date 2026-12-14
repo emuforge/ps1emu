@@ -15,6 +15,8 @@ use crate::rom::{
     TRAP_EXC_RFE, TRAP_EXEC_RET, TRAP_WAIT_EVENT, WAIT_EVENT_PC, jr, lui, nop, ori, stub_addr,
 };
 
+/// The word `malloc` keeps after the last block of the heap.
+const HEAP_END_MARK: u32 = 0xFFFF_FFFE;
 /// Size of a single Thread Control Block (`TCB`) in Main RAM.
 const TCB_SIZE: u32 = 0xC0;
 /// Size of a single Event Control Block (`EvCB`) in Main RAM.
@@ -1573,11 +1575,11 @@ impl KernelState {
             }
             0x30 => self.rand_seed = a0,
             // malloc / free / calloc / realloc / InitHeap
-            0x33 => host.regs_mut()[2] = self.heap_alloc(a0),
-            0x34 => {}
+            0x33 => host.regs_mut()[2] = self.heap_alloc(host.ram_mut(), a0),
+            0x34 => self.heap_free(host.ram_mut(), a0),
             0x37 => {
                 let total = a0.saturating_mul(a1);
-                let ptr = self.heap_alloc(total);
+                let ptr = self.heap_alloc(host.ram_mut(), total);
                 if ptr != 0 {
                     let ram = host.ram_mut();
                     for i in 0..total {
@@ -1587,9 +1589,10 @@ impl KernelState {
                 host.regs_mut()[2] = ptr;
             }
             0x38 => {
-                let ptr = self.heap_alloc(a1);
+                let ptr = self.heap_alloc(host.ram_mut(), a1);
                 if ptr != 0 && a0 != 0 {
-                    let mut tmp = vec![0u8; a1 as usize];
+                    let old = read_ram32(host.ram(), a0.wrapping_sub(4)) & !3;
+                    let mut tmp = vec![0u8; a1.min(old) as usize];
                     for (i, slot) in tmp.iter_mut().enumerate() {
                         *slot = read_ram8(host.ram(), a0.wrapping_add(i as u32));
                     }
@@ -1597,6 +1600,7 @@ impl KernelState {
                     for (i, &b) in tmp.iter().enumerate() {
                         write_ram8(ram, ptr.wrapping_add(i as u32), b);
                     }
+                    self.heap_free(host.ram_mut(), a0);
                 }
                 host.regs_mut()[2] = ptr;
             }
@@ -1638,7 +1642,7 @@ impl KernelState {
             // Load(filename, headerbuf)
             0x42 => {
                 let name = read_cstr(host.ram(), a0);
-                let clean = strip_cdrom_prefix(&name);
+                let clean = &self.cdrom_path(&name);
                 if let Some(exe) = read_iso_file(host, clean) {
                     if exe.len() >= 0x800 && &exe[..8] == b"PS-X EXE" {
                         let ram = host.ram_mut();
@@ -1740,7 +1744,7 @@ impl KernelState {
             // LoadExec(filename, stackbase, stackoffset)
             0x51 => {
                 let name = read_cstr(host.ram(), a0);
-                let clean = strip_cdrom_prefix(&name);
+                let clean = &self.cdrom_path(&name);
                 let stack = a1.wrapping_add(a2);
                 if let Some(exe) = read_iso_file(host, clean)
                     && let Some((pc, gp, sp)) = load_psx_exe_into_ram(
@@ -1801,7 +1805,7 @@ impl KernelState {
             // CdGetLbn(filename)
             0xA4 => {
                 let name = read_cstr(host.ram(), a0);
-                let clean = strip_cdrom_prefix(&name);
+                let clean = &self.cdrom_path(&name);
                 host.regs_mut()[2] = find_iso_entry(host, clean).map_or(0xFFFF_FFFF, |e| e.lba);
             }
             // CdReadSector(count, sector, buffer)
@@ -2197,7 +2201,7 @@ impl KernelState {
             }
             // cd(name)
             0x40 => {
-                self.cwd = strip_cdrom_prefix(&read_cstr(host.ram(), a0)).to_string();
+                self.cwd = self.cdrom_path(&read_cstr(host.ram(), a0));
                 host.regs_mut()[2] = 1;
             }
             // format(devicename)
@@ -2481,20 +2485,94 @@ impl KernelState {
         ptr
     }
 
-    fn heap_alloc(&mut self, size: u32) -> u32 {
-        let aligned = (size.max(4) + 3) & !3;
+    /// `A(33h) malloc`. The heap is a chain of blocks in RAM from `heap_base` up to
+    /// `heap_cursor`, each a 4-byte header (its size, bit 0 set when free) and its bytes,
+    /// with `HEAP_END_MARK` at `heap_cursor`. A freed block that is large enough is used
+    /// again and split; otherwise the chain grows at `heap_cursor`.
+    fn heap_alloc(&mut self, ram: &mut [u8], size: u32) -> u32 {
         if self.heap_base == 0 {
             self.heap_base = 0x8010_0000;
             self.heap_cursor = self.heap_base;
             self.heap_end = 0x801E_0000;
         }
-        let next = self.heap_cursor.saturating_add(aligned);
-        if next > self.heap_end {
+        let Some(want) = size.checked_add(3).map(|n| n & !3) else {
+            return 0;
+        };
+        let mut p = self.heap_base;
+        while p < self.heap_cursor {
+            let header = read_ram32(ram, p);
+            if header == HEAP_END_MARK {
+                // Left behind by a call that failed.
+                p += 4;
+                continue;
+            }
+            let mut len = header & !3;
+            if header & 1 != 0 {
+                // Take in the free blocks that follow.
+                loop {
+                    let next = p.saturating_add(4).saturating_add(len);
+                    if next >= self.heap_cursor {
+                        break;
+                    }
+                    let h = read_ram32(ram, next);
+                    if h == HEAP_END_MARK || h & 1 == 0 {
+                        break;
+                    }
+                    len = len.saturating_add(4 + (h & !3));
+                }
+                if len >= want {
+                    write_ram32(ram, p, want);
+                    if len > want {
+                        write_ram32(ram, p + 4 + want, (len - want - 4) | 1);
+                    }
+                    return p + 4;
+                }
+                write_ram32(ram, p, len | 1);
+            }
+            p = p.saturating_add(4).saturating_add(len);
+        }
+        let at = self.heap_cursor;
+        let end = u64::from(at) + 4 + u64::from(want) + 4;
+        if end > u64::from(self.heap_end) {
+            // A call that fails leaves the mark and moves on by one word.
+            if u64::from(at) + 4 <= u64::from(self.heap_end) {
+                write_ram32(ram, at, HEAP_END_MARK);
+                self.heap_cursor = at + 4;
+            }
             return 0;
         }
-        let ptr = self.heap_cursor;
-        self.heap_cursor = next;
-        ptr
+        write_ram32(ram, at, want);
+        self.heap_cursor = at + 4 + want;
+        write_ram32(ram, self.heap_cursor, HEAP_END_MARK);
+        at + 4
+    }
+
+    /// `A(34h) free`: sets bit 0 of the block's header. `malloc` joins free blocks later.
+    fn heap_free(&mut self, ram: &mut [u8], ptr: u32) {
+        let header = ptr.wrapping_sub(4);
+        if self.heap_base != 0 && header >= self.heap_base && header < self.heap_cursor {
+            let h = read_ram32(ram, header);
+            if h != HEAP_END_MARK {
+                write_ram32(ram, header, h | 1);
+            }
+        }
+    }
+
+    /// A disc path without its device name. A name that starts with a backslash is taken
+    /// from the root; any other is taken from the directory `B(40h) chdir` set.
+    fn cdrom_path(&self, path: &str) -> String {
+        let trimmed = path.trim();
+        let after_dev = if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("cdrom:") {
+            &trimmed[6..]
+        } else {
+            trimmed
+        };
+        let name = after_dev.trim_start_matches(['\\', '/']);
+        if name.len() != after_dev.len() || self.cwd.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}\\{name}", self.cwd)
+        }
     }
 
     fn svc_open<H: BiosHost>(&mut self, host: &mut H, path_ptr: u32, mode: u32) {
@@ -2536,7 +2614,7 @@ impl KernelState {
                 })
             }
         } else {
-            let clean = strip_cdrom_prefix(&path);
+            let clean = &self.cdrom_path(&path);
             find_iso_entry(host, clean).map(|e| OpenFile::Cdrom {
                 lba: e.lba,
                 size: e.size,
