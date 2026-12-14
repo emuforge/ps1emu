@@ -474,10 +474,10 @@ impl KernelState {
             }
             TRAP_EXEC_RET => {
                 if let Some(hdr) = self.exec_stack.pop() {
-                    let ra = read_ram32(host.ram(), hdr + 0x28);
-                    let sp = read_ram32(host.ram(), hdr + 0x2C);
-                    let fp = read_ram32(host.ram(), hdr + 0x30);
-                    let gp = read_ram32(host.ram(), hdr + 0x34);
+                    let sp = read_ram32(host.ram(), hdr + 0x28);
+                    let fp = read_ram32(host.ram(), hdr + 0x2C);
+                    let gp = read_ram32(host.ram(), hdr + 0x30);
+                    let ra = read_ram32(host.ram(), hdr + 0x34);
                     let s0 = read_ram32(host.ram(), hdr + 0x38);
                     let regs = host.regs_mut();
                     regs[31] = ra;
@@ -1686,13 +1686,14 @@ impl KernelState {
                 let sp_base = read_ram32(host.ram(), a0 + 0x20);
                 let sp_off = read_ram32(host.ram(), a0 + 0x24);
                 let sp = sp_base.wrapping_add(sp_off);
-                // Save caller registers in headerbuf[0x28..0x3C] (PS-X EXE 0x38..0x4B) per PS1 ABI.
+                // Save the caller's registers in headerbuf[0x28..0x3C] (PS-X EXE 0x38..0x4B),
+                // in the order a console leaves them: programs read them back themselves.
                 let caller = *host.regs();
                 let ram = host.ram_mut();
-                write_ram32(ram, a0 + 0x28, caller[31]); // ra
-                write_ram32(ram, a0 + 0x2C, caller[29]); // sp
-                write_ram32(ram, a0 + 0x30, caller[30]); // fp
-                write_ram32(ram, a0 + 0x34, caller[28]); // gp
+                write_ram32(ram, a0 + 0x28, caller[29]); // sp
+                write_ram32(ram, a0 + 0x2C, caller[30]); // fp
+                write_ram32(ram, a0 + 0x30, caller[28]); // gp
+                write_ram32(ram, a0 + 0x34, caller[31]); // ra
                 write_ram32(ram, a0 + 0x38, caller[16]); // s0
                 // Zero-fill the memfill (BSS) region specified in headerbuf per PS1 BIOS Exec spec.
                 if bss_addr != 0 && bss_size > 0 && bss_size <= 0x20_0000 {
@@ -1705,6 +1706,7 @@ impl KernelState {
                 let regs = host.regs_mut();
                 regs[4] = a1;
                 regs[5] = a2;
+                regs[16] = a0;
                 regs[28] = gp;
                 regs[31] = EXEC_RET_PC;
                 if sp != 0 {

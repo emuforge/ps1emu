@@ -1245,4 +1245,47 @@ mod tests {
         assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x41));
         assert_eq!(host.regs[2], 0);
     }
+
+    #[test]
+    fn exec_saves_the_callers_registers_where_a_console_does() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // A header at 0x8001_6C48: entry point, gp, and a stack of its own.
+        let hdr = 0x1_6C48usize;
+        host.ram[hdr..hdr + 4].copy_from_slice(&0x8002_0000u32.to_le_bytes());
+        host.ram[hdr + 4..hdr + 8].copy_from_slice(&0x8003_0000u32.to_le_bytes());
+        host.ram[hdr + 0x20..hdr + 0x24].copy_from_slice(&0x801F_FF00u32.to_le_bytes());
+        host.regs[4] = 0x8001_6C48;
+        host.regs[5] = 1;
+        host.regs[6] = 0;
+        host.regs[16] = 0xA000_B870;
+        host.regs[28] = 0x8001_4D3C;
+        host.regs[29] = 0x8001_7FC0;
+        host.regs[30] = 0x8001_7FB0;
+        host.regs[31] = 0x8001_09D0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x43));
+
+        let word = |ram: &[u8], at: usize| u32::from_le_bytes(ram[at..at + 4].try_into().unwrap());
+        assert_eq!(word(&host.ram, hdr + 0x28), 0x8001_7FC0); // sp
+        assert_eq!(word(&host.ram, hdr + 0x2C), 0x8001_7FB0); // fp
+        assert_eq!(word(&host.ram, hdr + 0x30), 0x8001_4D3C); // gp
+        assert_eq!(word(&host.ram, hdr + 0x34), 0x8001_09D0); // ra
+        assert_eq!(word(&host.ram, hdr + 0x38), 0xA000_B870); // s0
+        // The program starts with the header's address in s0.
+        assert_eq!(host.pc, 0x8002_0000);
+        assert_eq!(host.regs[16], 0x8001_6C48);
+        assert_eq!(host.regs[28], 0x8003_0000);
+        assert_eq!(host.regs[29], 0x801F_FF00);
+
+        // Its return gives the caller everything back.
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXEC_RET));
+        assert_eq!(host.regs[16], 0xA000_B870);
+        assert_eq!(host.regs[28], 0x8001_4D3C);
+        assert_eq!(host.regs[29], 0x8001_7FC0);
+        assert_eq!(host.regs[30], 0x8001_7FB0);
+        assert_eq!(host.regs[31], 0x8001_09D0);
+        assert_eq!(host.regs[2], 1);
+    }
 }
