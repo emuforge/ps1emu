@@ -24,6 +24,20 @@ const uint FLAG_TEX_Y_FLIP     = 1u << 8u;
 const uint FLAG_HAS_TEXWIN     = 1u << 13u;
 const uint FLAG_CONST_RGB      = 1u << 14u;
 const uint FLAG_LINE_Y_MAJOR   = 1u << 15u;
+const uint FLAG_PGXP           = 1u << 16u;
+const uint FLAG_PGXP_PERSP     = 1u << 17u;
+const uint FLAG_PGXP_DEPTH     = 1u << 18u;
+
+// Optional per-primitive PGXP floating-point geometry payload (64 bytes = 16 x 32-bit words, std430).
+struct GpuPgxpPrim {
+    vec4  v0;    // x = fx0, y = fy0, z = inv_z0 (1/z0), w = z0
+    vec4  v1;    // x = fx1, y = fy1, z = inv_z1 (1/z1), w = z1
+    vec4  v2;    // x = fx2, y = fy2, z = inv_z2 (1/z2), w = z2
+    uvec4 attrs; // .x = u0|(v0<<8)|(u1<<16)|(v1<<24)
+                 // .y = u2|(v2<<8)|(r0<<16)|(g0<<24)
+                 // .z = b0|(r1<<8)|(g1<<16)|(b1<<24)
+                 // .w = r2|(g2<<8)|(b2<<16)|(top_left_mask<<24)
+};
 
 // Packed draw primitive (160 bytes = 40 x 32-bit words, std430 aligned).
 struct GpuPrim {

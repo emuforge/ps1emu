@@ -9,7 +9,8 @@ pub mod backend;
 mod raster;
 
 pub use backend::{
-    ColorPrecision, DisplayDownsample, DisplayInfo, GpuBackend, GpuDrawCmd, RenderConfig, TexFilter,
+    ColorPrecision, DisplayDownsample, DisplayInfo, GpuBackend, GpuDrawCmd, PgxpVert, RenderConfig,
+    TexFilter,
 };
 pub use raster::{TexParams, Vertex, div_by_area_exact, edge_bias_i32, edge_i32};
 use raster::{
@@ -177,6 +178,10 @@ pub struct Gpu {
     /// Bit 31 == `1`: True Color RGB888 (`bits 0..7 = R8`, `bits 8..15 = G8`,
     /// `bits 16..23 = B8`, `bit 24 = mask_bit`).
     pub(crate) tc_vram: Option<Box<[u32; VRAM_HALFWORD_COUNT]>>,
+    /// Optional per-word PGXP vertex sideband collected alongside `cmd_buf` (not serialized).
+    cmd_pgxp: [PgxpVert; 16],
+    /// `true` when the active GP0 packet received at least one valid PGXP vertex.
+    cmd_has_pgxp: bool,
 }
 
 impl Clone for Gpu {
@@ -237,6 +242,8 @@ impl Clone for Gpu {
             vram_dirty: false,
             render_config: self.render_config,
             tc_vram: self.tc_vram.clone(),
+            cmd_pgxp: [PgxpVert::default(); 16],
+            cmd_has_pgxp: false,
         }
     }
 }
@@ -356,6 +363,7 @@ impl forge_state::Stateful for Gpu {
         if io.loading() {
             self.upload_buf.clear();
             self.vram_dirty = false;
+            self.cmd_has_pgxp = false;
             if let Some(backend) = self.backend.as_mut() {
                 backend.upload_full_vram(&self.vram);
             } else {
@@ -433,6 +441,8 @@ impl Gpu {
             vram_dirty: false,
             render_config: RenderConfig::default(),
             tc_vram: None,
+            cmd_pgxp: [PgxpVert::default(); 16],
+            cmd_has_pgxp: false,
         };
         gpu.soft_reset();
         gpu
@@ -653,6 +663,7 @@ impl Gpu {
         self.irq_edge = false;
         self.cmd_len = 0;
         self.cmd_expected = 0;
+        self.cmd_has_pgxp = false;
         self.mode = Gp0Mode::Command;
         self.vram_read.active = false;
         self.tpage_x = 0;
@@ -907,6 +918,46 @@ impl Gpu {
         }
     }
 
+    /// Write a 32-bit command or data word to `GP0` (`0x1F80_1810`) accompanied by an
+    /// optional PGXP high-precision vertex (before GPU drawing offset is applied).
+    ///
+    /// Used when an external PGXP extra is active; normal GP0 writes continue through
+    /// [`Gpu::write_gp0`] and [`Gpu::write_gp0_bytes`] with zero PGXP overhead.
+    pub fn write_gp0_pgxp(&mut self, word: u32, pgxp: Option<PgxpVert>) {
+        if !matches!(self.mode, Gp0Mode::Command) {
+            self.write_gp0(word);
+            return;
+        }
+        if self.cmd_len == 0 {
+            self.cmd_has_pgxp = false;
+            self.start_gp0_command(word);
+            if self.cmd_len > 0 {
+                self.cmd_pgxp[0] = PgxpVert::default();
+            }
+        } else {
+            let slot = self.cmd_len;
+            self.cmd_buf[slot] = word;
+            if let Some(v) = pgxp
+                && v.valid
+            {
+                if !self.cmd_has_pgxp {
+                    self.cmd_pgxp[..slot].fill(PgxpVert::default());
+                    self.cmd_has_pgxp = true;
+                }
+                self.cmd_pgxp[slot] = v;
+            } else if self.cmd_has_pgxp {
+                self.cmd_pgxp[slot] = PgxpVert::default();
+            }
+            self.cmd_len += 1;
+            if self.cmd_len >= self.cmd_expected {
+                self.cmd_len = 0;
+                self.cmd_expected = 0;
+                self.execute_gp0_packet();
+                self.cmd_has_pgxp = false;
+            }
+        }
+    }
+
     /// Write a 32-bit command or data word to `GP0` (`0x1F80_1810`).
     pub fn write_gp0(&mut self, word: u32) {
         match &mut self.mode {
@@ -1053,14 +1104,21 @@ impl Gpu {
             }
             Gp0Mode::Command => {
                 if self.cmd_len == 0 {
+                    if self.cmd_has_pgxp {
+                        self.cmd_has_pgxp = false;
+                    }
                     self.start_gp0_command(word);
                 } else {
+                    if self.cmd_has_pgxp {
+                        self.cmd_pgxp[self.cmd_len] = PgxpVert::default();
+                    }
                     self.cmd_buf[self.cmd_len] = word;
                     self.cmd_len += 1;
                     if self.cmd_len >= self.cmd_expected {
                         self.cmd_len = 0;
                         self.cmd_expected = 0;
                         self.execute_gp0_packet();
+                        self.cmd_has_pgxp = false;
                     }
                 }
             }
@@ -1247,6 +1305,8 @@ impl Gpu {
                 let count = if quad { 4 } else { 3 };
 
                 let mut verts = [Vertex::default(); 4];
+                let mut pgxp_verts = [PgxpVert::default(); 4];
+                let has_pgxp = self.cmd_has_pgxp;
                 let mut clut = 0u16;
                 let mut tpage = 0u16;
                 let mut idx = 0usize;
@@ -1264,10 +1324,20 @@ impl Gpu {
                         base_rgb
                     };
 
+                    let xy_slot = idx;
                     let xy = self.cmd_buf[idx];
                     idx += 1;
                     let x = sign_extend_11(xy) + self.draw_offset_x;
                     let y = sign_extend_11(xy >> 16) + self.draw_offset_y;
+
+                    if has_pgxp {
+                        let mut pv = self.cmd_pgxp[xy_slot];
+                        if pv.valid {
+                            pv.x += self.draw_offset_x as f32;
+                            pv.y += self.draw_offset_y as f32;
+                            pgxp_verts[i] = pv;
+                        }
+                    }
 
                     let (u, v) = if textured {
                         let uv_word = self.cmd_buf[idx];
@@ -1299,6 +1369,15 @@ impl Gpu {
                         self.draw_area_x2,
                         self.draw_area_y2,
                     ];
+                    let tri0_pgxp = if has_pgxp
+                        && pgxp_verts[0].valid
+                        && pgxp_verts[1].valid
+                        && pgxp_verts[2].valid
+                    {
+                        Some([pgxp_verts[0], pgxp_verts[1], pgxp_verts[2]])
+                    } else {
+                        None
+                    };
                     backend.push_cmd(GpuDrawCmd::Triangle {
                         v: [verts[0], verts[1], verts[2]],
                         gouraud,
@@ -1311,8 +1390,18 @@ impl Gpu {
                         check_mask_bit: self.check_mask_bit,
                         draw_area,
                         tex,
+                        pgxp: tri0_pgxp,
                     });
                     if quad {
+                        let tri1_pgxp = if has_pgxp
+                            && pgxp_verts[1].valid
+                            && pgxp_verts[2].valid
+                            && pgxp_verts[3].valid
+                        {
+                            Some([pgxp_verts[1], pgxp_verts[2], pgxp_verts[3]])
+                        } else {
+                            None
+                        };
                         backend.push_cmd(GpuDrawCmd::Triangle {
                             v: [verts[1], verts[2], verts[3]],
                             gouraud,
@@ -1325,6 +1414,7 @@ impl Gpu {
                             check_mask_bit: self.check_mask_bit,
                             draw_area,
                             tex,
+                            pgxp: tri1_pgxp,
                         });
                     }
                     self.vram_dirty = true;
@@ -1590,6 +1680,7 @@ impl Gpu {
                 self.flush_partial_upload();
                 self.cmd_len = 0;
                 self.cmd_expected = 0;
+                self.cmd_has_pgxp = false;
                 self.mode = Gp0Mode::Command;
                 self.vram_read.active = false;
             }

@@ -32,6 +32,19 @@ pub enum TexFilter {
     Jinc2,
 }
 
+/// High-precision floating-point screen-space vertex provided by an external PGXP extra.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PgxpVert {
+    /// Sub-pixel screen-space X coordinate (drawing offset already applied).
+    pub x: f32,
+    /// Sub-pixel screen-space Y coordinate (drawing offset already applied).
+    pub y: f32,
+    /// Positive view-space Z depth for perspective-correct interpolation and depth testing.
+    pub z: f32,
+    /// `true` when this vertex carries valid high-precision coordinates.
+    pub valid: bool,
+}
+
 impl TexFilter {
     /// Numeric shader `filter_mode` code (`0` = Nearest, `1` = Bilinear,
     /// `2` = BilinearNoEdgeBleed, `3` = Bilinear3dOnly, `4` = ThreePoint,
@@ -127,6 +140,10 @@ pub struct RenderConfig {
     pub downsample: DisplayDownsample,
     /// Color precision and dithering control (default: exact native 15-bit + 1x dither).
     pub color_precision: ColorPrecision,
+    /// Perspective-correct texture UV and Gouraud color interpolation for PGXP triangles.
+    pub pgxp_perspective: bool,
+    /// Optional PGXP Z-buffer depth testing to resolve Z-fighting on overlapping 3D triangles.
+    pub pgxp_depth_buffer: bool,
 }
 
 impl Default for RenderConfig {
@@ -138,6 +155,8 @@ impl Default for RenderConfig {
             fxaa: false,
             downsample: DisplayDownsample::Off,
             color_precision: ColorPrecision::Native15Bit,
+            pgxp_perspective: false,
+            pgxp_depth_buffer: false,
         }
     }
 }
@@ -214,6 +233,8 @@ pub enum GpuDrawCmd {
         draw_area: [i32; 4],
         /// Texture page, CLUT, depth, blend mode, and texture window parameters.
         tex: TexParams,
+        /// Optional PGXP high-precision vertices (drawing offset already applied).
+        pgxp: Option<[PgxpVert; 3]>,
     },
     /// Line segment (single line or polyline segment).
     Line {

@@ -2,7 +2,9 @@
 //! rasterizer, plus 2x/4x upscaling, texture filtering, anisotropic filtering, FXAA,
 //! and `GP0(C0h)` readback downsampling tests.
 
-use ps1_gpu::{ColorPrecision, DisplayDownsample, Gpu, RenderConfig, TexFilter, VRAM_WIDTH};
+use ps1_gpu::{
+    ColorPrecision, DisplayDownsample, Gpu, PgxpVert, RenderConfig, TexFilter, VRAM_WIDTH,
+};
 use ps1_gpu_vk::VulkanGpu;
 
 struct Rng(u64);
@@ -849,4 +851,135 @@ fn vulkan_color_precision_modes_dither_truecolor_and_readback_work() {
     // Return to Native15Bit 1x cleanly.
     vk.set_render_config(RenderConfig::default());
     assert_eq!(vk.output_resolution(), (320, 240));
+}
+
+#[test]
+fn vulkan_2x_pgxp_subpixel_perspective_and_depth_buffer_work() {
+    let Some((_sw, mut vk)) = open_pair() else { return };
+
+    // Display: 320x240 15-bit at (0, 0), draw area 0..319 x 0..239.
+    vk.write_gp1(0x0300_0000);
+    vk.write_gp1(0x0800_0001);
+    vk.write_gp1(0x0500_0000);
+    vk.write_gp0(0xE300_0000);
+    vk.write_gp0(0xE400_0000 | (239 << 10) | 319);
+    vk.write_gp0(0xE500_0000);
+
+    // 1. Sub-pixel float geometry at 2x scale: shift a white triangle's left edge to x = 20.5
+    //    (so x_hi = 40 is background and x_hi = 41 is lit).
+    vk.set_render_config(RenderConfig {
+        scale: 2,
+        pgxp_perspective: true,
+        pgxp_depth_buffer: true,
+        ..RenderConfig::default()
+    });
+    // QuickFill clear to black (also clears depth_hi).
+    vk.write_gp0(0x0200_0000);
+    vk.write_gp0(0);
+    vk.write_gp0((240 << 16) | 320);
+
+    let p0 = PgxpVert { x: 20.5, y: 20.5, z: 50.0, valid: true };
+    let p1 = PgxpVert { x: 40.5, y: 20.5, z: 50.0, valid: true };
+    let p2 = PgxpVert { x: 20.5, y: 40.5, z: 50.0, valid: true };
+    vk.write_gp0_pgxp(0x20FF_FFFF, None);
+    vk.write_gp0_pgxp((20 << 16) | 20, Some(p0));
+    vk.write_gp0_pgxp((20 << 16) | 40, Some(p1));
+    vk.write_gp0_pgxp((40 << 16) | 20, Some(p2));
+
+    let mut rgba = Vec::new();
+    let (w, h) = vk.present_rgba(&mut rgba);
+    assert_eq!((w, h), (640, 480));
+    let px_at = |buf: &[u8], hx: usize, hy: usize| -> (u8, u8, u8) {
+        let i = (hy * w + hx) * 4;
+        (buf[i], buf[i + 1], buf[i + 2])
+    };
+    assert_eq!(px_at(&rgba, 40, 42), (0, 0, 0), "x_hi=40 lies left of sub-pixel edge 20.5");
+    assert_eq!(px_at(&rgba, 41, 42), (255, 255, 255), "x_hi=41 lies on/right of edge 20.5");
+
+    // 2. Perspective-correct vs affine Gouraud interpolation:
+    //    Left edge (x=20) is bright red at z=10.0; right edge (x=120) is bright blue at z=100.0.
+    //    At screen midpoint (x=70 -> x_hi=140), affine gives ~50% red / 50% blue, whereas
+    //    1/z perspective-correct gives weight_near = (0.5/10)/(0.5/10 + 0.5/100) = 10/11 (~91% red).
+    let draw_persp_tri = |gpu: &mut Gpu, persp: bool| -> (u8, u8, u8) {
+        gpu.set_render_config(RenderConfig {
+            scale: 2,
+            pgxp_perspective: persp,
+            pgxp_depth_buffer: false,
+            ..RenderConfig::default()
+        });
+        gpu.write_gp0(0x0200_0000);
+        gpu.write_gp0(0);
+        gpu.write_gp0((240 << 16) | 320);
+
+        let q0 = PgxpVert { x: 20.0, y: 20.0, z: 10.0, valid: true };
+        let q1 = PgxpVert { x: 120.0, y: 20.0, z: 100.0, valid: true };
+        let q2 = PgxpVert { x: 20.0, y: 60.0, z: 10.0, valid: true };
+        let q3 = PgxpVert { x: 120.0, y: 60.0, z: 100.0, valid: true };
+        gpu.write_gp0_pgxp(0x3800_00FF, None); // v0: red
+        gpu.write_gp0_pgxp((20 << 16) | 20, Some(q0));
+        gpu.write_gp0_pgxp(0x00FF_0000, None); // v1: blue
+        gpu.write_gp0_pgxp((20 << 16) | 120, Some(q1));
+        gpu.write_gp0_pgxp(0x0000_00FF, None); // v2: red
+        gpu.write_gp0_pgxp((60 << 16) | 20, Some(q2));
+        gpu.write_gp0_pgxp(0x00FF_0000, None); // v3: blue
+        gpu.write_gp0_pgxp((60 << 16) | 120, Some(q3));
+
+        let mut buf = Vec::new();
+        let (bw, _) = gpu.present_rgba(&mut buf);
+        let i = (80 * bw + 140) * 4;
+        (buf[i], buf[i + 1], buf[i + 2])
+    };
+    let affine_mid = draw_persp_tri(&mut vk, false);
+    let persp_mid = draw_persp_tri(&mut vk, true);
+    assert!(
+        persp_mid.0 > affine_mid.0 + 60 && persp_mid.2 + 60 < affine_mid.2,
+        "perspective-correct midpoint {persp_mid:?} must strongly favor nearer red vertex vs affine {affine_mid:?}"
+    );
+
+    // 3. PGXP depth buffer: near green triangle (z=20) drawn FIRST must beat far red triangle
+    //    (z=100) drawn SECOND; then QuickFill clears depth_hi so a far red triangle draws cleanly.
+    vk.set_render_config(RenderConfig {
+        scale: 2,
+        pgxp_perspective: true,
+        pgxp_depth_buffer: true,
+        ..RenderConfig::default()
+    });
+    vk.write_gp0(0x0200_0000);
+    vk.write_gp0(0);
+    vk.write_gp0((240 << 16) | 320);
+
+    // Near green triangle at z = 20.0
+    vk.write_gp0_pgxp(0x2000_FF00, None);
+    vk.write_gp0_pgxp((20 << 16) | 20, Some(PgxpVert { x: 20.0, y: 20.0, z: 20.0, valid: true }));
+    vk.write_gp0_pgxp((20 << 16) | 80, Some(PgxpVert { x: 80.0, y: 20.0, z: 20.0, valid: true }));
+    vk.write_gp0_pgxp((80 << 16) | 20, Some(PgxpVert { x: 20.0, y: 80.0, z: 20.0, valid: true }));
+
+    // Far red triangle at z = 100.0 drawn AFTER near green triangle
+    vk.write_gp0_pgxp(0x2000_00FF, None);
+    vk.write_gp0_pgxp((20 << 16) | 20, Some(PgxpVert { x: 20.0, y: 20.0, z: 100.0, valid: true }));
+    vk.write_gp0_pgxp((20 << 16) | 80, Some(PgxpVert { x: 80.0, y: 20.0, z: 100.0, valid: true }));
+    vk.write_gp0_pgxp((80 << 16) | 20, Some(PgxpVert { x: 20.0, y: 80.0, z: 100.0, valid: true }));
+
+    let _ = vk.present_rgba(&mut rgba);
+    assert_eq!(
+        px_at(&rgba, 60, 60),
+        (0, 255, 0),
+        "near green triangle (z=20) must win depth test against later far red triangle (z=100)"
+    );
+
+    // QuickFill clear + draw far red triangle -> depth buffer was cleared so red wins.
+    vk.write_gp0(0x0200_0000);
+    vk.write_gp0(0);
+    vk.write_gp0((240 << 16) | 320);
+    vk.write_gp0_pgxp(0x2000_00FF, None);
+    vk.write_gp0_pgxp((20 << 16) | 20, Some(PgxpVert { x: 20.0, y: 20.0, z: 100.0, valid: true }));
+    vk.write_gp0_pgxp((20 << 16) | 80, Some(PgxpVert { x: 80.0, y: 20.0, z: 100.0, valid: true }));
+    vk.write_gp0_pgxp((80 << 16) | 20, Some(PgxpVert { x: 20.0, y: 80.0, z: 100.0, valid: true }));
+
+    let _ = vk.present_rgba(&mut rgba);
+    assert_eq!(
+        px_at(&rgba, 60, 60),
+        (255, 0, 0),
+        "QuickFill must clear depth buffer so subsequent far red triangle renders"
+    );
 }

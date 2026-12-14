@@ -93,6 +93,15 @@ enum StepWrite {
     Load(u8, u32),
 }
 
+/// Optional shadow-register operation tracked only when `CPU_HOOK == true`.
+#[derive(Clone, Copy)]
+enum CpuShadowOp {
+    None,
+    Move(u8),
+    LoadMfc2(u8),
+    LoadWord(u32),
+}
+
 impl Cpu {
     #[inline(always)]
     fn compute_slow_bit(&self, irq_ready: bool, irq_dirty: bool) -> u32 {
@@ -123,6 +132,15 @@ impl Cpu {
     /// `self.cycles >= bus.next_event()`.
     #[inline]
     pub fn run_until<B: Bus>(&mut self, bus: &mut B, target_cycle: u64) {
+        if bus.cpu_shadow_tracking_enabled() {
+            self.run_until_inner::<B, true>(bus, target_cycle);
+        } else {
+            self.run_until_inner::<B, false>(bus, target_cycle);
+        }
+    }
+
+    #[inline]
+    fn run_until_inner<B: Bus, const CPU_HOOK: bool>(&mut self, bus: &mut B, target_cycle: u64) {
         let mut limit = target_cycle.min(bus.next_event());
         if self.cycles >= limit {
             return;
@@ -175,7 +193,7 @@ impl Cpu {
                                 self.cop0.set_irq_pending(bus.irq_pending());
                                 b_flags =
                                     self.rebuild_flags(b_flags, self.cop0.interrupt_ready(), false);
-                                self.exec_one_cold(
+                                self.exec_one_cold::<B, CPU_HOOK>(
                                     bus,
                                     target_cycle,
                                     d,
@@ -223,7 +241,7 @@ impl Cpu {
                     loop {
                         let cpc = b_pc;
                         b_cycles = b_cycles.wrapping_add(1);
-                        self.exec_decoded::<B, false>(
+                        self.exec_decoded::<B, false, CPU_HOOK>(
                             bus,
                             target_cycle,
                             instr,
@@ -275,7 +293,7 @@ impl Cpu {
             limit = out_limit;
             flags = out_flags;
             if let Some(d) = fetched {
-                self.exec_one_cold(
+                self.exec_one_cold::<B, CPU_HOOK>(
                     bus,
                     target_cycle,
                     d,
@@ -315,7 +333,11 @@ impl Cpu {
         // Check instruction fetch alignment and user-mode KUSEG boundary.
         if (cur_pc & 3) != 0 || (self.cop0.in_user_mode() && cur_pc >= 0x8000_0000) {
             self.cop0.bad_vaddr = cur_pc;
+            let preg = self.load_delay.0;
             self.commit_load_delay();
+            if preg != 0 && bus.cpu_shadow_tracking_enabled() {
+                bus.on_cpu_commit_load_delay(preg);
+            }
             self.raise_exception(Exception::AddressErrorLoad, cur_pc, in_delay, was_taken, 0);
             self.cycles = self.cycles.wrapping_add(1);
             return;
@@ -336,18 +358,33 @@ impl Cpu {
         let init_delay = u32::from(in_delay) | (u32::from(was_taken) << 1);
         let mut flags = self.rebuild_flags(init_delay, false, false);
 
-        self.exec_decoded::<B, false>(
-            bus,
-            0,
-            instr,
-            cur_pc,
-            &mut pc,
-            &mut next_pc,
-            &mut cycles,
-            &mut limit,
-            &mut load_delay,
-            &mut flags,
-        );
+        if bus.cpu_shadow_tracking_enabled() {
+            self.exec_decoded::<B, false, true>(
+                bus,
+                0,
+                instr,
+                cur_pc,
+                &mut pc,
+                &mut next_pc,
+                &mut cycles,
+                &mut limit,
+                &mut load_delay,
+                &mut flags,
+            );
+        } else {
+            self.exec_decoded::<B, false, false>(
+                bus,
+                0,
+                instr,
+                cur_pc,
+                &mut pc,
+                &mut next_pc,
+                &mut cycles,
+                &mut limit,
+                &mut load_delay,
+                &mut flags,
+            );
+        }
 
         self.pc = pc;
         self.next_pc = next_pc;
@@ -374,7 +411,7 @@ impl Cpu {
             | FLAG_SLOW
             | if self.cop0.cop2_usable() { 0 } else { FLAG_NO_CU2 };
 
-        self.exec_decoded::<B, true>(
+        self.exec_decoded::<B, true, false>(
             bus,
             u64::MAX,
             instr,
@@ -427,7 +464,11 @@ impl Cpu {
 
         if (cur_pc & 3) != 0 || (self.cop0.in_user_mode() && cur_pc >= 0x8000_0000) {
             self.cop0.bad_vaddr = cur_pc;
+            let preg = self.load_delay.0;
             self.commit_load_delay();
+            if preg != 0 && bus.cpu_shadow_tracking_enabled() {
+                bus.on_cpu_commit_load_delay(preg);
+            }
             self.raise_exception(Exception::AddressErrorLoad, cur_pc, in_delay, was_taken, 0);
             self.cycles = self.cycles.wrapping_add(1);
             let new_irq_ready = self.cop0.interrupt_ready();
@@ -469,7 +510,11 @@ impl Cpu {
                 self.cycles = self.cycles.wrapping_add(u64::from(gte_cycles));
             }
         }
+        let preg = self.load_delay.0;
         self.commit_load_delay();
+        if preg != 0 && bus.cpu_shadow_tracking_enabled() {
+            bus.on_cpu_commit_load_delay(preg);
+        }
         self.raise_exception(
             Exception::Interrupt,
             self.pc,
@@ -485,7 +530,7 @@ impl Cpu {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn exec_one_cold<B: Bus>(
+    fn exec_one_cold<B: Bus, const CPU_HOOK: bool>(
         &mut self,
         bus: &mut B,
         target_cycle: u64,
@@ -498,7 +543,7 @@ impl Cpu {
         load_delay: &mut u64,
         flags: &mut u32,
     ) {
-        self.exec_decoded::<B, false>(
+        self.exec_decoded::<B, false, CPU_HOOK>(
             bus,
             target_cycle,
             instr,
@@ -514,11 +559,11 @@ impl Cpu {
 
     /// Core pre-decoded instruction executor.
     ///
-    /// `FLAT_TEST` is a compile-time constant so test-mode branches are completely
-    /// eliminated in normal emulation builds.
+    /// `FLAT_TEST` and `CPU_HOOK` are compile-time constants so test-mode and
+    /// shadow-tracking branches are completely eliminated on the default hot path.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn exec_decoded<B: Bus, const FLAT_TEST: bool>(
+    fn exec_decoded<B: Bus, const FLAT_TEST: bool, const CPU_HOOK: bool>(
         &mut self,
         bus: &mut B,
         target_cycle: u64,
@@ -543,12 +588,16 @@ impl Cpu {
         // or another load to the same destination register.
         let pending_load = *load_delay;
         *load_delay = 0;
+        let mut shadow_op = CpuShadowOp::None;
 
         macro_rules! commit_pending_now {
             () => {{
                 let preg = (pending_load >> 32) as usize;
                 if preg != 0 {
                     self.regs[preg & 31] = pending_load as u32;
+                    if CPU_HOOK {
+                        bus.on_cpu_commit_load_delay(preg as u8);
+                    }
                 }
             }};
         }
@@ -575,12 +624,27 @@ impl Cpu {
             op::NOP => StepWrite::None,
 
             // Shifts
-            op::SLL => StepWrite::Reg(instr.rd_u8(), self.regs[instr.rt()] << instr.shamt()),
-            op::SRL => StepWrite::Reg(instr.rd_u8(), self.regs[instr.rt()] >> instr.shamt()),
-            op::SRA => StepWrite::Reg(
-                instr.rd_u8(),
-                ((self.regs[instr.rt()] as i32) >> instr.shamt()) as u32,
-            ),
+            op::SLL => {
+                if CPU_HOOK && instr.shamt() == 0 {
+                    shadow_op = CpuShadowOp::Move(instr.rt_u8());
+                }
+                StepWrite::Reg(instr.rd_u8(), self.regs[instr.rt()] << instr.shamt())
+            }
+            op::SRL => {
+                if CPU_HOOK && instr.shamt() == 0 {
+                    shadow_op = CpuShadowOp::Move(instr.rt_u8());
+                }
+                StepWrite::Reg(instr.rd_u8(), self.regs[instr.rt()] >> instr.shamt())
+            }
+            op::SRA => {
+                if CPU_HOOK && instr.shamt() == 0 {
+                    shadow_op = CpuShadowOp::Move(instr.rt_u8());
+                }
+                StepWrite::Reg(
+                    instr.rd_u8(),
+                    ((self.regs[instr.rt()] as i32) >> instr.shamt()) as u32,
+                )
+            }
             op::SLLV => {
                 StepWrite::Reg(instr.rd_u8(), self.regs[instr.rt()] << (self.regs[instr.rs()] & 31))
             }
@@ -658,6 +722,7 @@ impl Cpu {
                     let target = (*pc).wrapping_add(instr.imm());
                     *next_pc = target;
                     if !FLAT_TEST
+                        && !CPU_HOOK
                         && instr.is_idle_candidate()
                         && prev_delay == 0
                         && cur_pc != self.last_non_idle_br_pc
@@ -678,6 +743,7 @@ impl Cpu {
                     let target = (*pc).wrapping_add(instr.imm());
                     *next_pc = target;
                     if !FLAT_TEST
+                        && !CPU_HOOK
                         && instr.is_idle_candidate()
                         && prev_delay == 0
                         && cur_pc != self.last_non_idle_br_pc
@@ -796,15 +862,31 @@ impl Cpu {
                 match (self.regs[instr.rs()] as i32).checked_add(self.regs[instr.rt()] as i32) {
                     Some(sum) => {
                         let rd = instr.rd_u8();
+                        if CPU_HOOK {
+                            if instr.rt_u8() == 0 {
+                                shadow_op = CpuShadowOp::Move(instr.rs_u8());
+                            } else if instr.rs_u8() == 0 {
+                                shadow_op = CpuShadowOp::Move(instr.rt_u8());
+                            }
+                        }
                         if rd != 0 { StepWrite::Reg(rd, sum as u32) } else { StepWrite::None }
                     }
                     None => trap_exception!(Exception::Overflow, 0),
                 }
             }
-            op::ADDU => StepWrite::Reg(
-                instr.rd_u8(),
-                self.regs[instr.rs()].wrapping_add(self.regs[instr.rt()]),
-            ),
+            op::ADDU => {
+                if CPU_HOOK {
+                    if instr.rt_u8() == 0 {
+                        shadow_op = CpuShadowOp::Move(instr.rs_u8());
+                    } else if instr.rs_u8() == 0 {
+                        shadow_op = CpuShadowOp::Move(instr.rt_u8());
+                    }
+                }
+                StepWrite::Reg(
+                    instr.rd_u8(),
+                    self.regs[instr.rs()].wrapping_add(self.regs[instr.rt()]),
+                )
+            }
             op::SUB => {
                 match (self.regs[instr.rs()] as i32).checked_sub(self.regs[instr.rt()] as i32) {
                     Some(diff) => {
@@ -819,7 +901,16 @@ impl Cpu {
                 self.regs[instr.rs()].wrapping_sub(self.regs[instr.rt()]),
             ),
             op::AND => StepWrite::Reg(instr.rd_u8(), self.regs[instr.rs()] & self.regs[instr.rt()]),
-            op::OR => StepWrite::Reg(instr.rd_u8(), self.regs[instr.rs()] | self.regs[instr.rt()]),
+            op::OR => {
+                if CPU_HOOK {
+                    if instr.rt_u8() == 0 || instr.rs_u8() == instr.rt_u8() {
+                        shadow_op = CpuShadowOp::Move(instr.rs_u8());
+                    } else if instr.rs_u8() == 0 {
+                        shadow_op = CpuShadowOp::Move(instr.rt_u8());
+                    }
+                }
+                StepWrite::Reg(instr.rd_u8(), self.regs[instr.rs()] | self.regs[instr.rt()])
+            }
             op::XOR => StepWrite::Reg(instr.rd_u8(), self.regs[instr.rs()] ^ self.regs[instr.rt()]),
             op::NOR => {
                 StepWrite::Reg(instr.rd_u8(), !(self.regs[instr.rs()] | self.regs[instr.rt()]))
@@ -837,11 +928,17 @@ impl Cpu {
             op::ADDI => match (self.regs[instr.rs()] as i32).checked_add(instr.imm() as i32) {
                 Some(sum) => {
                     let rt = instr.rt_u8();
+                    if CPU_HOOK && instr.imm() == 0 {
+                        shadow_op = CpuShadowOp::Move(instr.rs_u8());
+                    }
                     if rt != 0 { StepWrite::Reg(rt, sum as u32) } else { StepWrite::None }
                 }
                 None => trap_exception!(Exception::Overflow, 0),
             },
             op::ADDIU => {
+                if CPU_HOOK && instr.imm() == 0 {
+                    shadow_op = CpuShadowOp::Move(instr.rs_u8());
+                }
                 StepWrite::Reg(instr.rt_u8(), self.regs[instr.rs()].wrapping_add(instr.imm()))
             }
             op::SLTI => StepWrite::Reg(
@@ -852,8 +949,18 @@ impl Cpu {
                 StepWrite::Reg(instr.rt_u8(), u32::from(self.regs[instr.rs()] < instr.imm()))
             }
             op::ANDI => StepWrite::Reg(instr.rt_u8(), self.regs[instr.rs()] & instr.imm()),
-            op::ORI => StepWrite::Reg(instr.rt_u8(), self.regs[instr.rs()] | instr.imm()),
-            op::XORI => StepWrite::Reg(instr.rt_u8(), self.regs[instr.rs()] ^ instr.imm()),
+            op::ORI => {
+                if CPU_HOOK && instr.imm() == 0 {
+                    shadow_op = CpuShadowOp::Move(instr.rs_u8());
+                }
+                StepWrite::Reg(instr.rt_u8(), self.regs[instr.rs()] | instr.imm())
+            }
+            op::XORI => {
+                if CPU_HOOK && instr.imm() == 0 {
+                    shadow_op = CpuShadowOp::Move(instr.rs_u8());
+                }
+                StepWrite::Reg(instr.rt_u8(), self.regs[instr.rs()] ^ instr.imm())
+            }
             op::LUI => StepWrite::Reg(instr.rt_u8(), instr.imm()),
 
             // Loads
@@ -934,6 +1041,9 @@ impl Cpu {
                 }
                 let val =
                     self.read32_exec::<B, FLAT_TEST>(bus, target_cycle, addr, cycles, limit, flags);
+                if CPU_HOOK {
+                    shadow_op = CpuShadowOp::LoadWord(virt_to_phys(addr));
+                }
                 StepWrite::Load(instr.rt_u8(), val)
             }
             op::LBU => {
@@ -1106,15 +1216,42 @@ impl Cpu {
                     trap_exception!(Exception::AddressErrorStore, 3);
                 }
                 let val = self.regs[instr.rt()];
-                self.write32_exec::<B, FLAT_TEST>(
-                    bus,
-                    target_cycle,
-                    addr,
-                    val,
-                    cycles,
-                    limit,
-                    flags,
-                );
+                if CPU_HOOK {
+                    let phys = virt_to_phys(addr);
+                    if phys == 0x1F80_1810 {
+                        bus.on_cpu_sw(instr.rt_u8(), phys, val);
+                        self.write32_exec::<B, FLAT_TEST>(
+                            bus,
+                            target_cycle,
+                            addr,
+                            val,
+                            cycles,
+                            limit,
+                            flags,
+                        );
+                    } else {
+                        self.write32_exec::<B, FLAT_TEST>(
+                            bus,
+                            target_cycle,
+                            addr,
+                            val,
+                            cycles,
+                            limit,
+                            flags,
+                        );
+                        bus.on_cpu_sw(instr.rt_u8(), phys, val);
+                    }
+                } else {
+                    self.write32_exec::<B, FLAT_TEST>(
+                        bus,
+                        target_cycle,
+                        addr,
+                        val,
+                        cycles,
+                        limit,
+                        flags,
+                    );
+                }
                 StepWrite::None
             }
             op::SWR => {
@@ -1260,7 +1397,11 @@ impl Cpu {
                 if (*flags & FLAG_NO_CU2) != 0 {
                     trap_exception!(Exception::CoprocessorUnusable, 2);
                 }
-                let val = bus.cop2_read_data(instr.rd_u8());
+                let gte_reg = instr.rd_u8();
+                let val = bus.cop2_read_data(gte_reg);
+                if CPU_HOOK {
+                    shadow_op = CpuShadowOp::LoadMfc2(gte_reg);
+                }
                 StepWrite::Load(instr.rt_u8(), val)
             }
             op::CFC2 => {
@@ -1275,7 +1416,13 @@ impl Cpu {
                     trap_exception!(Exception::CoprocessorUnusable, 2);
                 }
                 let val = self.regs[instr.rt()];
-                bus.cop2_write_data(instr.rd_u8(), val);
+                let gte_reg = instr.rd_u8();
+                bus.cop2_write_data(gte_reg, val);
+                if CPU_HOOK {
+                    bus.on_cpu_mtc2(instr.rt_u8(), gte_reg, val);
+                } else {
+                    bus.on_cop2_mtc2(gte_reg, val);
+                }
                 StepWrite::None
             }
             op::CTC2 => {
@@ -1308,7 +1455,9 @@ impl Cpu {
                 }
                 let val =
                     self.read32_exec::<B, FLAT_TEST>(bus, target_cycle, addr, cycles, limit, flags);
-                bus.cop2_write_data(instr.rt_u8(), val);
+                let gte_reg = instr.rt_u8();
+                bus.cop2_write_data(gte_reg, val);
+                bus.on_cop2_lwc2(gte_reg, virt_to_phys(addr), val);
                 StepWrite::None
             }
             op::SWC2 => {
@@ -1325,16 +1474,32 @@ impl Cpu {
                     self.cop0.bad_vaddr = addr;
                     trap_exception!(Exception::AddressErrorStore, 0);
                 }
-                let val = bus.cop2_read_data(instr.rt_u8());
-                self.write32_exec::<B, FLAT_TEST>(
-                    bus,
-                    target_cycle,
-                    addr,
-                    val,
-                    cycles,
-                    limit,
-                    flags,
-                );
+                let gte_reg = instr.rt_u8();
+                let val = bus.cop2_read_data(gte_reg);
+                let phys = virt_to_phys(addr);
+                if phys == 0x1F80_1810 {
+                    bus.on_cop2_swc2(gte_reg, phys, val);
+                    self.write32_exec::<B, FLAT_TEST>(
+                        bus,
+                        target_cycle,
+                        addr,
+                        val,
+                        cycles,
+                        limit,
+                        flags,
+                    );
+                } else {
+                    self.write32_exec::<B, FLAT_TEST>(
+                        bus,
+                        target_cycle,
+                        addr,
+                        val,
+                        cycles,
+                        limit,
+                        flags,
+                    );
+                    bus.on_cop2_swc2(gte_reg, phys, val);
+                }
                 StepWrite::None
             }
 
@@ -1344,6 +1509,28 @@ impl Cpu {
 
         // Shared writeback / load-delay epilogue keeps the match arms tiny.
         // Testing `pending_load != 0` directly avoids a 32-bit shift on the ~85% non-load path.
+        if CPU_HOOK {
+            let preg = (pending_load >> 32) as u8;
+            match outcome {
+                StepWrite::Reg(dst, val) => {
+                    if let CpuShadowOp::Move(src) = shadow_op {
+                        bus.on_cpu_gpr_move(dst, src, val, preg);
+                    } else {
+                        bus.on_cpu_gpr_invalidate(dst, preg);
+                    }
+                }
+                StepWrite::None => {
+                    if preg != 0 {
+                        bus.on_cpu_commit_load_delay(preg);
+                    }
+                }
+                StepWrite::Load(dst, val) => match shadow_op {
+                    CpuShadowOp::LoadMfc2(gte_reg) => bus.on_cpu_mfc2(dst, gte_reg, val, preg),
+                    CpuShadowOp::LoadWord(phys) => bus.on_cpu_lw(dst, phys, val, preg),
+                    _ => bus.on_cpu_load_invalidate(dst, preg),
+                },
+            }
+        }
         match outcome {
             StepWrite::Reg(dst, val) => {
                 if pending_load != 0 {

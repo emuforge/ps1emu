@@ -31,6 +31,15 @@ layout(set = 0, binding = 4, std430) readonly buffer BboxBuf {
     uvec2 bboxes[];
 };
 
+layout(set = 0, binding = 5, std430) readonly buffer PgxpBuf {
+    GpuPgxpPrim pgxp_prims[];
+};
+
+layout(set = 0, binding = 6, std430) buffer DepthHiBuf {
+    // IEEE-754 float bits of per-pixel high-res depth (cleared to 0x7F7FFFFFu = FLT_MAX).
+    uint depth_hi[];
+};
+
 layout(push_constant) uniform Push {
     uint cmd_offset;
     uint cmd_count;
@@ -40,6 +49,7 @@ layout(push_constant) uniform Push {
     uint filter_mode;   // 0=Nearest, 1=Bilinear, 2=BilinearNoEdgeBleed, 3=Bilinear3dOnly, 4=ThreePoint, 5=Xbr, 6=Jinc2
     uint anisotropy;    // 1 = off, 2, 4, 8, 16
     uint color_mode;    // 0 = Native15Bit, 1 = ScaledDither, 2 = NoDither15Bit, 3 = TrueColor24Bit
+    uint pgxp_flags;    // bit 0: PGXP depth buffer enabled
 } pc;
 
 shared uint s_mask[8];
@@ -678,6 +688,9 @@ void main() {
     uint hi_idx = uint(y_hi) * uint(hi_w) + uint(x_hi);
     uint cur_px = in_vram ? vram_hi[hi_idx] : 0u;
     bool touched = false;
+    bool depth_enabled = (pc.pgxp_flags & 1u) != 0u;
+    float cur_depth = (in_vram && depth_enabled) ? uintBitsToFloat(depth_hi[hi_idx]) : uintBitsToFloat(0x7F7FFFFFu);
+    bool depth_touched = false;
 
     for (uint chunk = 0u; chunk < pc.cmd_count; chunk += 256u) {
         if (tid < 8u) {
@@ -726,7 +739,145 @@ void main() {
                     if (p.kind == PRIM_QUICK_FILL) {
                         cur_px = uint(p.p0) & 0x7FFFu;
                         touched = true;
+                        if (depth_enabled) {
+                            cur_depth = uintBitsToFloat(0x7F7FFFFFu);
+                            depth_touched = true;
+                        }
                     } else if (p.kind == PRIM_TRIANGLE) {
+                        if ((flags & FLAG_PGXP) != 0u) {
+                            GpuPgxpPrim gp = pgxp_prims[idx];
+                            float px = float(x_hi) * inv_s;
+                            float py = float(y_hi) * inv_s;
+
+                            float fw0 = (gp.v2.x - gp.v1.x) * (py - gp.v1.y) - (gp.v2.y - gp.v1.y) * (px - gp.v1.x);
+                            float fw1 = (gp.v0.x - gp.v2.x) * (py - gp.v2.y) - (gp.v0.y - gp.v2.y) * (px - gp.v2.x);
+                            float fw2 = (gp.v1.x - gp.v0.x) * (py - gp.v0.y) - (gp.v1.y - gp.v0.y) * (px - gp.v0.x);
+
+                            uint tl = gp.attrs.w >> 24u;
+                            bool in0 = ((tl & 1u) != 0u) ? (fw0 >= 0.0) : (fw0 > 0.0);
+                            bool in1 = ((tl & 2u) != 0u) ? (fw1 >= 0.0) : (fw1 > 0.0);
+                            bool in2 = ((tl & 4u) != 0u) ? (fw2 >= 0.0) : (fw2 > 0.0);
+                            if (!in0 || !in1 || !in2) {
+                                continue;
+                            }
+                            float f_area = fw0 + fw1 + fw2;
+                            if (f_area <= 0.0) {
+                                continue;
+                            }
+                            float inv_area = 1.0 / f_area;
+                            float l0 = fw0 * inv_area;
+                            float l1 = fw1 * inv_area;
+                            float l2 = fw2 * inv_area;
+
+                            float inv_z = l0 * gp.v0.z + l1 * gp.v1.z + l2 * gp.v2.z;
+                            float z = 1.0 / max(inv_z, 1e-12);
+
+                            bool use_depth = depth_enabled && ((flags & FLAG_PGXP_DEPTH) != 0u);
+                            if (use_depth && z > cur_depth) {
+                                continue;
+                            }
+
+                            float pw0, pw1, pw2;
+                            if ((flags & FLAG_PGXP_PERSP) != 0u) {
+                                pw0 = l0 * gp.v0.z * z;
+                                pw1 = l1 * gp.v1.z * z;
+                                pw2 = l2 * gp.v2.z * z;
+                            } else {
+                                pw0 = l0;
+                                pw1 = l1;
+                                pw2 = l2;
+                            }
+
+                            bool textured = (flags & FLAG_TEXTURED) != 0u;
+                            bool raw_tex  = (flags & FLAG_RAW_TEX) != 0u;
+                            bool gouraud  = (flags & FLAG_GOURAUD) != 0u;
+                            bool const_c  = (flags & FLAG_CONST_RGB) != 0u;
+
+                            int r8, g8, b8;
+                            if (gouraud && !const_c && (!textured || !raw_tex)) {
+                                float r0 = float((gp.attrs.y >> 16u) & 255u);
+                                float g0 = float((gp.attrs.y >> 24u) & 255u);
+                                float b0 = float(gp.attrs.z & 255u);
+                                float r1 = float((gp.attrs.z >> 8u) & 255u);
+                                float g1 = float((gp.attrs.z >> 16u) & 255u);
+                                float b1 = float((gp.attrs.z >> 24u) & 255u);
+                                float r2 = float(gp.attrs.w & 255u);
+                                float g2 = float((gp.attrs.w >> 8u) & 255u);
+                                float b2 = float((gp.attrs.w >> 16u) & 255u);
+                                r8 = clamp(int(floor(pw0 * r0 + pw1 * r1 + pw2 * r2 + 0.5)), 0, 255);
+                                g8 = clamp(int(floor(pw0 * g0 + pw1 * g1 + pw2 * g2 + 0.5)), 0, 255);
+                                b8 = clamp(int(floor(pw0 * b0 + pw1 * b1 + pw2 * b2 + 0.5)), 0, 255);
+                            } else {
+                                r8 = p.aux0 & 255;
+                                g8 = (p.aux0 >> 8) & 255;
+                                b8 = (p.aux0 >> 16) & 255;
+                            }
+
+                            if (!textured) {
+                                if (!check_mask || !vram_hi_mask_set(cur_px)) {
+                                    write_shaded_hi(
+                                        cur_px, x_hi, y_hi, r8, g8, b8,
+                                        semi_trans, blend_mode, dither, set_mask, check_mask
+                                    );
+                                    touched = true;
+                                    if (use_depth && !semi_trans) {
+                                        cur_depth = z;
+                                        depth_touched = true;
+                                    }
+                                }
+                            } else {
+                                float u0 = float(gp.attrs.x & 255u);
+                                float v0 = float((gp.attrs.x >> 8u) & 255u);
+                                float u1 = float((gp.attrs.x >> 16u) & 255u);
+                                float v1 = float((gp.attrs.x >> 24u) & 255u);
+                                float u2 = float(gp.attrs.y & 255u);
+                                float v2 = float((gp.attrs.y >> 8u) & 255u);
+                                float uf = pw0 * u0 + pw1 * u1 + pw2 * u2 + 0.5;
+                                float vf = pw0 * v0 + pw1 * v1 + pw2 * v2 + 0.5;
+
+                                vec2 duv_dx = vec2(0.0);
+                                vec2 duv_dy = vec2(0.0);
+                                if (pc.anisotropy > 1u) {
+                                    float dl0_dx = (gp.v1.y - gp.v2.y) * inv_area * inv_s;
+                                    float dl1_dx = (gp.v2.y - gp.v0.y) * inv_area * inv_s;
+                                    float dl2_dx = (gp.v0.y - gp.v1.y) * inv_area * inv_s;
+                                    float dl0_dy = (gp.v2.x - gp.v1.x) * inv_area * inv_s;
+                                    float dl1_dy = (gp.v0.x - gp.v2.x) * inv_area * inv_s;
+                                    float dl2_dy = (gp.v1.x - gp.v0.x) * inv_area * inv_s;
+                                    if ((flags & FLAG_PGXP_PERSP) != 0u) {
+                                        float u_over_z = l0 * gp.v0.z * u0 + l1 * gp.v1.z * u1 + l2 * gp.v2.z * u2;
+                                        float v_over_z = l0 * gp.v0.z * v0 + l1 * gp.v1.z * v1 + l2 * gp.v2.z * v2;
+                                        float duz_dx = dl0_dx * gp.v0.z * u0 + dl1_dx * gp.v1.z * u1 + dl2_dx * gp.v2.z * u2;
+                                        float dvz_dx = dl0_dx * gp.v0.z * v0 + dl1_dx * gp.v1.z * v1 + dl2_dx * gp.v2.z * v2;
+                                        float diz_dx = dl0_dx * gp.v0.z + dl1_dx * gp.v1.z + dl2_dx * gp.v2.z;
+                                        float duz_dy = dl0_dy * gp.v0.z * u0 + dl1_dy * gp.v1.z * u1 + dl2_dy * gp.v2.z * u2;
+                                        float dvz_dy = dl0_dy * gp.v0.z * v0 + dl1_dy * gp.v1.z * v1 + dl2_dy * gp.v2.z * v2;
+                                        float diz_dy = dl0_dy * gp.v0.z + dl1_dy * gp.v1.z + dl2_dy * gp.v2.z;
+                                        duv_dx = vec2(duz_dx - u_over_z * z * diz_dx, dvz_dx - v_over_z * z * diz_dx) * z;
+                                        duv_dy = vec2(duz_dy - u_over_z * z * diz_dy, dvz_dy - v_over_z * z * diz_dy) * z;
+                                    } else {
+                                        duv_dx = vec2(dl0_dx * u0 + dl1_dx * u1 + dl2_dx * u2, dl0_dx * v0 + dl1_dx * v1 + dl2_dx * v2);
+                                        duv_dy = vec2(dl0_dy * u0 + dl1_dy * u1 + dl2_dy * u2, dl0_dy * v0 + dl1_dy * v1 + dl2_dy * v2);
+                                    }
+                                }
+                                ivec3 tex5;
+                                uint tex_stp;
+                                if (sample_filtered_tex(p, uf, vf, duv_dx, duv_dy, true, tex5, tex_stp)) {
+                                    if (!check_mask || !vram_hi_mask_set(cur_px)) {
+                                        write_textured_hi(
+                                            cur_px, x_hi, y_hi, tex5, tex_stp, r8, g8, b8,
+                                            raw_tex, semi_trans, blend_mode, dither, set_mask, check_mask
+                                        );
+                                        touched = true;
+                                        if (use_depth && (!semi_trans || tex_stp == 0u)) {
+                                            cur_depth = z;
+                                            depth_touched = true;
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         int dx_hi = x_hi - p_min_x;
                         int dy_hi = y_hi - p_min_y;
                         // Unbiased edge at (min_x, min_y) scaled by S, plus exact top-left bias.
@@ -866,5 +1017,8 @@ void main() {
         uint vy1 = uint(y_hi) / pc.scale;
         uint bit = ((vy1 >> 3u) << 7u) | (vx1 >> 3u);
         atomicOr(hires_mask[bit >> 5u], 1u << (bit & 31u));
+    }
+    if (in_vram && depth_touched) {
+        depth_hi[hi_idx] = floatBitsToUint(cur_depth);
     }
 }

@@ -28,6 +28,39 @@ const UNR_TABLE: [u8; 257] = build_unr_table();
 /// `FLAG` bit mask that drives bit 31 (bits 30..=23 and 18..=13).
 const FLAG_ERROR_MASK: u32 = 0x7F87_E000;
 
+/// High-precision floating-point vertex produced alongside integer GTE `RTPS`/`RTPT` projection.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GtePreciseVertex {
+    /// Sub-pixel screen-space X coordinate before PlayStation integer truncation/clamping.
+    pub x: f32,
+    /// Sub-pixel screen-space Y coordinate before PlayStation integer truncation/clamping.
+    pub y: f32,
+    /// View-space Z depth (`raw_z / 4096.0`, positive in front of the camera).
+    pub z: f32,
+    /// Packed 32-bit integer `SXY` word (`(sx as u16) | ((sy as u16) << 16)`) pushed to `SXY2`.
+    pub raw_sxy: u32,
+    /// Clamped 16-bit integer `SZ3` value pushed to the GTE Z FIFO.
+    pub raw_sz: u16,
+    /// Per-vertex GTE `FLAG` bits (divide overflow bit 17, SXY clamp bits 14/13, etc.).
+    pub gte_flag: u32,
+}
+
+/// Optional high-precision geometry observer for [`Gte::execute_with_hook`].
+///
+/// External extras (such as `ps1-pgxp`) implement this trait to capture exact
+/// floating-point projection output from `RTPS`/`RTPT` and optionally override
+/// `NCLIP` culling signs, while [`Gte::execute`] stays completely untouched.
+pub trait GtePrecisionHook {
+    /// Called each time `RTPS` or `RTPT` pushes a projected vertex onto `SXY2`/`SZ3`.
+    fn on_rtps_vertex(&mut self, vertex: GtePreciseVertex);
+
+    /// Called on `NCLIP` (`0x06`) with the current integer `SXY0..=SXY2` FIFO.
+    ///
+    /// Returning `Some(mac0)` overrides the integer cross-product written to `MAC0`
+    /// (preserving high-precision culling sign on sub-pixel triangles).
+    fn on_nclip(&mut self, sxy: [[i16; 2]; 3]) -> Option<i64>;
+}
+
 /// PlayStation Geometry Transformation Engine (COP2) state.
 #[derive(Clone, Debug)]
 pub struct Gte {
@@ -570,6 +603,44 @@ impl Gte {
         cycles
     }
 
+    /// Execute a GTE command word while reporting high-precision `RTPS`/`RTPT` projection
+    /// output and consulting `hook` for `NCLIP` culling correction.
+    ///
+    /// All commands other than `RTPS` (`0x01`), `RTPT` (`0x30`), and `NCLIP` (`0x06`)
+    /// delegate directly to [`Gte::execute`].
+    pub fn execute_with_hook(&mut self, opcode: u32, hook: &mut dyn GtePrecisionHook) -> u32 {
+        let cmd = opcode & 0x3F;
+        match cmd {
+            0x01 => {
+                let sf_bit = (opcode & (1 << 19)) != 0;
+                let lm = (opcode & (1 << 10)) != 0;
+                self.flag = 0;
+                self.rtps_hooked(sf_bit, lm, hook);
+                self.update_flag_bit31();
+                15
+            }
+            0x30 => {
+                let sf_bit = (opcode & (1 << 19)) != 0;
+                let lm = (opcode & (1 << 10)) != 0;
+                self.flag = 0;
+                self.rtpt_hooked(sf_bit, lm, hook);
+                self.update_flag_bit31();
+                23
+            }
+            0x06 => {
+                self.flag = 0;
+                if let Some(mac0_override) = hook.on_nclip(self.sxy) {
+                    self.set_mac0(mac0_override);
+                } else {
+                    self.nclip();
+                }
+                self.update_flag_bit31();
+                8
+            }
+            _ => self.execute(opcode),
+        }
+    }
+
     #[inline(always)]
     fn update_flag_bit31(&mut self) {
         if (self.flag & FLAG_ERROR_MASK) != 0 {
@@ -1015,6 +1086,174 @@ impl Gte {
         let sy2 = i64::from(self.sxy[2][1]);
         let val = sx0 * (sy1 - sy2) + sx1 * (sy2 - sy0) + sx2 * (sy0 - sy1);
         self.set_mac0(val);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rtps_vertex_precise(
+        flag: &mut u32,
+        sf: u32,
+        lm: bool,
+        rt: &[[i16; 3]; 3],
+        tr: [i32; 3],
+        tr_safe: bool,
+        h: u16,
+        ofx: i64,
+        ofy: i64,
+        v: [i16; 3],
+    ) -> (i32, i32, i32, i16, i16, i16, u16, [i16; 2], i64, GtePreciseVertex) {
+        let mut v_flag = 0u32;
+
+        let raw_x = Self::mac_row_local(&mut v_flag, 0, tr[0], tr_safe, rt[0], v);
+        let mac1 = (raw_x >> sf) as i32;
+        let ir1 = if lm {
+            Self::clamp_ir123_local::<true>(&mut v_flag, 0, mac1)
+        } else {
+            Self::clamp_ir123_local::<false>(&mut v_flag, 0, mac1)
+        };
+
+        let raw_y = Self::mac_row_local(&mut v_flag, 1, tr[1], tr_safe, rt[1], v);
+        let mac2 = (raw_y >> sf) as i32;
+        let ir2 = if lm {
+            Self::clamp_ir123_local::<true>(&mut v_flag, 1, mac2)
+        } else {
+            Self::clamp_ir123_local::<false>(&mut v_flag, 1, mac2)
+        };
+
+        let raw_z = Self::mac_row_local(&mut v_flag, 2, tr[2], tr_safe, rt[2], v);
+        let mac3 = (raw_z >> sf) as i32;
+        let flag_val = raw_z >> 12;
+        if i64::from(flag_val as i16) != flag_val {
+            v_flag |= 1 << 22;
+        }
+        let min = if lm { 0 } else { -0x8000 };
+        let ir3 = mac3.clamp(min, 0x7FFF) as i16;
+
+        let sz3 = Self::clamp_u16_z_local(&mut v_flag, flag_val);
+        let div = i64::from(Self::unr_divide_local(&mut v_flag, h, sz3));
+
+        let (_, sx_mac) = Self::check_mac0_local(&mut v_flag, div * i64::from(ir1) + ofx);
+        let (_, sy_mac) = Self::check_mac0_local(&mut v_flag, div * i64::from(ir2) + ofy);
+        let xy = Self::clamp_sxy_local(&mut v_flag, sx_mac >> 16, sy_mac >> 16);
+
+        *flag |= v_flag;
+
+        // Compute exact floating-point projection from un-truncated view-space coordinates.
+        let scale = if sf == 12 { 1.0 / 4096.0 } else { 1.0 };
+        let min_ir = if lm { 0.0 } else { -32768.0 };
+        let vx = ((raw_x as f64) * scale).clamp(min_ir, 32767.0);
+        let vy = ((raw_y as f64) * scale).clamp(min_ir, 32767.0);
+        let vz = (raw_z as f64) / 4096.0;
+        let ofx_f = (ofx as f64) / 65536.0;
+        let ofy_f = (ofy as f64) / 65536.0;
+
+        let (fx, fy, fz) = if (v_flag & (1 << 17)) == 0 && vz > 0.0 {
+            let proj = f64::from(h) / vz;
+            ((vx * proj + ofx_f) as f32, (vy * proj + ofy_f) as f32, vz as f32)
+        } else {
+            let proj = (div as f64) / 65536.0;
+            let fx = (f64::from(ir1) * proj + ofx_f) as f32;
+            let fy = (f64::from(ir2) * proj + ofy_f) as f32;
+            let fz = if vz > 0.0 { vz as f32 } else { f32::from(sz3) };
+            (fx, fy, fz)
+        };
+
+        let precise = GtePreciseVertex {
+            x: fx,
+            y: fy,
+            z: fz,
+            raw_sxy: pack_i16_pair(xy[0], xy[1]),
+            raw_sz: sz3,
+            gte_flag: v_flag,
+        };
+
+        (mac1, mac2, mac3, ir1, ir2, ir3, sz3, xy, div, precise)
+    }
+
+    fn rtps_hooked(&mut self, sf_bit: bool, lm: bool, hook: &mut dyn GtePrecisionHook) {
+        let sf = if sf_bit { 12u32 } else { 0u32 };
+        let mut flag = 0u32;
+        let rt = self.rt;
+        let tr = self.tr;
+        let tr_safe = Self::tx3_all_safe(tr);
+        let (mac1, mac2, mac3, ir1, ir2, ir3, sz3, xy, div, precise) = Self::rtps_vertex_precise(
+            &mut flag,
+            sf,
+            lm,
+            &rt,
+            tr,
+            tr_safe,
+            self.h,
+            i64::from(self.ofx),
+            i64::from(self.ofy),
+            self.v[0],
+        );
+        self.mac[1] = mac1;
+        self.mac[2] = mac2;
+        self.mac[3] = mac3;
+        self.ir[1] = ir1;
+        self.ir[2] = ir2;
+        self.ir[3] = ir3;
+        self.sz[0] = self.sz[1];
+        self.sz[1] = self.sz[2];
+        self.sz[2] = self.sz[3];
+        self.sz[3] = sz3;
+        self.sxy[0] = self.sxy[1];
+        self.sxy[1] = self.sxy[2];
+        self.sxy[2] = xy;
+        let (dq_trunc, dq_mac) =
+            Self::check_mac0_local(&mut flag, div * i64::from(self.dqa) + i64::from(self.dqb));
+        self.mac[0] = dq_trunc;
+        let ir0_val = dq_mac >> 12;
+        self.ir[0] = if (ir0_val as u64) > 0x1000 {
+            flag |= 1 << 12;
+            if ir0_val < 0 { 0 } else { 0x1000 }
+        } else {
+            ir0_val as i16
+        };
+        self.flag = flag;
+        hook.on_rtps_vertex(precise);
+    }
+
+    fn rtpt_hooked(&mut self, sf_bit: bool, lm: bool, hook: &mut dyn GtePrecisionHook) {
+        let sf = if sf_bit { 12u32 } else { 0u32 };
+        let mut flag = 0u32;
+        let rt = self.rt;
+        let tr = self.tr;
+        let tr_safe = Self::tx3_all_safe(tr);
+        let h = self.h;
+        let ofx = i64::from(self.ofx);
+        let ofy = i64::from(self.ofy);
+
+        let (_, _, _, _, _, _, sz0, xy0, _, p0) =
+            Self::rtps_vertex_precise(&mut flag, sf, lm, &rt, tr, tr_safe, h, ofx, ofy, self.v[0]);
+        let (_, _, _, _, _, _, sz1, xy1, _, p1) =
+            Self::rtps_vertex_precise(&mut flag, sf, lm, &rt, tr, tr_safe, h, ofx, ofy, self.v[1]);
+        let (mac1, mac2, mac3, ir1, ir2, ir3, sz2, xy2, div, p2) =
+            Self::rtps_vertex_precise(&mut flag, sf, lm, &rt, tr, tr_safe, h, ofx, ofy, self.v[2]);
+
+        self.mac[1] = mac1;
+        self.mac[2] = mac2;
+        self.mac[3] = mac3;
+        self.ir[1] = ir1;
+        self.ir[2] = ir2;
+        self.ir[3] = ir3;
+        self.sz = [self.sz[3], sz0, sz1, sz2];
+        self.sxy = [xy0, xy1, xy2];
+
+        let (dq_trunc, dq_mac) =
+            Self::check_mac0_local(&mut flag, div * i64::from(self.dqa) + i64::from(self.dqb));
+        self.mac[0] = dq_trunc;
+        let ir0_val = dq_mac >> 12;
+        self.ir[0] = if (ir0_val as u64) > 0x1000 {
+            flag |= 1 << 12;
+            if ir0_val < 0 { 0 } else { 0x1000 }
+        } else {
+            ir0_val as i16
+        };
+        self.flag = flag;
+        hook.on_rtps_vertex(p0);
+        hook.on_rtps_vertex(p1);
+        hook.on_rtps_vertex(p2);
     }
 
     #[inline(always)]

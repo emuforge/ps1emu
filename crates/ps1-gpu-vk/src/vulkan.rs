@@ -800,14 +800,14 @@ impl VkContext {
         Ok(set)
     }
 
-    /// Rebind storage buffers on an existing descriptor set (up to 6 bindings, zero heap alloc).
+    /// Rebind storage buffers on an existing descriptor set (up to 8 bindings, zero heap alloc).
     pub(crate) fn update_descriptor_set(&self, set: vk::DescriptorSet, buffers: &[&Buffer]) {
-        assert!(buffers.len() <= 6, "at most 6 storage bindings supported");
-        let mut infos = [vk::DescriptorBufferInfo::default(); 6];
+        assert!(buffers.len() <= 8, "at most 8 storage bindings supported");
+        let mut infos = [vk::DescriptorBufferInfo::default(); 8];
         for (slot, b) in infos.iter_mut().zip(buffers.iter()) {
             *slot = vk::DescriptorBufferInfo::default().buffer(b.handle).offset(0).range(b.size);
         }
-        let mut writes = [vk::WriteDescriptorSet::default(); 6];
+        let mut writes = [vk::WriteDescriptorSet::default(); 8];
         for (i, w) in writes.iter_mut().take(buffers.len()).enumerate() {
             *w = vk::WriteDescriptorSet::default()
                 .dst_set(set)
@@ -1032,6 +1032,13 @@ impl CmdRecorder<'_> {
         let region = vk::BufferCopy::default().src_offset(src_off).dst_offset(dst_off).size(size);
         // SAFETY: ranges are bounds-checked and `cmd` is recording.
         unsafe { self.device.cmd_copy_buffer(self.cmd, src.handle, dst.handle, &[region]) };
+    }
+
+    /// Fill `size` bytes (multiple of 4) of `dst` starting at `dst_off` with 32-bit word `data`.
+    pub(crate) fn fill_buffer(&self, dst: &Buffer, dst_off: u64, size: u64, data: u32) {
+        assert!(dst_off.is_multiple_of(4) && size.is_multiple_of(4) && dst_off + size <= dst.size);
+        // SAFETY: offset and size are 4-byte aligned, bounds-checked, and `cmd` is recording.
+        unsafe { self.device.cmd_fill_buffer(self.cmd, dst.handle, dst_off, size, data) };
     }
 
     /// Acquire a shared external buffer from `VK_QUEUE_FAMILY_EXTERNAL`.

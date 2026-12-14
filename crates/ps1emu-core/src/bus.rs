@@ -18,7 +18,8 @@ use crate::exe::{KernelStub, handle_sideload_trap};
 use crate::sio::{ControllerKind, Sio0};
 use crate::timers::Timers;
 use crate::{
-    DmaChannel, EXPANDED_RAM_BYTES, Irq, MAIN_RAM_BYTES, PowerOn, Region, SCRATCHPAD_BYTES,
+    DmaChannel, EXPANDED_RAM_BYTES, Irq, MAIN_RAM_BYTES, PgxpBusHook, PowerOn, Region,
+    SCRATCHPAD_BYTES,
 };
 
 /// Approximate CPU cycles per NTSC scanline (`33_868_800 / (59.94 * 263) ≈ 2153`).
@@ -105,6 +106,8 @@ pub struct BusState {
     jit_dirty_range_count: u8,
     /// Derived full-invalidation flag set by BIOS `FlushCache`, reset, or savestate load.
     jit_flush_all: bool,
+    /// Optional external PGXP bus hook (not serialized; zero cost when `None`).
+    pgxp: Option<Box<dyn PgxpBusHook>>,
 }
 
 impl forge_state::Stateful for BusState {
@@ -143,6 +146,7 @@ impl forge_state::Stateful for BusState {
             jit_dirty_ranges: _,
             jit_dirty_range_count: _,
             jit_flush_all: _,
+            pgxp: _,
         } = self;
         // Always serialize the low 2 MiB inline so legacy v1/v2 layouts stay bit-exact.
         io.bytes(&mut ram[..MAIN_RAM_BYTES]);
@@ -239,6 +243,7 @@ impl BusState {
             jit_dirty_ranges: [(0, 0); 16],
             jit_dirty_range_count: 0,
             jit_flush_all: true,
+            pgxp: None,
         };
         bus.cdrom.set_region(match region {
             Region::Ntsc => CdRegion::NtscU,
@@ -334,7 +339,59 @@ impl BusState {
         self.jit_dirty_pages_any = false;
         self.jit_dirty_range_count = 0;
         self.jit_flush_all = true;
+        self.reset_pgxp();
         self.recompute_next_event();
+    }
+
+    /// Attach or detach a PGXP bus hook.
+    pub fn set_pgxp(&mut self, hook: Option<Box<dyn PgxpBusHook>>) {
+        self.pgxp = hook;
+    }
+
+    /// Returns `true` when a PGXP hook is attached.
+    #[inline(always)]
+    pub fn has_pgxp(&self) -> bool {
+        self.pgxp.is_some()
+    }
+
+    /// Returns `true` when the attached PGXP hook requires per-instruction CPU GPR tracking.
+    #[inline(always)]
+    pub fn pgxp_needs_cpu(&self) -> bool {
+        self.pgxp.as_deref().is_some_and(PgxpBusHook::needs_cpu_tracking)
+    }
+
+    /// Reset any attached PGXP shadow state.
+    pub fn reset_pgxp(&mut self) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.reset();
+        }
+    }
+
+    /// Invalidate the 32-bit PGXP shadow word covering Main RAM byte offset `ram_offset`.
+    #[cold]
+    #[inline(never)]
+    pub fn pgxp_invalidate_ram(&mut self, ram_offset: usize) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.invalidate_ram_word(ram_offset);
+        }
+    }
+
+    /// Invalidate all PGXP shadow words overlapping Main RAM byte range `[start..start + len]`.
+    #[cold]
+    #[inline(never)]
+    pub fn pgxp_invalidate_ram_range(&mut self, start: usize, len: usize) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.invalidate_ram_range(start, len);
+        }
+    }
+
+    /// Invalidate the 32-bit PGXP shadow word covering Scratchpad byte offset `sp_offset`.
+    #[cold]
+    #[inline(never)]
+    pub fn pgxp_invalidate_scratchpad(&mut self, sp_offset: usize) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.invalidate_scratchpad_word(sp_offset);
+        }
     }
 
     /// Mark a physical Main RAM byte range `[start..start + len]` dirty for JIT invalidation.
@@ -435,6 +492,7 @@ impl BusState {
             jit_dirty_ranges: [(0, 0); 16],
             jit_dirty_range_count: 0,
             jit_flush_all: true,
+            pgxp: None,
         }
     }
 
@@ -511,6 +569,9 @@ impl BusState {
                 self.scanline = 0;
                 self.frame_count += 1;
                 self.timers.on_vblank_end(line_cycle);
+                if let Some(pgxp) = self.pgxp.as_mut() {
+                    pgxp.on_frame_end();
+                }
             }
             self.gpu.set_scanline_status(
                 self.scanline,
@@ -566,6 +627,9 @@ impl BusState {
         self.ram[idx + 2] = b2;
         self.ram[idx + 3] = b3;
         self.mark_ram_dirty(idx, 4);
+        if self.pgxp.is_some() {
+            self.pgxp_invalidate_ram(idx);
+        }
     }
 
     /// Execute an active DMA channel transfer.
@@ -599,6 +663,9 @@ impl BusState {
                         prev += 4;
                     }
                     self.mark_ram_dirty(lo, byte_len);
+                    if self.pgxp.is_some() {
+                        self.pgxp_invalidate_ram_range(lo, byte_len);
+                    }
                     addr = addr.wrapping_sub(words * 4) & 0x00FF_FFFF;
                 } else {
                     for i in 0..words {
@@ -633,16 +700,31 @@ impl BusState {
                             let header = self.ram_read32(addr);
                             let count = (header >> 24) as usize;
                             if count > 0 {
-                                let start = (addr.wrapping_add(4) & word_mask) as usize;
-                                let byte_len = count * 4;
-                                if start + byte_len <= ram_len {
-                                    self.gpu.write_gp0_bytes(&self.ram[start..start + byte_len]);
-                                } else {
+                                if self.pgxp.is_some() {
                                     let mut cur = addr;
                                     for _ in 0..count {
                                         cur = cur.wrapping_add(4) & word_mask;
+                                        let word_off = cur as usize;
                                         let word = self.ram_read32(cur);
-                                        self.gpu.write_gp0(word);
+                                        let vert = self
+                                            .pgxp
+                                            .as_deref()
+                                            .and_then(|p| p.lookup_dma_vertex(word_off, word));
+                                        self.gpu.write_gp0_pgxp(word, vert);
+                                    }
+                                } else {
+                                    let start = (addr.wrapping_add(4) & word_mask) as usize;
+                                    let byte_len = count * 4;
+                                    if start + byte_len <= ram_len {
+                                        self.gpu
+                                            .write_gp0_bytes(&self.ram[start..start + byte_len]);
+                                    } else {
+                                        let mut cur = addr;
+                                        for _ in 0..count {
+                                            cur = cur.wrapping_add(4) & word_mask;
+                                            let word = self.ram_read32(cur);
+                                            self.gpu.write_gp0(word);
+                                        }
                                     }
                                 }
                             }
@@ -665,7 +747,18 @@ impl BusState {
                         let byte_len = (total as usize) * 4;
                         let start = (addr & word_mask) as usize;
                         if ch.from_ram() {
-                            if step == 4 && start + byte_len <= ram_len {
+                            if self.pgxp.is_some() {
+                                for _ in 0..total {
+                                    let word_off = (addr & word_mask) as usize;
+                                    let word = self.ram_read32(addr);
+                                    let vert = self
+                                        .pgxp
+                                        .as_deref()
+                                        .and_then(|p| p.lookup_dma_vertex(word_off, word));
+                                    self.gpu.write_gp0_pgxp(word, vert);
+                                    addr = addr.wrapping_add_signed(step) & 0x00FF_FFFC;
+                                }
+                            } else if step == 4 && start + byte_len <= ram_len {
                                 self.gpu.write_gp0_bytes(&self.ram[start..start + byte_len]);
                                 addr = addr.wrapping_add(total * 4) & 0x00FF_FFFC;
                             } else {
@@ -704,6 +797,9 @@ impl BusState {
                 if step == 4 && start + byte_len <= ram_len {
                     self.cdrom.read_dma_slice(&mut self.ram[start..start + byte_len]);
                     self.mark_ram_dirty(start, byte_len);
+                    if self.pgxp.is_some() {
+                        self.pgxp_invalidate_ram_range(start, byte_len);
+                    }
                 } else {
                     for _ in 0..words {
                         let word = self.cdrom.read_dma_word();
@@ -766,6 +862,9 @@ impl BusState {
                     } else if step == 4 && start + byte_len <= ram_len {
                         self.spu.read_dma_bytes(&mut self.ram[start..start + byte_len]);
                         self.mark_ram_dirty(start, byte_len);
+                        if self.pgxp.is_some() {
+                            self.pgxp_invalidate_ram_range(start, byte_len);
+                        }
                         addr = addr.wrapping_add(words * 4) & 0x00FF_FFFC;
                     } else {
                         for _ in 0..words {
@@ -932,7 +1031,14 @@ impl BusState {
                 }
                 self.recompute_next_event();
             }
-            0x1F80_1810 => self.gpu.write_gp0(value),
+            0x1F80_1810 => {
+                if let Some(pgxp) = self.pgxp.as_mut() {
+                    let vert = pgxp.lookup_direct_gp0(value);
+                    self.gpu.write_gp0_pgxp(value, vert);
+                } else {
+                    self.gpu.write_gp0(value);
+                }
+            }
             0x1F80_1814 => {
                 self.gpu.write_gp1(value);
                 self.timers.set_dotclock_div(self.gpu.dotclock_div());
@@ -1178,6 +1284,9 @@ impl Bus for BusState {
         let page = idx >> 12;
         self.jit_dirty_pages[page >> 6] |= 1u64 << (page & 63);
         self.jit_dirty_pages_any = true;
+        if self.pgxp.is_some() {
+            self.pgxp_invalidate_ram(idx);
+        }
     }
 
     #[inline(always)]
@@ -1189,6 +1298,9 @@ impl Bus for BusState {
         let page = idx >> 12;
         self.jit_dirty_pages[page >> 6] |= 1u64 << (page & 63);
         self.jit_dirty_pages_any = true;
+        if self.pgxp.is_some() {
+            self.pgxp_invalidate_ram(idx);
+        }
     }
 
     #[inline(always)]
@@ -1202,6 +1314,9 @@ impl Bus for BusState {
         let page = idx >> 12;
         self.jit_dirty_pages[page >> 6] |= 1u64 << (page & 63);
         self.jit_dirty_pages_any = true;
+        if self.pgxp.is_some() {
+            self.pgxp_invalidate_ram(idx);
+        }
     }
 
     #[inline(always)]
@@ -1228,7 +1343,11 @@ impl Bus for BusState {
 
     #[inline(always)]
     fn scratchpad_write8(&mut self, phys_addr: u32, value: u8) {
-        self.scratchpad[(phys_addr & 0x3FF) as usize] = value;
+        let idx = (phys_addr & 0x3FF) as usize;
+        self.scratchpad[idx] = value;
+        if self.pgxp.is_some() {
+            self.pgxp_invalidate_scratchpad(idx);
+        }
     }
 
     #[inline(always)]
@@ -1237,6 +1356,9 @@ impl Bus for BusState {
         let b = value.to_le_bytes();
         self.scratchpad[idx] = b[0];
         self.scratchpad[idx + 1] = b[1];
+        if self.pgxp.is_some() {
+            self.pgxp_invalidate_scratchpad(idx);
+        }
     }
 
     #[inline(always)]
@@ -1247,6 +1369,9 @@ impl Bus for BusState {
         self.scratchpad[idx + 1] = b[1];
         self.scratchpad[idx + 2] = b[2];
         self.scratchpad[idx + 3] = b[3];
+        if self.pgxp.is_some() {
+            self.pgxp_invalidate_scratchpad(idx);
+        }
     }
 
     #[inline(always)]
@@ -1304,10 +1429,17 @@ impl Bus for BusState {
             let page = idx >> 12;
             self.jit_dirty_pages[page >> 6] |= 1u64 << (page & 63);
             self.jit_dirty_pages_any = true;
+            if self.pgxp.is_some() {
+                self.pgxp_invalidate_ram(idx);
+            }
             return;
         }
         if (0x1F80_0000..0x1F80_0400).contains(&phys_addr) {
-            self.scratchpad[(phys_addr & 0x3FF) as usize] = value;
+            let idx = (phys_addr & 0x3FF) as usize;
+            self.scratchpad[idx] = value;
+            if self.pgxp.is_some() {
+                self.pgxp_invalidate_scratchpad(idx);
+            }
             return;
         }
         self.write8_slow(phys_addr, value);
@@ -1323,6 +1455,9 @@ impl Bus for BusState {
             let page = idx >> 12;
             self.jit_dirty_pages[page >> 6] |= 1u64 << (page & 63);
             self.jit_dirty_pages_any = true;
+            if self.pgxp.is_some() {
+                self.pgxp_invalidate_ram(idx);
+            }
             return;
         }
         if (0x1F80_0000..0x1F80_0400).contains(&phys_addr) {
@@ -1330,6 +1465,9 @@ impl Bus for BusState {
             let [b0, b1] = value.to_le_bytes();
             self.scratchpad[idx] = b0;
             self.scratchpad[idx + 1] = b1;
+            if self.pgxp.is_some() {
+                self.pgxp_invalidate_scratchpad(idx);
+            }
             return;
         }
         self.write16_slow(phys_addr, value);
@@ -1347,6 +1485,9 @@ impl Bus for BusState {
             let page = idx >> 12;
             self.jit_dirty_pages[page >> 6] |= 1u64 << (page & 63);
             self.jit_dirty_pages_any = true;
+            if self.pgxp.is_some() {
+                self.pgxp_invalidate_ram(idx);
+            }
             return;
         }
         if (0x1F80_0000..0x1F80_0400).contains(&phys_addr) {
@@ -1356,6 +1497,9 @@ impl Bus for BusState {
             self.scratchpad[idx + 1] = b1;
             self.scratchpad[idx + 2] = b2;
             self.scratchpad[idx + 3] = b3;
+            if self.pgxp.is_some() {
+                self.pgxp_invalidate_scratchpad(idx);
+            }
             return;
         }
         self.write_io32(phys_addr, value);
@@ -1398,7 +1542,93 @@ impl Bus for BusState {
 
     #[inline(always)]
     fn cop2_command(&mut self, opcode: u32) -> u32 {
-        self.gte.execute(opcode)
+        if let Some(pgxp) = self.pgxp.as_deref_mut() {
+            self.gte.execute_with_hook(opcode, pgxp)
+        } else {
+            self.gte.execute(opcode)
+        }
+    }
+
+    #[inline(always)]
+    fn cpu_shadow_tracking_enabled(&self) -> bool {
+        self.pgxp_needs_cpu()
+    }
+
+    #[inline(always)]
+    fn on_cop2_mtc2(&mut self, gte_reg: u8, value: u32) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_mtc2(gte_reg, value);
+        }
+    }
+
+    #[inline(always)]
+    fn on_cop2_swc2(&mut self, gte_reg: u8, phys_addr: u32, value: u32) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_swc2(gte_reg, phys_addr, value);
+        }
+    }
+
+    #[inline(always)]
+    fn on_cop2_lwc2(&mut self, gte_reg: u8, phys_addr: u32, value: u32) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_lwc2(gte_reg, phys_addr, value);
+        }
+    }
+
+    #[inline(always)]
+    fn on_cpu_commit_load_delay(&mut self, pending_reg: u8) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_cpu_commit_load_delay(pending_reg);
+        }
+    }
+
+    #[inline(always)]
+    fn on_cpu_gpr_move(&mut self, dst: u8, src: u8, val: u32, pending_reg: u8) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_cpu_gpr_move(dst, src, val, pending_reg);
+        }
+    }
+
+    #[inline(always)]
+    fn on_cpu_gpr_invalidate(&mut self, dst: u8, pending_reg: u8) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_cpu_gpr_invalidate(dst, pending_reg);
+        }
+    }
+
+    #[inline(always)]
+    fn on_cpu_mfc2(&mut self, dst: u8, gte_reg: u8, val: u32, pending_reg: u8) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_cpu_mfc2(dst, gte_reg, val, pending_reg);
+        }
+    }
+
+    #[inline(always)]
+    fn on_cpu_mtc2(&mut self, src: u8, gte_reg: u8, val: u32) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_cpu_mtc2(src, gte_reg, val);
+        }
+    }
+
+    #[inline(always)]
+    fn on_cpu_lw(&mut self, dst: u8, phys_addr: u32, val: u32, pending_reg: u8) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_cpu_lw(dst, phys_addr, val, pending_reg);
+        }
+    }
+
+    #[inline(always)]
+    fn on_cpu_load_invalidate(&mut self, dst: u8, pending_reg: u8) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_cpu_load_invalidate(dst, pending_reg);
+        }
+    }
+
+    #[inline(always)]
+    fn on_cpu_sw(&mut self, src: u8, phys_addr: u32, val: u32) {
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.on_cpu_sw(src, phys_addr, val);
+        }
     }
 
     fn on_bios_trap(&mut self, cpu: &mut Cpu, code: u32) -> bool {
@@ -1425,6 +1655,7 @@ impl Bus for BusState {
                 jit_dirty_ranges: &mut self.jit_dirty_ranges,
                 jit_dirty_range_count: &mut self.jit_dirty_range_count,
                 jit_flush_all: &mut self.jit_flush_all,
+                pgxp: &mut self.pgxp,
             };
             let handled = bios.handle_trap(&mut view, code);
             let dirty = view.events_dirty;
@@ -1460,6 +1691,7 @@ struct BusHostView<'a> {
     jit_dirty_ranges: &'a mut [(u32, u32); 16],
     jit_dirty_range_count: &'a mut u8,
     jit_flush_all: &'a mut bool,
+    pgxp: &'a mut Option<Box<dyn PgxpBusHook>>,
 }
 
 impl BiosHost for BusHostView<'_> {
@@ -1539,6 +1771,9 @@ impl BiosHost for BusHostView<'_> {
     fn mark_ram_dirty(&mut self, start: usize, len: usize) {
         if len == 0 {
             return;
+        }
+        if let Some(pgxp) = self.pgxp.as_mut() {
+            pgxp.invalidate_ram_range(start, len);
         }
         let ram_len = self.ram.len();
         let ram_mask = ram_len - 1;
@@ -1641,11 +1876,7 @@ impl BiosHost for BusHostView<'_> {
                                 u32::from_le_bytes(self.ram[idx..idx + 4].try_into().unwrap());
                             let count = (header >> 24) as usize;
                             if count > 0 {
-                                let start = (addr.wrapping_add(4) & word_mask) as usize;
-                                let byte_len = count * 4;
-                                if start + byte_len <= ram_len {
-                                    self.gpu.write_gp0_bytes(&self.ram[start..start + byte_len]);
-                                } else {
+                                if let Some(pgxp) = self.pgxp.as_deref() {
                                     let mut cur = addr;
                                     for _ in 0..count {
                                         cur = cur.wrapping_add(4) & word_mask;
@@ -1653,7 +1884,25 @@ impl BiosHost for BusHostView<'_> {
                                         let w = u32::from_le_bytes(
                                             self.ram[widx..widx + 4].try_into().unwrap(),
                                         );
-                                        self.gpu.write_gp0(w);
+                                        let vert = pgxp.lookup_dma_vertex(widx, w);
+                                        self.gpu.write_gp0_pgxp(w, vert);
+                                    }
+                                } else {
+                                    let start = (addr.wrapping_add(4) & word_mask) as usize;
+                                    let byte_len = count * 4;
+                                    if start + byte_len <= ram_len {
+                                        self.gpu
+                                            .write_gp0_bytes(&self.ram[start..start + byte_len]);
+                                    } else {
+                                        let mut cur = addr;
+                                        for _ in 0..count {
+                                            cur = cur.wrapping_add(4) & word_mask;
+                                            let widx = cur as usize;
+                                            let w = u32::from_le_bytes(
+                                                self.ram[widx..widx + 4].try_into().unwrap(),
+                                            );
+                                            self.gpu.write_gp0(w);
+                                        }
                                     }
                                 }
                             }
@@ -1682,7 +1931,14 @@ impl BiosHost for BusHostView<'_> {
                 self.cdrom.write8((phys_addr & 3) as u8, val as u8);
                 self.events_dirty = true;
             }
-            0x1F80_1810 => self.gpu.write_gp0(val),
+            0x1F80_1810 => {
+                if let Some(pgxp) = self.pgxp.as_mut() {
+                    let vert = pgxp.lookup_direct_gp0(val);
+                    self.gpu.write_gp0_pgxp(val, vert);
+                } else {
+                    self.gpu.write_gp0(val);
+                }
+            }
             0x1F80_1814 => {
                 self.gpu.write_gp1(val);
                 self.timers.set_dotclock_div(self.gpu.dotclock_div());

@@ -1,0 +1,1267 @@
+//! PGXP (Precision Geometry Transform Pipeline) optional extra for `ps1emu`.
+//!
+//! Tracks high-precision floating-point `(x, y, z)` screen coordinates produced by the
+//! PlayStation GTE (`RTPS` / `RTPT`) through GTE `SXY`/`SZ` FIFOs, Main RAM and
+//! Scratchpad shadow memory, optional CPU register moves (`Memory + CPU` mode), and
+//! DMA2 / direct GP0 transfers into `ps1-gpu` draw commands.
+//!
+//! When [`PgxpMode::Off`] (the default), no shadow memory is allocated and no hooks run.
+#![forbid(unsafe_code)]
+
+use ps1_gpu::PgxpVert;
+use ps1_gte::{GtePreciseVertex, GtePrecisionHook};
+use ps1emu_core::{MAIN_RAM_BYTES, PgxpBusHook, SCRATCHPAD_BYTES};
+
+/// Default Main RAM word capacity (2 MiB / 4 = 524,288 words).
+pub const DEFAULT_RAM_WORDS: usize = MAIN_RAM_BYTES / 4;
+
+/// Maximum supported Main RAM word capacity (8 MiB / 4 = 2,097,152 words).
+pub const MAX_RAM_WORDS: usize = (8 * 1024 * 1024) / 4;
+
+/// Scratchpad word count (1 KiB / 4 = 256 words).
+pub const SCRATCHPAD_WORDS: usize = SCRATCHPAD_BYTES / 4;
+
+/// Compact power-of-two vertex cache entry count for fallback `(sx, sy)` lookup.
+const VERTEX_CACHE_SIZE: usize = 4096;
+
+/// Default maximum allowed difference (in 1x pixels) between float `(x, y)` and
+/// integer `(sx, sy)` for unclamped vertices.
+const DEFAULT_TOLERANCE: f32 = 2.0;
+
+/// Bitmask indicating `x` and `y` in [`PgxpValue`] are valid.
+pub const PGXP_FLAG_VALID_XY: u32 = 1 << 0;
+
+/// Bitmask indicating `z` in [`PgxpValue`] is valid and positive.
+pub const PGXP_FLAG_VALID_Z: u32 = 1 << 1;
+
+/// Bitmask indicating all coordinates (`x`, `y`, `z`) in [`PgxpValue`] are valid.
+pub const PGXP_FLAG_VALID_ALL: u32 = PGXP_FLAG_VALID_XY | PGXP_FLAG_VALID_Z;
+
+/// Bitmask indicating the integer GTE `SXY` output was clamped to `[-1024, 1023]` while
+/// [`PgxpConfig::preserve_projection`] retained unclamped floating-point coordinates.
+pub const PGXP_FLAG_CLAMPED: u32 = 1 << 2;
+
+/// PGXP geometry tracking mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PgxpMode {
+    /// Disabled (default): no shadow tables are allocated and no hooks execute.
+    #[default]
+    Off,
+    /// Memory-Only mode: tracks high-precision GTE `RTPS`/`RTPT` vertices across GTE
+    /// `SXY`/`SZ` FIFOs, `SWC2`/`LWC2`, Main RAM / Scratchpad, and DMA2 / GP0 transfers.
+    /// Compatible with both the interpreter and native `ps1-r3000-jit`.
+    Memory,
+    /// Memory + CPU mode: additionally tracks vertex values moved across MIPS CPU
+    /// general-purpose registers (`MFC2`, `MTC2`, `LW`, `SW`, `ADDU`/`OR`/`MOVE`).
+    MemoryCpu,
+}
+
+impl PgxpMode {
+    /// Human-readable setting choice labels matching [`Self::from_choice_index`].
+    pub const CHOICES: [&'static str; 3] = ["Off", "Memory", "Memory + CPU"];
+
+    /// Convert a UI setting index (`0 = Off`, `1 = Memory`, `2 = Memory + CPU`) to [`PgxpMode`].
+    #[must_use]
+    #[inline]
+    pub const fn from_choice_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Memory,
+            2 => Self::MemoryCpu,
+            _ => Self::Off,
+        }
+    }
+
+    /// Returns `true` when PGXP is completely disabled.
+    #[must_use]
+    #[inline]
+    pub const fn is_off(self) -> bool {
+        matches!(self, Self::Off)
+    }
+
+    /// Returns `true` when per-instruction CPU GPR tracking is required (`MemoryCpu`).
+    #[must_use]
+    #[inline]
+    pub const fn needs_cpu_tracking(self) -> bool {
+        matches!(self, Self::MemoryCpu)
+    }
+}
+
+/// Configuration options for [`PgxpState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PgxpConfig {
+    /// Active PGXP tracking mode (`Off`, `Memory`, or `MemoryCpu`).
+    pub mode: PgxpMode,
+    /// Enable perspective-correct UV and Gouraud color interpolation using `1/z`.
+    pub perspective_correct: bool,
+    /// Re-evaluate GTE `NCLIP` with high-precision float screen coordinates so thin
+    /// triangles do not prematurely pop out.
+    pub culling_correction: bool,
+    /// Preserve full floating-point projection coordinates during `RTPS`/`RTPT` before
+    /// PlayStation integer screen clamping (`[-1024, 1023]`).
+    pub preserve_projection: bool,
+    /// Enable fallback vertex cache matching by packed integer `(sx, sy)` coordinates when
+    /// a vertex bypasses direct RAM shadow tracking.
+    pub vertex_cache: bool,
+    /// Enable optional PGXP Z-buffer depth testing to resolve Z-fighting (off by default).
+    pub depth_buffer: bool,
+}
+
+impl Default for PgxpConfig {
+    fn default() -> Self {
+        Self {
+            mode: PgxpMode::Off,
+            perspective_correct: true,
+            culling_correction: true,
+            preserve_projection: true,
+            vertex_cache: true,
+            depth_buffer: false,
+        }
+    }
+}
+
+/// Single high-precision vertex entry stored in PGXP shadow memory, GTE FIFOs, or CPU GPRs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PgxpValue {
+    /// High-precision sub-pixel screen-space X coordinate.
+    pub x: f32,
+    /// High-precision sub-pixel screen-space Y coordinate.
+    pub y: f32,
+    /// High-precision positive view-space Z depth.
+    pub z: f32,
+    /// Validity and source bitmask (`PGXP_FLAG_*`).
+    pub flags: u32,
+    /// Packed 32-bit integer `(sx as u16) | ((sy as u16) << 16)` produced by GTE `RTPS`/`RTPT`.
+    pub raw_xy: u32,
+}
+
+impl PgxpValue {
+    /// Empty / invalid shadow entry.
+    pub const INVALID: Self = Self { x: 0.0, y: 0.0, z: 0.0, flags: 0, raw_xy: 0 };
+
+    /// Returns `true` when this shadow entry carries valid finite `(x, y)` and positive `z`.
+    #[must_use]
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        (self.flags & PGXP_FLAG_VALID_ALL) == PGXP_FLAG_VALID_ALL
+            && self.x.is_finite()
+            && self.y.is_finite()
+            && self.z.is_finite()
+            && self.z > 0.0
+    }
+
+    /// Validate this shadow entry against a 32-bit GP0 vertex `word` within `tolerance` pixels.
+    ///
+    /// Rejects stale, overwritten, non-positive-Z, or out-of-tolerance entries so 2D sprites
+    /// and HUD overlays cleanly fall back to exact PlayStation integer coordinates.
+    #[must_use]
+    #[inline]
+    pub fn validate(&self, word: u32, tolerance: f32) -> Option<PgxpVert> {
+        if !self.is_valid() || self.raw_xy != word {
+            return None;
+        }
+        if (self.flags & PGXP_FLAG_CLAMPED) == 0 {
+            let sx = f32::from(word as i16);
+            let sy = f32::from((word >> 16) as i16);
+            if (self.x - sx).abs() > tolerance || (self.y - sy).abs() > tolerance {
+                return None;
+            }
+        }
+        Some(PgxpVert { x: self.x, y: self.y, z: self.z, valid: true })
+    }
+}
+
+#[inline(always)]
+const fn pack_sxy_pair(xy: [i16; 2]) -> u32 {
+    (xy[0] as u16 as u32) | ((xy[1] as u16 as u32) << 16)
+}
+
+#[inline(always)]
+const fn cache_slot(raw_xy: u32) -> usize {
+    // Knuth multiplicative hash mapped to VERTEX_CACHE_SIZE power-of-two slots.
+    ((raw_xy.wrapping_mul(0x9E37_79B1)) >> 20) as usize & (VERTEX_CACHE_SIZE - 1)
+}
+
+/// Complete PGXP runtime state implementing [`GtePrecisionHook`] and [`PgxpBusHook`].
+///
+/// Shadow buffers (`ram_shadow`, `scratchpad_shadow`, `vertex_cache`) are allocated lazily
+/// only when [`PgxpConfig::mode`] is not [`PgxpMode::Off`], and freed immediately when set
+/// back to [`PgxpMode::Off`].
+#[derive(Clone, Debug)]
+pub struct PgxpState {
+    config: PgxpConfig,
+    ram_words: usize,
+    ram_shadow: Vec<PgxpValue>,
+    scratchpad_shadow: Vec<PgxpValue>,
+    sxy_shadow: [PgxpValue; 3],
+    sz_shadow: [f32; 4],
+    gpr_shadow: [PgxpValue; 32],
+    pending_gpr_load: (u8, PgxpValue),
+    vertex_cache: Vec<PgxpValue>,
+    direct_gp0_pending: Option<PgxpValue>,
+    tolerance: f32,
+}
+
+impl Default for PgxpState {
+    fn default() -> Self {
+        Self::off()
+    }
+}
+
+impl PgxpState {
+    /// Create a disabled (`PgxpMode::Off`) PGXP instance with zero heap allocation.
+    #[must_use]
+    pub fn off() -> Self {
+        Self::new(PgxpConfig::default())
+    }
+
+    /// Create a PGXP instance with the given [`PgxpConfig`].
+    ///
+    /// Allocates shadow memory immediately if `config.mode != PgxpMode::Off`; allocates
+    /// nothing when `config.mode == PgxpMode::Off`.
+    #[must_use]
+    pub fn new(config: PgxpConfig) -> Self {
+        let mut state = Self {
+            config: PgxpConfig { mode: PgxpMode::Off, ..config },
+            ram_words: DEFAULT_RAM_WORDS,
+            ram_shadow: Vec::new(),
+            scratchpad_shadow: Vec::new(),
+            sxy_shadow: [PgxpValue::INVALID; 3],
+            sz_shadow: [0.0; 4],
+            gpr_shadow: [PgxpValue::INVALID; 32],
+            pending_gpr_load: (0, PgxpValue::INVALID),
+            vertex_cache: Vec::new(),
+            direct_gp0_pending: None,
+            tolerance: DEFAULT_TOLERANCE,
+        };
+        state.set_config(config);
+        state
+    }
+
+    /// Return the active [`PgxpConfig`].
+    #[must_use]
+    #[inline]
+    pub const fn config(&self) -> PgxpConfig {
+        self.config
+    }
+
+    /// Update configuration, lazily allocating shadow tables when enabled and freeing them
+    /// completely when set back to [`PgxpMode::Off`].
+    pub fn set_config(&mut self, config: PgxpConfig) {
+        self.config = config;
+        if config.mode.is_off() {
+            self.ram_shadow = Vec::new();
+            self.scratchpad_shadow = Vec::new();
+            self.vertex_cache = Vec::new();
+            self.clear_registers();
+            return;
+        }
+        if self.ram_shadow.len() != self.ram_words {
+            self.ram_shadow = vec![PgxpValue::INVALID; self.ram_words];
+        }
+        if self.scratchpad_shadow.len() != SCRATCHPAD_WORDS {
+            self.scratchpad_shadow = vec![PgxpValue::INVALID; SCRATCHPAD_WORDS];
+        }
+        if config.vertex_cache {
+            if self.vertex_cache.len() != VERTEX_CACHE_SIZE {
+                self.vertex_cache = vec![PgxpValue::INVALID; VERTEX_CACHE_SIZE];
+            }
+        } else {
+            self.vertex_cache = Vec::new();
+        }
+        if !config.mode.needs_cpu_tracking() {
+            self.gpr_shadow.fill(PgxpValue::INVALID);
+            self.pending_gpr_load = (0, PgxpValue::INVALID);
+        }
+    }
+
+    /// Resize Main RAM shadow coverage (for example, 2 MiB standard or 8 MiB devkit RAM).
+    ///
+    /// Does not allocate if PGXP is currently [`PgxpMode::Off`]; remembers the target size
+    /// for the next time PGXP is enabled.
+    pub fn set_ram_bytes(&mut self, bytes: usize) {
+        let words = (bytes / 4).clamp(DEFAULT_RAM_WORDS, MAX_RAM_WORDS).next_power_of_two();
+        let words = words.min(MAX_RAM_WORDS);
+        self.ram_words = words;
+        if !self.config.mode.is_off() && self.ram_shadow.len() != words {
+            self.ram_shadow.resize(words, PgxpValue::INVALID);
+        }
+    }
+
+    /// Returns `true` when PGXP shadow tables are currently allocated.
+    #[must_use]
+    #[inline]
+    pub fn is_allocated(&self) -> bool {
+        !self.ram_shadow.is_empty()
+    }
+
+    /// Total heap bytes currently held by PGXP shadow tables and vertex cache.
+    #[must_use]
+    pub fn allocated_bytes(&self) -> usize {
+        (self.ram_shadow.capacity()
+            + self.scratchpad_shadow.capacity()
+            + self.vertex_cache.capacity())
+            * core::mem::size_of::<PgxpValue>()
+    }
+
+    /// Set the coordinate validation tolerance in 1x PlayStation pixels.
+    pub fn set_tolerance(&mut self, tolerance: f32) {
+        self.tolerance = tolerance.max(0.0);
+    }
+
+    /// Clear all GTE, CPU GPR, and direct-GP0 shadow registers.
+    fn clear_registers(&mut self) {
+        self.sxy_shadow.fill(PgxpValue::INVALID);
+        self.sz_shadow.fill(0.0);
+        self.gpr_shadow.fill(PgxpValue::INVALID);
+        self.pending_gpr_load = (0, PgxpValue::INVALID);
+        self.direct_gp0_pending = None;
+    }
+
+    /// Clear the fallback vertex cache without deallocating it.
+    pub fn clear_vertex_cache(&mut self) {
+        self.vertex_cache.fill(PgxpValue::INVALID);
+    }
+
+    /// Read a shadow entry from Main RAM or Scratchpad by physical address.
+    #[inline]
+    fn read_mem_shadow(&self, phys_addr: u32) -> PgxpValue {
+        if phys_addr < 0x0080_0000 {
+            if !self.ram_shadow.is_empty() {
+                let mask = self.ram_shadow.len() - 1;
+                let word_idx = ((phys_addr >> 2) as usize) & mask;
+                return self.ram_shadow[word_idx];
+            }
+        } else if (0x1F80_0000..0x1F80_0400).contains(&phys_addr)
+            && !self.scratchpad_shadow.is_empty()
+        {
+            let word_idx = ((phys_addr & 0x3FC) >> 2) as usize;
+            return self.scratchpad_shadow[word_idx];
+        }
+        PgxpValue::INVALID
+    }
+
+    /// Write a shadow entry to Main RAM or Scratchpad by physical address.
+    #[inline]
+    fn write_mem_shadow(&mut self, phys_addr: u32, val: PgxpValue) {
+        if phys_addr < 0x0080_0000 {
+            if !self.ram_shadow.is_empty() {
+                let mask = self.ram_shadow.len() - 1;
+                let word_idx = ((phys_addr >> 2) as usize) & mask;
+                self.ram_shadow[word_idx] = val;
+            }
+        } else if (0x1F80_0000..0x1F80_0400).contains(&phys_addr)
+            && !self.scratchpad_shadow.is_empty()
+        {
+            let word_idx = ((phys_addr & 0x3FC) >> 2) as usize;
+            self.scratchpad_shadow[word_idx] = val;
+        }
+    }
+
+    /// Read the shadow [`PgxpValue`] associated with GTE data register `reg` (`12..=15`).
+    #[inline]
+    fn read_gte_shadow(&self, reg: u8) -> PgxpValue {
+        match reg & 31 {
+            12 => self.sxy_shadow[0],
+            13 => self.sxy_shadow[1],
+            14 | 15 => self.sxy_shadow[2],
+            _ => PgxpValue::INVALID,
+        }
+    }
+
+    /// Write a shadow [`PgxpValue`] to GTE data register `reg` (handling `SXYP` push on `15`).
+    #[inline]
+    fn write_gte_shadow(&mut self, reg: u8, val: PgxpValue, raw_value: u32) {
+        match reg & 31 {
+            12 => self.sxy_shadow[0] = val,
+            13 => self.sxy_shadow[1] = val,
+            14 => self.sxy_shadow[2] = val,
+            15 => {
+                self.sxy_shadow[0] = self.sxy_shadow[1];
+                self.sxy_shadow[1] = self.sxy_shadow[2];
+                self.sxy_shadow[2] = val;
+            }
+            16 => self.sz_shadow[0] = f32::from(raw_value as u16),
+            17 => self.sz_shadow[1] = f32::from(raw_value as u16),
+            18 => self.sz_shadow[2] = f32::from(raw_value as u16),
+            19 => self.sz_shadow[3] = f32::from(raw_value as u16),
+            _ => {}
+        }
+    }
+
+    /// Look up a validated [`PgxpVert`] in the fallback vertex cache by packed integer `word`.
+    #[must_use]
+    #[inline]
+    pub fn lookup_vertex_cache(&self, word: u32) -> Option<PgxpVert> {
+        if !self.config.vertex_cache || self.vertex_cache.is_empty() {
+            return None;
+        }
+        self.vertex_cache[cache_slot(word)].validate(word, self.tolerance)
+    }
+
+    /// Look up a validated [`PgxpVert`] from Main RAM / Scratchpad shadow memory (falling back
+    /// to the vertex cache when enabled).
+    #[must_use]
+    #[inline]
+    pub fn lookup_ram(&self, phys_addr: u32, word: u32) -> Option<PgxpVert> {
+        if self.config.mode.is_off() {
+            return None;
+        }
+        if let Some(v) = self.read_mem_shadow(phys_addr).validate(word, self.tolerance) {
+            return Some(v);
+        }
+        self.lookup_vertex_cache(word)
+    }
+
+    /// Commit any pending MIPS load-delay shadow to `pending_reg` unless skipped.
+    #[inline]
+    fn commit_pending_unless(&mut self, pending_reg: u8, skip_reg: u8) {
+        let (preg, pval) = self.pending_gpr_load;
+        self.pending_gpr_load = (0, PgxpValue::INVALID);
+        if pending_reg != 0 && preg == pending_reg && preg != skip_reg {
+            self.gpr_shadow[(preg & 31) as usize] = pval;
+        }
+        self.gpr_shadow[0] = PgxpValue::INVALID;
+    }
+}
+
+impl GtePrecisionHook for PgxpState {
+    fn on_rtps_vertex(&mut self, v: GtePreciseVertex) {
+        if self.config.mode.is_off() {
+            return;
+        }
+        let sxy_clamped = (v.gte_flag & ((1 << 14) | (1 << 13))) != 0;
+        let (x, y, clamped_flag) = if self.config.preserve_projection {
+            (v.x, v.y, if sxy_clamped { PGXP_FLAG_CLAMPED } else { 0 })
+        } else {
+            (v.x.clamp(-1024.0, 1023.0), v.y.clamp(-1024.0, 1023.0), 0)
+        };
+
+        let mut flags = clamped_flag;
+        if x.is_finite() && y.is_finite() {
+            flags |= PGXP_FLAG_VALID_XY;
+        }
+        if v.z.is_finite() && v.z > 0.0 {
+            flags |= PGXP_FLAG_VALID_Z;
+        }
+
+        let entry = PgxpValue { x, y, z: v.z, flags, raw_xy: v.raw_sxy };
+        self.sxy_shadow[0] = self.sxy_shadow[1];
+        self.sxy_shadow[1] = self.sxy_shadow[2];
+        self.sxy_shadow[2] = entry;
+
+        self.sz_shadow[0] = self.sz_shadow[1];
+        self.sz_shadow[1] = self.sz_shadow[2];
+        self.sz_shadow[2] = self.sz_shadow[3];
+        self.sz_shadow[3] = v.z;
+
+        if self.config.vertex_cache && !self.vertex_cache.is_empty() && entry.is_valid() {
+            self.vertex_cache[cache_slot(v.raw_sxy)] = entry;
+        }
+    }
+
+    fn on_nclip(&mut self, sxy: [[i16; 2]; 3]) -> Option<i64> {
+        if self.config.mode.is_off() || !self.config.culling_correction {
+            return None;
+        }
+        let v0 = self.sxy_shadow[0].validate(pack_sxy_pair(sxy[0]), self.tolerance)?;
+        let v1 = self.sxy_shadow[1].validate(pack_sxy_pair(sxy[1]), self.tolerance)?;
+        let v2 = self.sxy_shadow[2].validate(pack_sxy_pair(sxy[2]), self.tolerance)?;
+
+        let x0 = f64::from(v0.x);
+        let y0 = f64::from(v0.y);
+        let x1 = f64::from(v1.x);
+        let y1 = f64::from(v1.y);
+        let x2 = f64::from(v2.x);
+        let y2 = f64::from(v2.y);
+
+        let area = x0 * (y1 - y2) + x1 * (y2 - y0) + x2 * (y0 - y1);
+        if !area.is_finite() {
+            return None;
+        }
+        if area > 0.0 {
+            Some((area.round() as i64).max(1))
+        } else if area < 0.0 {
+            Some((area.round() as i64).min(-1))
+        } else {
+            Some(0)
+        }
+    }
+}
+
+impl PgxpBusHook for PgxpState {
+    #[inline]
+    fn needs_cpu_tracking(&self) -> bool {
+        self.config.mode.needs_cpu_tracking()
+    }
+
+    fn reset(&mut self) {
+        self.ram_shadow.fill(PgxpValue::INVALID);
+        self.scratchpad_shadow.fill(PgxpValue::INVALID);
+        self.vertex_cache.fill(PgxpValue::INVALID);
+        self.clear_registers();
+    }
+
+    fn on_frame_end(&mut self) {
+        if !self.vertex_cache.is_empty() {
+            self.vertex_cache.fill(PgxpValue::INVALID);
+        }
+    }
+
+    #[inline]
+    fn invalidate_ram_word(&mut self, ram_offset: usize) {
+        if !self.ram_shadow.is_empty() {
+            let mask = self.ram_shadow.len() - 1;
+            self.ram_shadow[(ram_offset >> 2) & mask] = PgxpValue::INVALID;
+        }
+    }
+
+    fn invalidate_ram_range(&mut self, start: usize, len: usize) {
+        if self.ram_shadow.is_empty() || len == 0 {
+            return;
+        }
+        let words = self.ram_shadow.len();
+        let mask = words - 1;
+        if len >= words * 4 {
+            self.ram_shadow.fill(PgxpValue::INVALID);
+            return;
+        }
+        let first = (start >> 2) & mask;
+        let last = ((start + len - 1) >> 2) & mask;
+        if first <= last {
+            self.ram_shadow[first..=last].fill(PgxpValue::INVALID);
+        } else {
+            self.ram_shadow[first..words].fill(PgxpValue::INVALID);
+            self.ram_shadow[..=last].fill(PgxpValue::INVALID);
+        }
+    }
+
+    #[inline]
+    fn invalidate_scratchpad_word(&mut self, sp_offset: usize) {
+        if !self.scratchpad_shadow.is_empty() {
+            self.scratchpad_shadow[(sp_offset >> 2) & (SCRATCHPAD_WORDS - 1)] = PgxpValue::INVALID;
+        }
+    }
+
+    #[inline]
+    fn on_mtc2(&mut self, gte_reg: u8, value: u32) {
+        if self.config.mode.is_off() {
+            return;
+        }
+        self.write_gte_shadow(gte_reg, PgxpValue::INVALID, value);
+    }
+
+    #[inline]
+    fn on_swc2(&mut self, gte_reg: u8, phys_addr: u32, value: u32) {
+        if self.config.mode.is_off() {
+            return;
+        }
+        let src = self.read_gte_shadow(gte_reg);
+        let entry = if src.is_valid() && src.raw_xy == value { src } else { PgxpValue::INVALID };
+        if phys_addr == 0x1F80_1810 {
+            self.direct_gp0_pending = if entry.is_valid() { Some(entry) } else { None };
+        } else {
+            self.write_mem_shadow(phys_addr, entry);
+        }
+    }
+
+    #[inline]
+    fn on_lwc2(&mut self, gte_reg: u8, phys_addr: u32, value: u32) {
+        if self.config.mode.is_off() {
+            return;
+        }
+        let mem = self.read_mem_shadow(phys_addr);
+        let entry = if mem.is_valid() && mem.raw_xy == value { mem } else { PgxpValue::INVALID };
+        self.write_gte_shadow(gte_reg, entry, value);
+    }
+
+    #[inline]
+    fn lookup_dma_vertex(&self, ram_offset: usize, word: u32) -> Option<PgxpVert> {
+        if self.config.mode.is_off() {
+            return None;
+        }
+        if !self.ram_shadow.is_empty() {
+            let mask = self.ram_shadow.len() - 1;
+            if let Some(v) =
+                self.ram_shadow[(ram_offset >> 2) & mask].validate(word, self.tolerance)
+            {
+                return Some(v);
+            }
+        }
+        self.lookup_vertex_cache(word)
+    }
+
+    #[inline]
+    fn lookup_direct_gp0(&mut self, word: u32) -> Option<PgxpVert> {
+        if self.config.mode.is_off() {
+            return None;
+        }
+        if let Some(pending) = self.direct_gp0_pending.take()
+            && let Some(v) = pending.validate(word, self.tolerance)
+        {
+            return Some(v);
+        }
+        self.lookup_vertex_cache(word)
+    }
+
+    #[inline]
+    fn on_cpu_commit_load_delay(&mut self, pending_reg: u8) {
+        self.commit_pending_unless(pending_reg, 0);
+    }
+
+    #[inline]
+    fn on_cpu_gpr_move(&mut self, dst: u8, src: u8, val: u32, pending_reg: u8) {
+        let src_val = self.gpr_shadow[(src & 31) as usize];
+        self.commit_pending_unless(pending_reg, dst);
+        if dst != 0 {
+            self.gpr_shadow[(dst & 31) as usize] = if src_val.is_valid() && src_val.raw_xy == val {
+                src_val
+            } else {
+                PgxpValue::INVALID
+            };
+        }
+    }
+
+    #[inline]
+    fn on_cpu_gpr_invalidate(&mut self, dst: u8, pending_reg: u8) {
+        self.commit_pending_unless(pending_reg, dst);
+        if dst != 0 {
+            self.gpr_shadow[(dst & 31) as usize] = PgxpValue::INVALID;
+        }
+    }
+
+    #[inline]
+    fn on_cpu_mfc2(&mut self, dst: u8, gte_reg: u8, val: u32, pending_reg: u8) {
+        let src = self.read_gte_shadow(gte_reg);
+        self.commit_pending_unless(pending_reg, dst);
+        if dst != 0 {
+            let entry = if src.is_valid() && src.raw_xy == val { src } else { PgxpValue::INVALID };
+            self.pending_gpr_load = (dst, entry);
+        }
+    }
+
+    #[inline]
+    fn on_cpu_mtc2(&mut self, src: u8, gte_reg: u8, val: u32) {
+        let gpr = self.gpr_shadow[(src & 31) as usize];
+        let entry = if gpr.is_valid() && gpr.raw_xy == val { gpr } else { PgxpValue::INVALID };
+        self.write_gte_shadow(gte_reg, entry, val);
+    }
+
+    #[inline]
+    fn on_cpu_lw(&mut self, dst: u8, phys_addr: u32, val: u32, pending_reg: u8) {
+        let mem = self.read_mem_shadow(phys_addr);
+        self.commit_pending_unless(pending_reg, dst);
+        if dst != 0 {
+            let entry = if mem.is_valid() && mem.raw_xy == val { mem } else { PgxpValue::INVALID };
+            self.pending_gpr_load = (dst, entry);
+        }
+    }
+
+    #[inline]
+    fn on_cpu_load_invalidate(&mut self, dst: u8, pending_reg: u8) {
+        self.commit_pending_unless(pending_reg, dst);
+        if dst != 0 {
+            self.pending_gpr_load = (dst, PgxpValue::INVALID);
+        }
+    }
+
+    #[inline]
+    fn on_cpu_sw(&mut self, src: u8, phys_addr: u32, val: u32) {
+        let gpr = self.gpr_shadow[(src & 31) as usize];
+        let entry = if gpr.is_valid() && gpr.raw_xy == val { gpr } else { PgxpValue::INVALID };
+        if phys_addr == 0x1F80_1810 {
+            self.direct_gp0_pending = if entry.is_valid() { Some(entry) } else { None };
+        } else {
+            self.write_mem_shadow(phys_addr, entry);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::any::Any;
+    use std::sync::{Arc, Mutex};
+
+    use ps1_gpu::{DisplayInfo, GpuBackend, GpuDrawCmd, RenderConfig, VRAM_HALFWORD_COUNT};
+    use ps1_gte::Gte;
+    use ps1emu_core::System;
+
+    use super::*;
+
+    type RecordedTriangle = (Option<[PgxpVert; 3]>, [(i32, i32); 3]);
+
+    /// Test backend that records every `GpuDrawCmd::Triangle` pushed by `Gpu`.
+    struct RecordingBackend {
+        triangles: Arc<Mutex<Vec<RecordedTriangle>>>,
+        config: RenderConfig,
+    }
+
+    impl GpuBackend for RecordingBackend {
+        fn push_cmd(&mut self, cmd: GpuDrawCmd) {
+            if let GpuDrawCmd::Triangle { v, pgxp, .. } = cmd {
+                self.triangles
+                    .lock()
+                    .unwrap()
+                    .push((pgxp, [(v[0].x, v[0].y), (v[1].x, v[1].y), (v[2].x, v[2].y)]));
+            }
+        }
+
+        fn upload_rect_bytes(
+            &mut self,
+            _dst_x: u16,
+            _dst_y: u16,
+            _w: u16,
+            _h: u16,
+            _set_mask_bit: bool,
+            _check_mask_bit: bool,
+            _bytes: &[u8],
+        ) {
+        }
+
+        fn upload_full_vram(&mut self, _vram: &[u16; VRAM_HALFWORD_COUNT]) {}
+
+        fn sync_vram_to_cpu(&mut self, _vram: &mut [u16; VRAM_HALFWORD_COUNT]) {}
+
+        fn set_config(&mut self, config: RenderConfig) {
+            self.config = config;
+        }
+
+        fn config(&self) -> RenderConfig {
+            self.config
+        }
+
+        fn read_display_rgba_into(&mut self, info: DisplayInfo, _out: &mut [u8]) -> (usize, usize) {
+            (info.width, info.height)
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    // Minimal MIPS R3000A instruction encoders for self-contained end-to-end tests.
+    const fn insn_lui(rt: u32, imm: u16) -> u32 {
+        (0x0F << 26) | (rt << 16) | (imm as u32)
+    }
+    const fn insn_ori(rt: u32, rs: u32, imm: u16) -> u32 {
+        (0x0D << 26) | (rs << 21) | (rt << 16) | (imm as u32)
+    }
+    const fn insn_addiu(rt: u32, rs: u32, imm: i16) -> u32 {
+        (0x09 << 26) | (rs << 21) | (rt << 16) | ((imm as u16) as u32)
+    }
+    const fn insn_addu(rd: u32, rs: u32, rt: u32) -> u32 {
+        (rs << 21) | (rt << 16) | (rd << 11) | 0x21
+    }
+    const fn insn_or(rd: u32, rs: u32, rt: u32) -> u32 {
+        (rs << 21) | (rt << 16) | (rd << 11) | 0x25
+    }
+    const fn insn_lw(rt: u32, rs: u32, off: i16) -> u32 {
+        (0x23 << 26) | (rs << 21) | (rt << 16) | ((off as u16) as u32)
+    }
+    const fn insn_sw(rt: u32, rs: u32, off: i16) -> u32 {
+        (0x2B << 26) | (rs << 21) | (rt << 16) | ((off as u16) as u32)
+    }
+    const fn insn_mfc2(rt: u32, rd: u32) -> u32 {
+        (0x12 << 26) | (rt << 16) | (rd << 11)
+    }
+    const fn insn_swc2(rt: u32, rs: u32, off: i16) -> u32 {
+        (0x3A << 26) | (rs << 21) | (rt << 16) | ((off as u16) as u32)
+    }
+    const fn insn_rtpt() -> u32 {
+        0x4A28_0030 // RTPT sf=1, lm=0
+    }
+    const fn insn_beq_self() -> u32 {
+        0x1000_FFFF // beq $0, $0, -1
+    }
+
+    fn write_code(sys: &mut System, base: u32, words: &[u32]) {
+        let ram = sys.ram_mut();
+        let off = (base & 0x001F_FFFF) as usize;
+        for (i, &w) in words.iter().enumerate() {
+            ram[off + i * 4..off + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    /// Configure GTE with identity rotation, `H = 256`, `OFX = 160.25`, `OFY = 120.75`,
+    /// and three vertices at `z = 256.5`, `300.25`, `400.0` so every vertex produces
+    /// distinct sub-pixel `(fx, fy, fz)` coordinates.
+    fn setup_subpixel_gte(gte: &mut Gte) -> [(f32, f32, f32); 3] {
+        // Identity rotation (4096 = 1.0 in 1.3.12)
+        gte.write_ctrl(0, 0x0000_1000); // RT11=4096, RT12=0
+        gte.write_ctrl(1, 0x0000_0000); // RT13=0, RT21=0
+        gte.write_ctrl(2, 0x0000_1000); // RT22=4096, RT23=0
+        gte.write_ctrl(3, 0x0000_0000); // RT31=0, RT32=0
+        gte.write_ctrl(4, 0x0000_1000); // RT33=4096
+        // Translation (0, 0, 256)
+        gte.write_ctrl(5, 0);
+        gte.write_ctrl(6, 0);
+        gte.write_ctrl(7, 256);
+        // OFX = 160.25 (160 << 16 | 0x4000), OFY = 120.75 (120 << 16 | 0xC000), H = 256
+        let ofx: i32 = (160 << 16) | 0x4000;
+        let ofy: i32 = (120 << 16) | 0xC000;
+        gte.write_ctrl(24, ofx as u32);
+        gte.write_ctrl(25, ofy as u32);
+        gte.write_ctrl(26, 256);
+
+        // V0 = (-40, -30, 0)   -> z = 256,   fx = 120.25,          fy = 90.75
+        // V1 = ( 50, -20, 44)  -> z = 300,   fx = 50*(256/300)+160.25 = 202.91667, fy = -20*(256/300)+120.75 = 103.68333
+        // V2 = ( 10,  60, 144) -> z = 400,   fx = 10*(256/400)+160.25 = 166.65,    fy =  60*(256/400)+120.75 = 159.15
+        gte.write_data(0, ((-40i16 as u16) as u32) | (((-30i16 as u16) as u32) << 16));
+        gte.write_data(1, 0);
+        gte.write_data(2, ((50i16 as u16) as u32) | (((-20i16 as u16) as u32) << 16));
+        gte.write_data(3, 44);
+        gte.write_data(4, ((10i16 as u16) as u32) | (((60i16 as u16) as u32) << 16));
+        gte.write_data(5, 144);
+
+        [
+            (-40.0 + 160.25, -30.0 + 120.75, 256.0),
+            (50.0 * (256.0 / 300.0) + 160.25, -20.0 * (256.0 / 300.0) + 120.75, 300.0),
+            (10.0 * (256.0 / 400.0) + 160.25, 60.0 * (256.0 / 400.0) + 120.75, 400.0),
+        ]
+    }
+
+    #[test]
+    fn pgxp_off_allocates_zero_shadow_memory_and_frees_on_disable() {
+        let mut pgxp = PgxpState::off();
+        assert!(!pgxp.is_allocated());
+        assert_eq!(pgxp.allocated_bytes(), 0);
+
+        // Enable Memory mode -> allocates RAM + scratchpad + vertex cache.
+        pgxp.set_config(PgxpConfig { mode: PgxpMode::Memory, ..PgxpConfig::default() });
+        assert!(pgxp.is_allocated());
+        assert!(pgxp.allocated_bytes() > 0);
+
+        // Resize to 8 MiB RAM works cleanly.
+        pgxp.set_ram_bytes(8 * 1024 * 1024);
+        assert_eq!(pgxp.ram_shadow.len(), MAX_RAM_WORDS);
+
+        // Turn back off -> frees all heap allocations.
+        pgxp.set_config(PgxpConfig { mode: PgxpMode::Off, ..PgxpConfig::default() });
+        assert!(!pgxp.is_allocated());
+        assert_eq!(pgxp.allocated_bytes(), 0);
+    }
+
+    #[test]
+    fn pgxp_memory_mode_tracks_rtpt_through_swc2_ram_and_dma2_to_gpu() {
+        let mut sys = System::default();
+        sys.cpu.cop0.sr |= 1 << 30; // Enable COP2 (CU2)
+        sys.cpu.icache.control = 1 << 11; // Enable I-cache
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        sys.set_gpu_backend(Some(Box::new(RecordingBackend {
+            triangles: Arc::clone(&recorded),
+            config: RenderConfig::default(),
+        })));
+        sys.set_pgxp(Some(Box::new(PgxpState::new(PgxpConfig {
+            mode: PgxpMode::Memory,
+            vertex_cache: false, // force direct RAM shadow tracking only!
+            ..PgxpConfig::default()
+        }))));
+
+        // Set GPU drawing offset (+10, +20) to verify PGXP applies draw_offset too.
+        sys.bus.gpu.write_gp0(0xE300_0000);
+        sys.bus.gpu.write_gp0(0xE400_0000 | (239 << 10) | 319);
+        sys.bus.gpu.write_gp0(0xE500_0000 | (20 << 11) | 10);
+
+        let expected = setup_subpixel_gte(&mut sys.bus.gte);
+
+        // Program at 0x8001_0000 builds a linked-list GP0 flat-triangle packet at 0x8002_0000:
+        //   [0x20000] = 0x04FF_FFFF (4 words, end of OT)
+        //   [0x20004] = 0x2000_00FF (GP0 flat shaded triangle, red)
+        //   [0x20008] = SXY0 (via SWC2 $12)
+        //   [0x2000C] = SXY1 (via SWC2 $13)
+        //   [0x20010] = SXY2 (via SWC2 $14)
+        // Then triggers DMA2 linked-list transfer to GP0!
+        let prog = [
+            insn_rtpt(),
+            insn_lui(4, 0x8002),      // $a0 = 0x8002_0000 (packet base)
+            insn_lui(8, 0x04FF),      // $t0 = 0x04FF_0000
+            insn_ori(8, 8, 0xFFFF),   // $t0 = 0x04FF_FFFF (4 words + end marker)
+            insn_sw(8, 4, 0),         // [pkt+0] = header
+            insn_lui(9, 0x2000),      // $t1 = 0x2000_0000
+            insn_ori(9, 9, 0x00FF),   // $t1 = 0x2000_00FF (GP0 flat triangle)
+            insn_sw(9, 4, 4),         // [pkt+4] = cmd
+            insn_swc2(12, 4, 8),      // [pkt+8]  = SXY0
+            insn_swc2(13, 4, 12),     // [pkt+12] = SXY1
+            insn_swc2(14, 4, 16),     // [pkt+16] = SXY2
+            insn_lui(10, 0x1F80),     // $t2 = 0x1F80_0000 (I/O base)
+            insn_lui(11, 0x0000),     // DPCR = enable DMA2 (bit 11 = 0x0800)
+            insn_ori(11, 11, 0x0800), //
+            insn_sw(11, 10, 0x10F0),  // DPCR
+            insn_lui(12, 0x0002),     // D2_MADR = 0x0002_0000
+            insn_sw(12, 10, 0x10A0),  //
+            insn_sw(0, 10, 0x10A4),   // D2_BCR = 0
+            insn_lui(13, 0x0100),     // D2_CHCR = 0x0100_0401 (linked-list start)
+            insn_ori(13, 13, 0x0401), //
+            insn_sw(13, 10, 0x10A8),  // trigger DMA2!
+            insn_beq_self(),          // halt
+            0,                        // nop
+        ];
+        write_code(&mut sys, 0x8001_0000, &prog);
+        sys.cpu.set_pc(0x8001_0000);
+        sys.run_cycles(200);
+
+        let tris = recorded.lock().unwrap();
+        assert_eq!(tris.len(), 1, "expected 1 triangle dispatched via DMA2");
+        let pgxp_verts = tris[0].0.expect("expected valid PGXP vertices on triangle");
+        for (i, &(ex, ey, ez)) in expected.iter().enumerate() {
+            assert!(pgxp_verts[i].valid);
+            assert!(
+                (pgxp_verts[i].x - (ex + 10.0)).abs() < 1e-3,
+                "v{i}.x mismatch: got {}, expected {}",
+                pgxp_verts[i].x,
+                ex + 10.0
+            );
+            assert!(
+                (pgxp_verts[i].y - (ey + 20.0)).abs() < 1e-3,
+                "v{i}.y mismatch: got {}, expected {}",
+                pgxp_verts[i].y,
+                ey + 20.0
+            );
+            assert!(
+                (pgxp_verts[i].z - ez).abs() < 1e-3,
+                "v{i}.z mismatch: got {}, expected {ez}",
+                pgxp_verts[i].z
+            );
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", unix))]
+    #[test]
+    fn pgxp_memory_mode_works_with_r3000_jit() {
+        let mut sys = System::default();
+        sys.cpu.cop0.sr |= 1 << 30;
+        sys.cpu.icache.control = 1 << 11;
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        sys.set_gpu_backend(Some(Box::new(RecordingBackend {
+            triangles: Arc::clone(&recorded),
+            config: RenderConfig::default(),
+        })));
+        let jit = ps1_r3000_jit::R3000Jit::new().expect("allocate JIT");
+        sys.set_cpu_runner(Some(Box::new(jit)));
+        sys.set_pgxp(Some(Box::new(PgxpState::new(PgxpConfig {
+            mode: PgxpMode::Memory,
+            vertex_cache: false,
+            ..PgxpConfig::default()
+        }))));
+
+        sys.bus.gpu.write_gp0(0xE300_0000);
+        sys.bus.gpu.write_gp0(0xE400_0000 | (239 << 10) | 319);
+        sys.bus.gpu.write_gp0(0xE500_0000);
+        let expected = setup_subpixel_gte(&mut sys.bus.gte);
+
+        let prog = [
+            insn_rtpt(),
+            insn_lui(4, 0x8002),
+            insn_lui(8, 0x04FF),
+            insn_ori(8, 8, 0xFFFF),
+            insn_sw(8, 4, 0),
+            insn_lui(9, 0x2000),
+            insn_ori(9, 9, 0x00FF),
+            insn_sw(9, 4, 4),
+            insn_swc2(12, 4, 8),
+            insn_swc2(13, 4, 12),
+            insn_swc2(14, 4, 16),
+            insn_lui(10, 0x1F80),
+            insn_ori(11, 0, 0x0800),
+            insn_sw(11, 10, 0x10F0),
+            insn_lui(12, 0x0002),
+            insn_sw(12, 10, 0x10A0),
+            insn_sw(0, 10, 0x10A4),
+            insn_lui(13, 0x0100),
+            insn_ori(13, 13, 0x0401),
+            insn_sw(13, 10, 0x10A8),
+            insn_beq_self(),
+            0,
+        ];
+        write_code(&mut sys, 0x8001_0000, &prog);
+        sys.cpu.set_pc(0x8001_0000);
+        sys.run_cycles(200);
+
+        let tris = recorded.lock().unwrap();
+        assert_eq!(tris.len(), 1);
+        let pgxp_verts = tris[0].0.expect("JIT + PGXP Memory must deliver float vertices");
+        for (i, &(ex, ey, ez)) in expected.iter().enumerate() {
+            assert!((pgxp_verts[i].x - ex).abs() < 1e-3);
+            assert!((pgxp_verts[i].y - ey).abs() < 1e-3);
+            assert!((pgxp_verts[i].z - ez).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn pgxp_stale_ram_overwrite_invalidates_shadow_and_falls_back_to_integer() {
+        let mut sys = System::default();
+        sys.cpu.cop0.sr |= 1 << 30;
+        sys.cpu.icache.control = 1 << 11;
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        sys.set_gpu_backend(Some(Box::new(RecordingBackend {
+            triangles: Arc::clone(&recorded),
+            config: RenderConfig::default(),
+        })));
+        sys.set_pgxp(Some(Box::new(PgxpState::new(PgxpConfig {
+            mode: PgxpMode::Memory,
+            vertex_cache: false,
+            ..PgxpConfig::default()
+        }))));
+
+        sys.bus.gpu.write_gp0(0xE300_0000);
+        sys.bus.gpu.write_gp0(0xE400_0000 | (239 << 10) | 319);
+        sys.bus.gpu.write_gp0(0xE500_0000);
+        let _ = setup_subpixel_gte(&mut sys.bus.gte);
+
+        // Store SXY0..2 via SWC2, then overwrite vertex 1 with a 2D CPU SW before DMA2!
+        let prog = [
+            insn_rtpt(),
+            insn_lui(4, 0x8002),
+            insn_lui(8, 0x04FF),
+            insn_ori(8, 8, 0xFFFF),
+            insn_sw(8, 4, 0),
+            insn_lui(9, 0x2000),
+            insn_ori(9, 9, 0x00FF),
+            insn_sw(9, 4, 4),
+            insn_swc2(12, 4, 8),
+            insn_swc2(13, 4, 12),
+            insn_swc2(14, 4, 16),
+            // Overwrite [pkt+12] with unrelated 2D coordinate (x=50, y=60) via CPU SW!
+            insn_lui(14, 60),
+            insn_ori(14, 14, 50),
+            insn_sw(14, 4, 12),
+            // Trigger DMA2.
+            insn_lui(10, 0x1F80),
+            insn_ori(11, 0, 0x0800),
+            insn_sw(11, 10, 0x10F0),
+            insn_lui(12, 0x0002),
+            insn_sw(12, 10, 0x10A0),
+            insn_sw(0, 10, 0x10A4),
+            insn_lui(13, 0x0100),
+            insn_ori(13, 13, 0x0401),
+            insn_sw(13, 10, 0x10A8),
+            insn_beq_self(),
+            0,
+        ];
+        write_code(&mut sys, 0x8001_0000, &prog);
+        sys.cpu.set_pc(0x8001_0000);
+        sys.run_cycles(200);
+
+        let tris = recorded.lock().unwrap();
+        assert_eq!(tris.len(), 1);
+        assert!(
+            tris[0].0.is_none(),
+            "overwritten RAM vertex must invalidate PGXP shadow and fall back to integer"
+        );
+        assert_eq!(tris[0].1[1], (50, 60));
+    }
+
+    #[test]
+    fn pgxp_nclip_culling_correction_preserves_subpixel_winding_sign() {
+        let mut gte = Gte::new();
+        // Set up three vertices whose integer screen coordinates are collinear (NCLIP == 0),
+        // while their true sub-pixel float coordinates have positive area:
+        //   v0 = (100.1, 100.1), v1 = (100.9, 100.1), v2 = (100.1, 100.9)
+        //   Integer SXY for all 3 = (100, 100) -> integer NCLIP = 0!
+        //   Float area = (100.1 - 100.9)*(100.1 - 100.9)? Let's use:
+        //   NCLIP = x0*(y1 - y2) + x1*(y2 - y0) + x2*(y0 - y1)
+        //   With v0=(100.1, 100.1), v1=(100.9, 100.1), v2=(100.1, 100.9):
+        //   NCLIP = 100.1*(100.1-100.9) + 100.9*(100.9-100.1) + 100.1*(100.1-100.1)
+        //         = (100.9 - 100.1) * (100.9 - 100.1) = +0.64 > 0!
+        gte.write_ctrl(0, 0x0000_1000);
+        gte.write_ctrl(2, 0x0000_1000);
+        gte.write_ctrl(4, 0x0000_1000);
+        gte.write_ctrl(7, 256); // TRZ = 256
+        gte.write_ctrl(26, 256); // H = 256
+        gte.write_ctrl(24, (100 << 16) | 0x1999); // OFX = 100.1
+        gte.write_ctrl(25, (100 << 16) | 0x1999); // OFY = 100.1
+
+        // Use TRZ = 2560, H = 256 -> scale = 0.1!
+        // V0 = (0, 0, 0) -> (100.1, 100.1)
+        // V1 = (8, 0, 0) -> (100.9, 100.1)
+        // V2 = (0, 8, 0) -> (100.1, 100.9)
+        gte.write_ctrl(7, 2560);
+        gte.write_data(0, 0);
+        gte.write_data(1, 0);
+        gte.write_data(2, 8);
+        gte.write_data(3, 0);
+        gte.write_data(4, 8 << 16);
+        gte.write_data(5, 0);
+
+        let mut pgxp_no_cull = PgxpState::new(PgxpConfig {
+            mode: PgxpMode::Memory,
+            culling_correction: false,
+            ..PgxpConfig::default()
+        });
+        let mut gte_a = gte.clone();
+        gte_a.execute_with_hook(0x4A28_0030, &mut pgxp_no_cull); // RTPT
+        gte_a.execute_with_hook(0x4A00_0006, &mut pgxp_no_cull); // NCLIP
+        assert_eq!(gte_a.read_data(24) as i32, 0, "integer NCLIP collapses subpixel triangle to 0");
+
+        let mut pgxp_cull = PgxpState::new(PgxpConfig {
+            mode: PgxpMode::Memory,
+            culling_correction: true,
+            ..PgxpConfig::default()
+        });
+        let mut gte_b = gte;
+        gte_b.execute_with_hook(0x4A28_0030, &mut pgxp_cull); // RTPT
+        gte_b.execute_with_hook(0x4A00_0006, &mut pgxp_cull); // NCLIP
+        assert!(
+            (gte_b.read_data(24) as i32) > 0,
+            "PGXP culling correction must preserve positive winding sign, got {}",
+            gte_b.read_data(24) as i32
+        );
+    }
+
+    #[test]
+    fn pgxp_memory_cpu_mode_tracks_mfc2_moves_scratchpad_lw_sw_and_load_delay() {
+        let mut sys = System::default();
+        sys.cpu.cop0.sr |= 1 << 30;
+        sys.cpu.icache.control = 1 << 11;
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        sys.set_gpu_backend(Some(Box::new(RecordingBackend {
+            triangles: Arc::clone(&recorded),
+            config: RenderConfig::default(),
+        })));
+        sys.set_pgxp(Some(Box::new(PgxpState::new(PgxpConfig {
+            mode: PgxpMode::MemoryCpu,
+            vertex_cache: false, // force pure CPU GPR + memory tracking!
+            ..PgxpConfig::default()
+        }))));
+
+        sys.bus.gpu.write_gp0(0xE300_0000);
+        sys.bus.gpu.write_gp0(0xE400_0000 | (239 << 10) | 319);
+        sys.bus.gpu.write_gp0(0xE500_0000);
+        let expected = setup_subpixel_gte(&mut sys.bus.gte);
+
+        // Program exercises:
+        // - RTPT -> MFC2 ($t0, $t1, $t2)
+        // - Load delay check: reading $t0 immediately after MFC2 into $t7 sees old $t0 (invalid)
+        // - ADDU move ($s0 = $t0 + $0)
+        // - OR move ($s1 = $t1 | $0) -> Scratchpad SW -> Scratchpad LW -> NOP -> RAM SW
+        // - ADDIU 0 move ($s2 = $t2 + 0)
+        // - DMA2 linked list -> GPU
+        let prog = [
+            insn_rtpt(),
+            insn_lui(4, 0x8002),   // $a0 = 0x8002_0000 (RAM packet)
+            insn_lui(5, 0x1F80),   // $a1 = 0x1F80_0000 (Scratchpad + I/O base)
+            insn_mfc2(8, 12),      // $t0 <- SXY0 (load delay)
+            insn_addu(15, 8, 0),   // $t7 <- OLD $t0 (load delay slot: commits $t0 after reading)
+            insn_mfc2(9, 13),      // $t1 <- SXY1 (load delay)
+            insn_mfc2(10, 14),     // $t2 <- SXY2 (commits $t1, starts $t2 load delay)
+            insn_addu(16, 8, 0),   // $s0 <- $t0 via ADDU (commits $t2!)
+            insn_or(17, 9, 0),     // $s1 <- $t1 via OR
+            insn_addiu(18, 10, 0), // $s2 <- $t2 via ADDIU 0
+            // Bounce $s1 through Scratchpad via SW + LW!
+            insn_sw(17, 5, 0x0010), // scratchpad[0x10] = $s1
+            insn_lw(19, 5, 0x0010), // $s3 <- scratchpad[0x10] (load delay)
+            0,                      // nop (commits $s3)
+            // Build DMA2 linked-list packet at 0x8002_0000
+            insn_lui(20, 0x04FF),
+            insn_ori(20, 20, 0xFFFF),
+            insn_sw(20, 4, 0),
+            insn_lui(21, 0x2000),
+            insn_ori(21, 21, 0x00FF),
+            insn_sw(21, 4, 4),
+            insn_sw(16, 4, 8),  // [pkt+8]  = $s0 (SXY0)
+            insn_sw(19, 4, 12), // [pkt+12] = $s3 (SXY1 via scratchpad)
+            insn_sw(18, 4, 16), // [pkt+16] = $s2 (SXY2)
+            // Trigger DMA2
+            insn_ori(22, 0, 0x0800),
+            insn_sw(22, 5, 0x10F0), // DPCR
+            insn_lui(23, 0x0002),
+            insn_sw(23, 5, 0x10A0), // D2_MADR
+            insn_sw(0, 5, 0x10A4),  // D2_BCR
+            insn_lui(24, 0x0100),
+            insn_ori(24, 24, 0x0401),
+            insn_sw(24, 5, 0x10A8), // D2_CHCR
+            insn_beq_self(),
+            0,
+        ];
+        write_code(&mut sys, 0x8001_0000, &prog);
+        sys.cpu.set_pc(0x8001_0000);
+        sys.run_cycles(250);
+
+        let tris = recorded.lock().unwrap();
+        assert_eq!(tris.len(), 1);
+        let pgxp_verts = tris[0]
+            .0
+            .expect("MemoryCpu mode must track MFC2 -> ADDU/OR/ADDIU -> Scratchpad LW/SW -> DMA2");
+        for (i, &(ex, ey, ez)) in expected.iter().enumerate() {
+            assert!((pgxp_verts[i].x - ex).abs() < 1e-3, "v{i}.x mismatch");
+            assert!((pgxp_verts[i].y - ey).abs() < 1e-3, "v{i}.y mismatch");
+            assert!((pgxp_verts[i].z - ez).abs() < 1e-3, "v{i}.z mismatch");
+        }
+    }
+
+    #[test]
+    fn pgxp_vertex_cache_fallback_and_preserve_projection_work() {
+        let mut pgxp = PgxpState::new(PgxpConfig {
+            mode: PgxpMode::Memory,
+            vertex_cache: true,
+            preserve_projection: true,
+            ..PgxpConfig::default()
+        });
+
+        // Push a vertex that exceeded integer clamp (+1023) so FLAG.14 is set.
+        let clamped_raw = pack_sxy_pair([1023, 50]);
+        pgxp.on_rtps_vertex(GtePreciseVertex {
+            x: 1150.75,
+            y: 50.25,
+            z: 128.0,
+            raw_sxy: clamped_raw,
+            raw_sz: 128,
+            gte_flag: 1 << 14,
+        });
+
+        // Direct lookup via vertex cache (even though RAM shadow was never written via SWC2).
+        let cached = pgxp
+            .lookup_dma_vertex(0x0004_0000, clamped_raw)
+            .expect("vertex cache must resolve matching packed XY");
+        assert!((cached.x - 1150.75).abs() < 1e-3, "preserve_projection keeps unclamped X");
+        assert!((cached.y - 50.25).abs() < 1e-3);
+        assert!((cached.z - 128.0).abs() < 1e-3);
+
+        // End of frame clears vertex cache so stale entries do not leak into next frame.
+        pgxp.on_frame_end();
+        assert!(pgxp.lookup_dma_vertex(0x0004_0000, clamped_raw).is_none());
+
+        // With preserve_projection = false, X clamps to 1023.0.
+        pgxp.set_config(PgxpConfig {
+            mode: PgxpMode::Memory,
+            vertex_cache: true,
+            preserve_projection: false,
+            ..PgxpConfig::default()
+        });
+        pgxp.on_rtps_vertex(GtePreciseVertex {
+            x: 1150.75,
+            y: 50.25,
+            z: 128.0,
+            raw_sxy: clamped_raw,
+            raw_sz: 128,
+            gte_flag: 1 << 14,
+        });
+        let clamped = pgxp.lookup_vertex_cache(clamped_raw).expect("cached");
+        assert_eq!(clamped.x, 1023.0);
+        assert!((clamped.y - 50.25).abs() < 1e-3);
+    }
+
+    #[test]
+    fn pgxp_rejects_non_positive_z_and_out_of_tolerance_entries() {
+        let bad_z = PgxpValue {
+            x: 100.25,
+            y: 50.5,
+            z: 0.0,
+            flags: PGXP_FLAG_VALID_XY,
+            raw_xy: pack_sxy_pair([100, 50]),
+        };
+        assert!(bad_z.validate(pack_sxy_pair([100, 50]), 2.0).is_none());
+
+        let drifted = PgxpValue {
+            x: 110.0,
+            y: 50.0,
+            z: 64.0,
+            flags: PGXP_FLAG_VALID_ALL,
+            raw_xy: pack_sxy_pair([100, 50]),
+        };
+        assert!(drifted.validate(pack_sxy_pair([100, 50]), 2.0).is_none());
+    }
+}

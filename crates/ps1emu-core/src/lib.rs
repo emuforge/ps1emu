@@ -10,11 +10,13 @@
 pub mod bus;
 pub mod dma;
 pub mod exe;
+pub mod pgxp;
 pub mod sio;
 pub mod timers;
 
 pub use bus::BusState;
 pub use exe::PsxExeHeader;
+pub use pgxp::PgxpBusHook;
 pub use ps1_mdec::YuvToRgbHook;
 pub use sio::{Controller, ControllerKind, MEMCARD_BYTES, MemoryCard, Sio0, buttons};
 
@@ -210,6 +212,29 @@ impl System {
         self.cpu_runner.as_deref().and_then(CpuRunner::debug_summary)
     }
 
+    /// Attach or detach a PGXP bus hook (such as `ps1_pgxp::PgxpState`).
+    ///
+    /// When `None` (the default), all CPU, JIT, GTE, bus, and GPU hot paths run with zero
+    /// overhead. Attaching or detaching invalidates compiled JIT blocks so `SWC2`/`LWC2`
+    /// and store instrumentation stay coherent.
+    pub fn set_pgxp(&mut self, hook: Option<Box<dyn PgxpBusHook>>) {
+        if hook.as_deref().is_some_and(PgxpBusHook::needs_cpu_tracking) {
+            self.cpu.icache.sync_decoded_if_dirty();
+        }
+        self.bus.set_pgxp(hook);
+        self.bus.mark_jit_flush_all();
+        if let Some(runner) = self.cpu_runner.as_mut() {
+            runner.invalidate_all();
+        }
+    }
+
+    /// Returns `true` when an external PGXP hook is attached.
+    #[must_use]
+    #[inline]
+    pub fn has_pgxp(&self) -> bool {
+        self.bus.has_pgxp()
+    }
+
     /// Reset all subsystems back to power-on state without reallocating buffers.
     pub fn reset(&mut self) {
         self.cpu.reset();
@@ -229,7 +254,9 @@ impl System {
     pub fn run_cycles(&mut self, cycles: u64) {
         let target = self.cpu.cycles.saturating_add(cycles);
         while self.cpu.cycles < target {
-            if let Some(runner) = self.cpu_runner.as_mut() {
+            if let Some(runner) = self.cpu_runner.as_mut()
+                && !self.bus.pgxp_needs_cpu()
+            {
                 runner.run_until(&mut self.cpu, &mut self.bus, target);
             } else {
                 self.cpu.run_until(&mut self.bus, target);
@@ -250,7 +277,9 @@ impl System {
             + 10_000;
         let deadline = self.cpu.cycles.saturating_add(max_cycles);
         while self.bus.frame_count == start_frame && self.cpu.cycles < deadline {
-            if let Some(runner) = self.cpu_runner.as_mut() {
+            if let Some(runner) = self.cpu_runner.as_mut()
+                && !self.bus.pgxp_needs_cpu()
+            {
                 runner.run_until(&mut self.cpu, &mut self.bus, deadline);
             } else {
                 self.cpu.run_until(&mut self.bus, deadline);
@@ -416,6 +445,7 @@ impl System {
     #[must_use]
     pub fn ram_mut(&mut self) -> &mut [u8] {
         self.bus.mark_jit_flush_all();
+        self.bus.reset_pgxp();
         &mut self.bus.ram
     }
 
@@ -511,6 +541,7 @@ impl System {
             return Err(format!("failed to load ps1emu savestate: {err}"));
         }
         self.bus.audio_samples.clear();
+        self.bus.reset_pgxp();
         self.bus.mark_jit_flush_all();
         if let Some(runner) = self.cpu_runner.as_mut() {
             runner.invalidate_all();

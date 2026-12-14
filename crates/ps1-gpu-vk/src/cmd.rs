@@ -22,12 +22,17 @@ pub(crate) const FLAG_TEX_Y_FLIP: u32 = 1 << 8;
 pub(crate) const FLAG_HAS_TEXWIN: u32 = 1 << 13;
 pub(crate) const FLAG_CONST_RGB: u32 = 1 << 14;
 pub(crate) const FLAG_LINE_Y_MAJOR: u32 = 1 << 15;
+pub(crate) const FLAG_PGXP: u32 = 1 << 16;
+pub(crate) const FLAG_PGXP_PERSP: u32 = 1 << 17;
+pub(crate) const FLAG_PGXP_DEPTH: u32 = 1 << 18;
 
 /// Size in bytes of one packed `GpuPrim` (40 x 32-bit words = 160 bytes).
 pub(crate) const GPU_PRIM_WORDS: usize = 40;
 pub(crate) const GPU_PRIM_BYTES: usize = GPU_PRIM_WORDS * 4;
 /// Size in bytes of one packed `uvec2` bounding box (`min_x|min_y<<16`, `max_x|max_y<<16`).
 pub(crate) const GPU_BBOX_BYTES: usize = 8;
+/// Size in bytes of one packed `GpuPgxpPrim` (16 x 32-bit words = 64 bytes).
+pub(crate) const GPU_PGXP_BYTES: usize = 64;
 
 /// 16x32 bitmask of 64x16-pixel tiles across 1024x512 VRAM (64 bytes = `[u64; 8]`).
 ///
@@ -170,15 +175,35 @@ fn pack_tex_fields(tex: &TexParams) -> (u32, u32, u32, bool) {
     (tpage_xy, clut_xy, texwin, has_texwin)
 }
 
+#[inline(always)]
+fn pgxp_edge_is_top_left(ax: f32, ay: f32, bx: f32, by: f32) -> bool {
+    (ay == by && bx > ax) || by < ay
+}
+
+#[inline(always)]
+fn write_pgxp_prim(dst_pgxp: &mut [u8], words: &[u32; 16]) {
+    let out = &mut dst_pgxp[..GPU_PGXP_BYTES];
+    for (chunk, &w) in out.as_chunks_mut::<4>().0.iter_mut().zip(words.iter()) {
+        *chunk = w.to_ne_bytes();
+    }
+}
+
 /// Pack a [`GpuDrawCmd`] (`QuickFill`, `Triangle`, `Line`, or `Rect`) directly into mapped
 /// Vulkan memory starting at `dst_prims[0..]` and `dst_bboxes[0..]` (caller guarantees room
 /// for up to 4 records).
+///
+/// When `dst_pgxp` is `Some` and the command is a `Triangle` carrying valid PGXP vertices,
+/// writes the 64-byte `GpuPgxpPrim` payload and sets `FLAG_PGXP` (plus perspective/depth
+/// bits according to `pgxp_perspective` / `pgxp_depth_buffer`).
 ///
 /// Returns `None` if the primitive is completely clipped or degenerate (zero pixels).
 pub(crate) fn pack_draw_cmd_into(
     cmd: &GpuDrawCmd,
     dst_prims: &mut [u8],
     dst_bboxes: &mut [u8],
+    dst_pgxp: Option<&mut [u8]>,
+    pgxp_perspective: bool,
+    pgxp_depth_buffer: bool,
 ) -> Option<PackedMeta> {
     match *cmd {
         GpuDrawCmd::QuickFill { x, y, w, h, color15 } => {
@@ -252,25 +277,67 @@ pub(crate) fn pack_draw_cmd_into(
             check_mask_bit,
             draw_area,
             tex,
+            pgxp,
         } => {
             let v0 = v[0];
             let mut v1 = v[1];
             let mut v2 = v[2];
-            let raw_min_x = v0.x.min(v1.x).min(v2.x);
-            let raw_max_x = v0.x.max(v1.x).max(v2.x);
-            let raw_min_y = v0.y.min(v1.y).min(v2.y);
-            let raw_max_y = v0.y.max(v1.y).max(v2.y);
-            if (raw_max_x - raw_min_x) >= 1024 || (raw_max_y - raw_min_y) >= 512 {
-                return None;
-            }
-            let mut area = edge_i32(v0.x, v0.y, v1.x, v1.y, v2.x, v2.y);
-            if area == 0 {
-                return None;
-            }
-            if area < 0 {
-                core::mem::swap(&mut v1, &mut v2);
-                area = -area;
-            }
+
+            // Validate optional PGXP vertices (all 3 must be finite with positive Z).
+            let valid_pgxp = if let (Some(pv), Some(_)) = (pgxp, dst_pgxp.as_ref()) {
+                if pv.iter().all(|p| {
+                    p.valid && p.x.is_finite() && p.y.is_finite() && p.z.is_finite() && p.z > 0.0
+                }) {
+                    Some(pv)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let (raw_min_x, raw_max_x, raw_min_y, raw_max_y, pgxp_wound) =
+                if let Some(mut pv) = valid_pgxp {
+                    let f_min_x = pv[0].x.min(pv[1].x).min(pv[2].x);
+                    let f_max_x = pv[0].x.max(pv[1].x).max(pv[2].x);
+                    let f_min_y = pv[0].y.min(pv[1].y).min(pv[2].y);
+                    let f_max_y = pv[0].y.max(pv[1].y).max(pv[2].y);
+                    if (f_max_x - f_min_x) >= 1024.0 || (f_max_y - f_min_y) >= 512.0 {
+                        return None;
+                    }
+                    let f_area = (pv[1].x - pv[0].x) * (pv[2].y - pv[0].y)
+                        - (pv[1].y - pv[0].y) * (pv[2].x - pv[0].x);
+                    if f_area.abs() < 1e-6 {
+                        return None;
+                    }
+                    if f_area < 0.0 {
+                        core::mem::swap(&mut v1, &mut v2);
+                        pv.swap(1, 2);
+                    }
+                    (
+                        f_min_x.floor() as i32,
+                        f_max_x.ceil() as i32,
+                        f_min_y.floor() as i32,
+                        f_max_y.ceil() as i32,
+                        Some(pv),
+                    )
+                } else {
+                    let raw_min_x = v0.x.min(v1.x).min(v2.x);
+                    let raw_max_x = v0.x.max(v1.x).max(v2.x);
+                    let raw_min_y = v0.y.min(v1.y).min(v2.y);
+                    let raw_max_y = v0.y.max(v1.y).max(v2.y);
+                    if (raw_max_x - raw_min_x) >= 1024 || (raw_max_y - raw_min_y) >= 512 {
+                        return None;
+                    }
+                    let area = edge_i32(v0.x, v0.y, v1.x, v1.y, v2.x, v2.y);
+                    if area == 0 {
+                        return None;
+                    }
+                    if area < 0 {
+                        core::mem::swap(&mut v1, &mut v2);
+                    }
+                    (raw_min_x, raw_max_x, raw_min_y, raw_max_y, None)
+                };
 
             let clip_x1 = draw_area[0].max(0);
             let clip_y1 = draw_area[1].max(0);
@@ -287,20 +354,33 @@ pub(crate) fn pack_draw_cmd_into(
                 return None;
             }
 
-            let a12 = v1.y - v2.y;
-            let b12 = v2.x - v1.x;
-            let a20 = v2.y - v0.y;
-            let b20 = v0.x - v2.x;
-            let a01 = v0.y - v1.y;
-            let b01 = v1.x - v0.x;
+            // Prepare integer fallback edge/gradient state (used by 1x rasterizer or when PGXP is off).
+            let (iv1, iv2, area) = {
+                let a = edge_i32(v0.x, v0.y, v1.x, v1.y, v2.x, v2.y);
+                if a < 0 { (v2, v1, -a) } else { (v1, v2, a) }
+            };
 
-            let bias0 = edge_bias_i32(v1.x, v1.y, v2.x, v2.y);
-            let bias1 = edge_bias_i32(v2.x, v2.y, v0.x, v0.y);
-            let bias2 = edge_bias_i32(v0.x, v0.y, v1.x, v1.y);
-
-            let w0_init = edge_i32(v1.x, v1.y, v2.x, v2.y, min_x, min_y);
-            let w1_init = edge_i32(v2.x, v2.y, v0.x, v0.y, min_x, min_y);
-            let w2_init = edge_i32(v0.x, v0.y, v1.x, v1.y, min_x, min_y);
+            let (a12, b12, a20, b20, a01, b01, bias0, bias1, bias2, w0_init, w1_init, w2_init) =
+                if area > 0 {
+                    (
+                        iv1.y - iv2.y,
+                        iv2.x - iv1.x,
+                        iv2.y - v0.y,
+                        v0.x - iv2.x,
+                        v0.y - iv1.y,
+                        iv1.x - v0.x,
+                        edge_bias_i32(iv1.x, iv1.y, iv2.x, iv2.y),
+                        edge_bias_i32(iv2.x, iv2.y, v0.x, v0.y),
+                        edge_bias_i32(v0.x, v0.y, iv1.x, iv1.y),
+                        edge_i32(iv1.x, iv1.y, iv2.x, iv2.y, min_x, min_y),
+                        edge_i32(iv2.x, iv2.y, v0.x, v0.y, min_x, min_y),
+                        edge_i32(v0.x, v0.y, iv1.x, iv1.y, min_x, min_y),
+                    )
+                } else {
+                    // Degenerate in integer space (only possible for sub-pixel PGXP triangles):
+                    // ensure integer fallback rejects cleanly.
+                    (0, 0, 0, 0, 0, 0, 0, 0, 0, -1, -1, -1)
+                };
 
             let eff_dither = dither && (gouraud || (textured && !raw_tex));
             let const_rgb = v0.r == v1.r
@@ -328,7 +408,7 @@ pub(crate) fn pack_draw_cmd_into(
                 v_row,
                 v_dx,
                 v_dy,
-            ) = if needs_gouraud || textured {
+            ) = if area > 0 && (needs_gouraud || textured) {
                 let inv_area = (1u64 << 63).div_ceil(area as u64);
                 let a12_64 = i64::from(a12);
                 let b12_64 = i64::from(b12);
@@ -339,17 +419,17 @@ pub(crate) fn pack_draw_cmd_into(
                 let w2_64 = i64::from(w2_init);
 
                 let (rr, rdx, rdy, gr, gdx, gdy, br, bdx, bdy) = if needs_gouraud {
-                    let dr02 = i64::from(v0.r - v2.r);
-                    let dr12 = i64::from(v1.r - v2.r);
-                    let dg02 = i64::from(v0.g - v2.g);
-                    let dg12 = i64::from(v1.g - v2.g);
-                    let db02 = i64::from(v0.b - v2.b);
-                    let db12 = i64::from(v1.b - v2.b);
+                    let dr02 = i64::from(v0.r - iv2.r);
+                    let dr12 = i64::from(iv1.r - iv2.r);
+                    let dg02 = i64::from(v0.g - iv2.g);
+                    let dg12 = i64::from(iv1.g - iv2.g);
+                    let db02 = i64::from(v0.b - iv2.b);
+                    let db12 = i64::from(iv1.b - iv2.b);
                     (
                         div_by_area_exact(
                             (i64::from(v0.r) * w0_64
-                                + i64::from(v1.r) * w1_64
-                                + i64::from(v2.r) * w2_64)
+                                + i64::from(iv1.r) * w1_64
+                                + i64::from(iv2.r) * w2_64)
                                 << 12,
                             inv_area,
                         )
@@ -358,8 +438,8 @@ pub(crate) fn pack_draw_cmd_into(
                         div_by_area_exact((dr02 * b12_64 + dr12 * b20_64) << 12, inv_area),
                         div_by_area_exact(
                             (i64::from(v0.g) * w0_64
-                                + i64::from(v1.g) * w1_64
-                                + i64::from(v2.g) * w2_64)
+                                + i64::from(iv1.g) * w1_64
+                                + i64::from(iv2.g) * w2_64)
                                 << 12,
                             inv_area,
                         )
@@ -368,8 +448,8 @@ pub(crate) fn pack_draw_cmd_into(
                         div_by_area_exact((dg02 * b12_64 + dg12 * b20_64) << 12, inv_area),
                         div_by_area_exact(
                             (i64::from(v0.b) * w0_64
-                                + i64::from(v1.b) * w1_64
-                                + i64::from(v2.b) * w2_64)
+                                + i64::from(iv1.b) * w1_64
+                                + i64::from(iv2.b) * w2_64)
                                 << 12,
                             inv_area,
                         )
@@ -392,15 +472,15 @@ pub(crate) fn pack_draw_cmd_into(
                 };
 
                 let (ur, udx, udy, vr, vdx, vdy) = if textured {
-                    let du02 = i64::from(v0.u - v2.u);
-                    let du12 = i64::from(v1.u - v2.u);
-                    let dv02 = i64::from(v0.v - v2.v);
-                    let dv12 = i64::from(v1.v - v2.v);
+                    let du02 = i64::from(v0.u - iv2.u);
+                    let du12 = i64::from(iv1.u - iv2.u);
+                    let dv02 = i64::from(v0.v - iv2.v);
+                    let dv12 = i64::from(iv1.v - iv2.v);
                     (
                         div_by_area_exact(
                             (i64::from(v0.u) * w0_64
-                                + i64::from(v1.u) * w1_64
-                                + i64::from(v2.u) * w2_64)
+                                + i64::from(iv1.u) * w1_64
+                                + i64::from(iv2.u) * w2_64)
                                 << 12,
                             inv_area,
                         )
@@ -409,8 +489,8 @@ pub(crate) fn pack_draw_cmd_into(
                         div_by_area_exact((du02 * b12_64 + du12 * b20_64) << 12, inv_area),
                         div_by_area_exact(
                             (i64::from(v0.v) * w0_64
-                                + i64::from(v1.v) * w1_64
-                                + i64::from(v2.v) * w2_64)
+                                + i64::from(iv1.v) * w1_64
+                                + i64::from(iv2.v) * w2_64)
                                 << 12,
                             inv_area,
                         )
@@ -471,6 +551,53 @@ pub(crate) fn pack_draw_cmd_into(
             }
             if const_rgb {
                 flags |= FLAG_CONST_RGB;
+            }
+            if let (Some(pv), Some(pgxp_out)) = (pgxp_wound, dst_pgxp) {
+                flags |= FLAG_PGXP;
+                if pgxp_perspective {
+                    flags |= FLAG_PGXP_PERSP;
+                }
+                if pgxp_depth_buffer {
+                    flags |= FLAG_PGXP_DEPTH;
+                }
+                let tl_mask = u32::from(pgxp_edge_is_top_left(pv[1].x, pv[1].y, pv[2].x, pv[2].y))
+                    | (u32::from(pgxp_edge_is_top_left(pv[2].x, pv[2].y, pv[0].x, pv[0].y)) << 1)
+                    | (u32::from(pgxp_edge_is_top_left(pv[0].x, pv[0].y, pv[1].x, pv[1].y)) << 2);
+                let attr0 = ((v0.u as u32) & 0xFF)
+                    | (((v0.v as u32) & 0xFF) << 8)
+                    | (((v1.u as u32) & 0xFF) << 16)
+                    | (((v1.v as u32) & 0xFF) << 24);
+                let attr1 = ((v2.u as u32) & 0xFF)
+                    | (((v2.v as u32) & 0xFF) << 8)
+                    | (((v0.r as u32) & 0xFF) << 16)
+                    | (((v0.g as u32) & 0xFF) << 24);
+                let attr2 = ((v0.b as u32) & 0xFF)
+                    | (((v1.r as u32) & 0xFF) << 8)
+                    | (((v1.g as u32) & 0xFF) << 16)
+                    | (((v1.b as u32) & 0xFF) << 24);
+                let attr3 = ((v2.r as u32) & 0xFF)
+                    | (((v2.g as u32) & 0xFF) << 8)
+                    | (((v2.b as u32) & 0xFF) << 16)
+                    | (tl_mask << 24);
+                let pgxp_words = [
+                    pv[0].x.to_bits(),
+                    pv[0].y.to_bits(),
+                    (1.0f32 / pv[0].z).to_bits(),
+                    pv[0].z.to_bits(),
+                    pv[1].x.to_bits(),
+                    pv[1].y.to_bits(),
+                    (1.0f32 / pv[1].z).to_bits(),
+                    pv[1].z.to_bits(),
+                    pv[2].x.to_bits(),
+                    pv[2].y.to_bits(),
+                    (1.0f32 / pv[2].z).to_bits(),
+                    pv[2].z.to_bits(),
+                    attr0,
+                    attr1,
+                    attr2,
+                    attr3,
+                ];
+                write_pgxp_prim(pgxp_out, &pgxp_words);
             }
 
             let const_rgb_pack = (v0.r & 0xFF) | ((v0.g & 0xFF) << 8) | ((v0.b & 0xFF) << 16);
@@ -880,8 +1007,9 @@ mod tests {
             check_mask_bit: false,
             draw_area: [0, 0, 319, 239],
             tex,
+            pgxp: None,
         };
-        assert!(pack_draw_cmd_into(&tri, &mut prim_buf, &mut bbox_buf).is_some());
+        assert!(pack_draw_cmd_into(&tri, &mut prim_buf, &mut bbox_buf, None, false, false).is_some());
         let aux2 = u32::from_ne_bytes(prim_buf[38 * 4..39 * 4].try_into().unwrap());
         assert_eq!(aux2, 16 | (32 << 8) | (47 << 16) | (63 << 24));
 
@@ -907,7 +1035,7 @@ mod tests {
             draw_area: [0, 0, 319, 239],
             tex,
         };
-        assert!(pack_draw_cmd_into(&rect, &mut prim_buf, &mut bbox_buf).is_some());
+        assert!(pack_draw_cmd_into(&rect, &mut prim_buf, &mut bbox_buf, None, false, false).is_some());
         let aux2_rect = u32::from_ne_bytes(prim_buf[38 * 4..39 * 4].try_into().unwrap());
         assert_eq!(aux2_rect, 20 | (40 << 8) | (35 << 16) | (47 << 24));
 
@@ -933,7 +1061,7 @@ mod tests {
             draw_area: [0, 0, 319, 239],
             tex,
         };
-        assert!(pack_draw_cmd_into(&wrap_rect, &mut prim_buf, &mut bbox_buf).is_some());
+        assert!(pack_draw_cmd_into(&wrap_rect, &mut prim_buf, &mut bbox_buf, None, false, false).is_some());
         let aux2_wrap = u32::from_ne_bytes(prim_buf[38 * 4..39 * 4].try_into().unwrap());
         assert_eq!(aux2_wrap, (40 << 8) | (255 << 16) | (47 << 24));
     }

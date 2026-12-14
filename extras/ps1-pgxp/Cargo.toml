@@ -1,0 +1,21 @@
+[package]
+name = "ps1-pgxp"
+description = "PGXP (Precision Geometry Transform Pipeline) extra for ps1emu: sub-pixel GTE vertex tracking, culling correction, perspective-correct interpolation, and depth buffer support."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ps1-gpu = { path = "../../crates/ps1-gpu" }
+ps1-gte = { path = "../../crates/ps1-gte" }
+ps1emu-core = { path = "../../crates/ps1emu-core" }
+
+[target.'cfg(all(target_arch = "x86_64", unix))'.dev-dependencies]
+ps1-r3000-jit = { path = "../../crates/ps1-r3000-jit" }

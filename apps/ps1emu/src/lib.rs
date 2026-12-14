@@ -30,6 +30,8 @@ use ps1_gpu::{GpuBackend, TexFilter};
 use ps1_gpu_vk::VulkanGpu;
 #[cfg(feature = "mdec_chroma")]
 use ps1_mdec_chroma::ChromaSmoothing;
+#[cfg(feature = "pgxp")]
+use ps1_pgxp::{PgxpConfig, PgxpMode, PgxpState};
 #[cfg(all(target_arch = "x86_64", unix))]
 use ps1_r3000_jit::R3000Jit;
 #[cfg(feature = "ram8m")]
@@ -176,6 +178,14 @@ static SETTINGS: &[Setting] = &[
         false,
         false,
     ),
+    #[cfg(feature = "pgxp")]
+    setting("pgxp", "PGXP", Values::Choice(&PgxpMode::CHOICES), 0, false, false),
+    #[cfg(feature = "pgxp")]
+    setting("pgxp_perspective", "PGXP perspective correction", Values::Toggle, 0, false, false),
+    #[cfg(feature = "pgxp")]
+    setting("pgxp_culling", "PGXP culling correction", Values::Toggle, 0, false, false),
+    #[cfg(feature = "pgxp")]
+    setting("pgxp_depth_buffer", "PGXP depth buffer", Values::Toggle, 0, false, false),
     setting(
         "region",
         "Region",
@@ -364,6 +374,8 @@ struct Game {
     autofire: [Autofire; PLAYERS],
     #[cfg(feature = "ram8m")]
     ram_mode: RamMode,
+    #[cfg(feature = "pgxp")]
+    pgxp_config: PgxpConfig,
 }
 
 impl Game {
@@ -429,6 +441,15 @@ impl Game {
             autofire: [Autofire::new(); PLAYERS],
             #[cfg(feature = "ram8m")]
             ram_mode: Self::resolve_ram_mode(settings),
+            #[cfg(feature = "pgxp")]
+            pgxp_config: PgxpConfig {
+                mode: PgxpMode::Off,
+                perspective_correct: false,
+                culling_correction: false,
+                preserve_projection: true,
+                vertex_cache: true,
+                depth_buffer: false,
+            },
         };
         for (idx, s) in SETTINGS.iter().enumerate() {
             if !s.at_reset {
@@ -515,6 +536,31 @@ impl Game {
             return true;
         }
         false
+    }
+
+    #[cfg(feature = "pgxp")]
+    fn apply_pgxp(&mut self) {
+        if self.pgxp_config.mode.is_off() {
+            if self.system.has_pgxp() {
+                self.system.set_pgxp(None);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.render_config.pgxp_perspective = false;
+                self.render_config.pgxp_depth_buffer = false;
+                self.system.set_render_config(self.render_config);
+            }
+        } else {
+            let mut pgxp = PgxpState::new(self.pgxp_config);
+            pgxp.set_ram_bytes(self.system.ram_bytes());
+            self.system.set_pgxp(Some(Box::new(pgxp)));
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.render_config.pgxp_perspective = self.pgxp_config.perspective_correct;
+                self.render_config.pgxp_depth_buffer = self.pgxp_config.depth_buffer;
+                self.system.set_render_config(self.render_config);
+            }
+        }
     }
 
     #[cfg(all(target_arch = "x86_64", unix))]
@@ -674,6 +720,10 @@ impl Console for Game {
         #[cfg(feature = "ram8m")]
         if self.system.ram_bytes() != self.ram_mode.bytes() {
             self.system.set_ram_bytes(self.ram_mode.bytes());
+            #[cfg(feature = "pgxp")]
+            if !self.pgxp_config.mode.is_off() {
+                self.apply_pgxp();
+            }
         }
         if let Some(exe) = self.exe_backup.as_deref() {
             let _ = self.system.load_psx_exe(exe);
@@ -915,6 +965,44 @@ impl Console for Game {
                     ColorMode::TrueColor24Bit => ColorPrecision::TrueColor24Bit,
                 };
                 self.system.set_render_config(self.render_config);
+            }
+            #[cfg(feature = "pgxp")]
+            "pgxp" => {
+                let mode = PgxpMode::from_choice_index(usize::try_from(value).unwrap_or(0));
+                if self.pgxp_config.mode != mode {
+                    self.pgxp_config.mode = mode;
+                    self.apply_pgxp();
+                }
+            }
+            #[cfg(feature = "pgxp")]
+            "pgxp_perspective" => {
+                let on = value != 0;
+                if self.pgxp_config.perspective_correct != on {
+                    self.pgxp_config.perspective_correct = on;
+                    if !self.pgxp_config.mode.is_off() {
+                        self.apply_pgxp();
+                    }
+                }
+            }
+            #[cfg(feature = "pgxp")]
+            "pgxp_culling" => {
+                let on = value != 0;
+                if self.pgxp_config.culling_correction != on {
+                    self.pgxp_config.culling_correction = on;
+                    if !self.pgxp_config.mode.is_off() {
+                        self.apply_pgxp();
+                    }
+                }
+            }
+            #[cfg(feature = "pgxp")]
+            "pgxp_depth_buffer" => {
+                let on = value != 0;
+                if self.pgxp_config.depth_buffer != on {
+                    self.pgxp_config.depth_buffer = on;
+                    if !self.pgxp_config.mode.is_off() {
+                        self.apply_pgxp();
+                    }
+                }
             }
             "port_1" => {
                 self.port_kinds[0] = port1_kind(value);
@@ -1444,5 +1532,46 @@ mod tests {
         assert_eq!(expanded.system_ram().unwrap().len(), MAIN_RAM_BYTES);
         assert_eq!(expanded.memory()[0].size, MAIN_RAM_BYTES as u64);
         assert!(!expanded.about().1.contains("8 MiB RAM"));
+    }
+
+    #[cfg(feature = "pgxp")]
+    #[test]
+    fn pgxp_settings_switch_live_and_detach_when_off() {
+        let mut game = Game::load_exe(&minimal_psx_exe(), &Start::for_tests(&default_values()))
+            .expect("loads");
+        let pgxp_idx = setting_index("pgxp").expect("pgxp setting");
+        let persp_idx = setting_index("pgxp_perspective").expect("pgxp_perspective setting");
+        let cull_idx = setting_index("pgxp_culling").expect("pgxp_culling setting");
+        let depth_idx = setting_index("pgxp_depth_buffer").expect("pgxp_depth_buffer setting");
+
+        // Disabled by default: zero PGXP hook attached.
+        assert!(!game.system.has_pgxp());
+
+        // Switch live to Memory mode + perspective + culling + depth buffer.
+        game.set(pgxp_idx, 1);
+        assert!(game.system.has_pgxp());
+        game.set(persp_idx, 1);
+        game.set(cull_idx, 1);
+        game.set(depth_idx, 1);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            assert!(game.render_config.pgxp_perspective);
+            assert!(game.render_config.pgxp_depth_buffer);
+        }
+
+        // Switch live to Memory + CPU mode and step.
+        game.set(pgxp_idx, 2);
+        assert!(game.system.has_pgxp());
+        let input = [Input::default(); PLAYERS];
+        game.step(&input).expect("step pgxp memory+cpu");
+
+        // Switch back to Off: detaches hook completely.
+        game.set(pgxp_idx, 0);
+        assert!(!game.system.has_pgxp());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            assert!(!game.render_config.pgxp_perspective);
+            assert!(!game.render_config.pgxp_depth_buffer);
+        }
     }
 }

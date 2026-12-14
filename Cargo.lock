@@ -2011,6 +2011,16 @@ name = "ps1-mdec-chroma"
 version = "0.1.0"
 
 [[package]]
+name = "ps1-pgxp"
+version = "0.1.0"
+dependencies = [
+ "ps1-gpu",
+ "ps1-gte",
+ "ps1-r3000-jit",
+ "ps1emu-core",
+]
+
+[[package]]
 name = "ps1-r3000"
 version = "0.1.0"
 dependencies = [
@@ -2065,6 +2075,7 @@ dependencies = [
  "ps1-gpu",
  "ps1-gpu-vk",
  "ps1-mdec-chroma",
+ "ps1-pgxp",
  "ps1-r3000-jit",
  "ps1-ram8m",
  "ps1-texfilter",
