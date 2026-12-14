@@ -196,10 +196,10 @@ pub trait GpuBackend: Send {
     /// Queue a GP0 draw or VRAM-copy command.
     fn push_cmd(&mut self, cmd: GpuDrawCmd);
 
-    /// Upload a `GP0(A0h)` rectangular region of 16-bit halfwords (`pixels.len() == w * h`,
-    /// row-major, wrapping at 1024x512).
+    /// Upload a `GP0(A0h)` rectangular region of little-endian 16-bit halfwords
+    /// (`bytes.len() == w * h * 2`, row-major, wrapping at 1024x512).
     #[allow(clippy::too_many_arguments)]
-    fn upload_rect(
+    fn upload_rect_bytes(
         &mut self,
         dst_x: u16,
         dst_y: u16,
@@ -207,7 +207,7 @@ pub trait GpuBackend: Send {
         h: u16,
         set_mask_bit: bool,
         check_mask_bit: bool,
-        pixels: &[u16],
+        bytes: &[u8],
     );
 
     /// Replace the backend's entire 1 MiB 1x VRAM image (on attach, `reset`, or `load_state`).

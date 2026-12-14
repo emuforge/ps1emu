@@ -157,8 +157,8 @@ pub struct Gpu {
 
     // Optional hardware rasterization backend (not serialized; zero cost when None).
     backend: Option<Box<dyn GpuBackend>>,
-    /// Staging buffer for `GP0(A0h)` CPU-to-VRAM uploads when a backend is attached.
-    upload_buf: Vec<u16>,
+    /// Staging buffer for split `GP0(A0h)` CPU-to-VRAM uploads when a backend is attached.
+    upload_buf: Vec<u8>,
     /// `true` when the backend has queued commands not yet synced into `self.vram`.
     vram_dirty: bool,
 }
@@ -491,31 +491,32 @@ impl Gpu {
             return;
         };
         if let Gp0Mode::CpuToVram { dst_x, dst_y, width, .. } = self.mode {
-            let count = self.upload_buf.len();
-            let full_rows = count.checked_div(width).unwrap_or(0);
-            let rem = count.checked_rem(width).unwrap_or(0);
+            let count_halfs = self.upload_buf.len() / 2;
+            let full_rows = count_halfs.checked_div(width).unwrap_or(0);
+            let rem = count_halfs.checked_rem(width).unwrap_or(0);
+            let full_bytes = full_rows * width * 2;
             if full_rows > 0 {
-                backend.upload_rect(
+                backend.upload_rect_bytes(
                     dst_x as u16,
                     dst_y as u16,
                     width as u16,
                     full_rows as u16,
                     self.set_mask_bit,
                     self.check_mask_bit,
-                    &self.upload_buf[..full_rows * width],
+                    &self.upload_buf[..full_bytes],
                 );
                 self.vram_dirty = true;
             }
             if rem > 0 {
                 let row_y = (dst_y + full_rows) & (VRAM_HEIGHT - 1);
-                backend.upload_rect(
+                backend.upload_rect_bytes(
                     dst_x as u16,
                     row_y as u16,
                     rem as u16,
                     1,
                     self.set_mask_bit,
                     self.check_mask_bit,
-                    &self.upload_buf[full_rows * width..],
+                    &self.upload_buf[full_bytes..full_bytes + rem * 2],
                 );
                 self.vram_dirty = true;
             }
@@ -688,46 +689,53 @@ impl Gpu {
                     let mut cx = *cur_x;
                     let mut cy = *cur_y;
                     if self.backend.is_some() {
-                        let total = w * h;
-                        let mut rem_halfs = total.saturating_sub(self.upload_buf.len());
-                        while i < words.len() && rem_halfs > 0 {
-                            let wb = words[i];
-                            i += 1;
-                            self.upload_buf.push(u16::from_le_bytes([wb[0], wb[1]]));
-                            rem_halfs -= 1;
-                            cx += 1;
-                            if cx >= w {
-                                cx = 0;
-                                cy += 1;
-                            }
-                            if rem_halfs > 0 {
-                                self.upload_buf.push(u16::from_le_bytes([wb[2], wb[3]]));
-                                rem_halfs -= 1;
-                                cx += 1;
-                                if cx >= w {
-                                    cx = 0;
-                                    cy += 1;
-                                }
-                            }
-                        }
-                        if rem_halfs == 0 {
+                        let total_bytes = w * h * 2;
+                        let total_words = (w * h).div_ceil(2);
+                        // Zero-copy fast path: entire GP0(A0h) rectangle arrived in this DMA2 slice.
+                        if self.upload_buf.is_empty() && words.len() - i >= total_words {
+                            let start = i * 4;
                             if let Some(backend) = self.backend.as_mut() {
-                                backend.upload_rect(
+                                backend.upload_rect_bytes(
                                     d_x as u16,
                                     d_y as u16,
                                     w as u16,
                                     h as u16,
                                     self.set_mask_bit,
                                     self.check_mask_bit,
-                                    &self.upload_buf,
+                                    &bytes[start..start + total_bytes],
+                                );
+                                self.vram_dirty = true;
+                            }
+                            i += total_words;
+                            self.mode = Gp0Mode::Command;
+                            continue;
+                        }
+                        let rem_bytes = total_bytes.saturating_sub(self.upload_buf.len());
+                        let rem_words = rem_bytes.div_ceil(4);
+                        let take_words = rem_words.min(words.len() - i);
+                        let copy_bytes = (take_words * 4).min(rem_bytes);
+                        let start = i * 4;
+                        self.upload_buf.extend_from_slice(&bytes[start..start + copy_bytes]);
+                        i += take_words;
+                        if self.upload_buf.len() >= total_bytes {
+                            if let Some(backend) = self.backend.as_mut() {
+                                backend.upload_rect_bytes(
+                                    d_x as u16,
+                                    d_y as u16,
+                                    w as u16,
+                                    h as u16,
+                                    self.set_mask_bit,
+                                    self.check_mask_bit,
+                                    &self.upload_buf[..total_bytes],
                                 );
                                 self.vram_dirty = true;
                             }
                             self.upload_buf.clear();
                             self.mode = Gp0Mode::Command;
                         } else {
-                            *cur_x = cx;
-                            *cur_y = cy;
+                            let done_halfs = self.upload_buf.len() / 2;
+                            *cur_x = done_halfs % w;
+                            *cur_y = done_halfs / w;
                         }
                         continue;
                     }
@@ -814,36 +822,30 @@ impl Gpu {
                 let mut cx = *cur_x;
                 let mut cy = *cur_y;
                 if self.backend.is_some() {
-                    let total = w * h;
-                    for half in [word as u16, (word >> 16) as u16] {
-                        if self.upload_buf.len() < total {
-                            self.upload_buf.push(half);
+                    let total_bytes = w * h * 2;
+                    let wb = word.to_le_bytes();
+                    let rem = total_bytes.saturating_sub(self.upload_buf.len());
+                    self.upload_buf.extend_from_slice(&wb[..rem.min(4)]);
+                    if self.upload_buf.len() >= total_bytes {
+                        if let Some(backend) = self.backend.as_mut() {
+                            backend.upload_rect_bytes(
+                                d_x as u16,
+                                d_y as u16,
+                                w as u16,
+                                h as u16,
+                                self.set_mask_bit,
+                                self.check_mask_bit,
+                                &self.upload_buf[..total_bytes],
+                            );
+                            self.vram_dirty = true;
                         }
-                        cx += 1;
-                        if cx >= w {
-                            cx = 0;
-                            cy += 1;
-                            if cy >= h {
-                                if let Some(backend) = self.backend.as_mut() {
-                                    backend.upload_rect(
-                                        d_x as u16,
-                                        d_y as u16,
-                                        w as u16,
-                                        h as u16,
-                                        self.set_mask_bit,
-                                        self.check_mask_bit,
-                                        &self.upload_buf,
-                                    );
-                                    self.vram_dirty = true;
-                                }
-                                self.upload_buf.clear();
-                                self.mode = Gp0Mode::Command;
-                                return;
-                            }
-                        }
+                        self.upload_buf.clear();
+                        self.mode = Gp0Mode::Command;
+                    } else {
+                        let done_halfs = self.upload_buf.len() / 2;
+                        *cur_x = done_halfs % w;
+                        *cur_y = done_halfs / w;
                     }
-                    *cur_x = cx;
-                    *cur_y = cy;
                     return;
                 }
                 let mask = if self.set_mask_bit { 0x8000 } else { 0 };
@@ -1418,7 +1420,6 @@ impl Gpu {
                 let height = ((((wh >> 16) & 0x1FF).wrapping_sub(1)) & 0x1FF) as usize + 1;
                 if self.backend.is_some() {
                     self.upload_buf.clear();
-                    self.upload_buf.reserve(width * height);
                 }
                 self.mode = Gp0Mode::CpuToVram { dst_x, dst_y, width, height, cur_x: 0, cur_y: 0 };
             }
@@ -2194,7 +2195,7 @@ mod tests {
             }
         }
 
-        fn upload_rect(
+        fn upload_rect_bytes(
             &mut self,
             dst_x: u16,
             dst_y: u16,
@@ -2202,16 +2203,18 @@ mod tests {
             h: u16,
             set_mask_bit: bool,
             check_mask_bit: bool,
-            pixels: &[u16],
+            bytes: &[u8],
         ) {
             self.uploads += 1;
             let mask = if set_mask_bit { 0x8000 } else { 0 };
+            let halfs = bytes.as_chunks::<2>().0;
             for dy in 0..usize::from(h) {
                 let row = ((usize::from(dst_y) + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
                 for dx in 0..usize::from(w) {
                     let idx = row + ((usize::from(dst_x) + dx) & (VRAM_WIDTH - 1));
                     if !check_mask_bit || (self.vram[idx] & 0x8000) == 0 {
-                        self.vram[idx] = pixels[dy * usize::from(w) + dx] | mask;
+                        let px = u16::from_le_bytes(halfs[dy * usize::from(w) + dx]);
+                        self.vram[idx] = px | mask;
                     }
                 }
             }

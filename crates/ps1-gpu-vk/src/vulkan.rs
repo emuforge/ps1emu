@@ -192,6 +192,17 @@ pub fn enumerate_devices() -> Result<Vec<DeviceInfo>, String> {
     Ok(out)
 }
 
+/// Memory placement hint for [`VkContext::create_buffer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BufferMem {
+    /// Device-local VRAM (GPU-only).
+    DeviceLocal,
+    /// Host-visible write-combined buffer preferring `DEVICE_LOCAL` (ReBAR VRAM) for CPU-write / GPU-read.
+    HostUpload,
+    /// Host-visible cached buffer preferring `HOST_CACHED` for GPU-write / CPU-read.
+    HostReadback,
+}
+
 /// Owned Vulkan storage/staging buffer with its backing device memory.
 pub(crate) struct Buffer {
     pub handle: vk::Buffer,
@@ -454,12 +465,12 @@ impl VkContext {
         Err("no matching Vulkan memory type found".into())
     }
 
-    /// Create a storage/transfer buffer (device-local or host-visible + coherent).
+    /// Create a storage/transfer buffer placed according to `mem`.
     pub(crate) fn create_buffer(
         &self,
         size: u64,
         usage: vk::BufferUsageFlags,
-        host_visible: bool,
+        mem: BufferMem,
     ) -> Result<Buffer, String> {
         let size = size.max(16);
         let buf_info = vk::BufferCreateInfo::default()
@@ -472,13 +483,19 @@ impl VkContext {
         // SAFETY: `handle` belongs to `self.device`.
         let req = unsafe { self.device.get_buffer_memory_requirements(handle) };
 
-        let (required, preferred) = if host_visible {
-            (
+        let host_visible = mem != BufferMem::DeviceLocal;
+        let (required, preferred) = match mem {
+            BufferMem::DeviceLocal => {
+                (vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::empty())
+            }
+            BufferMem::HostUpload => (
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            ),
+            BufferMem::HostReadback => (
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
                 vk::MemoryPropertyFlags::HOST_CACHED,
-            )
-        } else {
-            (vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::empty())
+            ),
         };
         let mem_type = self.find_memory_type(req.memory_type_bits, required, preferred)?;
         let alloc_info =
@@ -783,25 +800,115 @@ impl VkContext {
         Ok(set)
     }
 
-    /// Rebind storage buffers on an existing descriptor set.
+    /// Rebind storage buffers on an existing descriptor set (up to 6 bindings, zero heap alloc).
     pub(crate) fn update_descriptor_set(&self, set: vk::DescriptorSet, buffers: &[&Buffer]) {
-        let infos: Vec<vk::DescriptorBufferInfo> = buffers
-            .iter()
-            .map(|b| vk::DescriptorBufferInfo::default().buffer(b.handle).offset(0).range(b.size))
-            .collect();
-        let writes: Vec<vk::WriteDescriptorSet<'_>> = infos
-            .iter()
-            .enumerate()
-            .map(|(i, info)| {
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(i as u32)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(slice::from_ref(info))
-            })
-            .collect();
+        assert!(buffers.len() <= 6, "at most 6 storage bindings supported");
+        let mut infos = [vk::DescriptorBufferInfo::default(); 6];
+        for (slot, b) in infos.iter_mut().zip(buffers.iter()) {
+            *slot = vk::DescriptorBufferInfo::default().buffer(b.handle).offset(0).range(b.size);
+        }
+        let mut writes = [vk::WriteDescriptorSet::default(); 6];
+        for (i, w) in writes.iter_mut().take(buffers.len()).enumerate() {
+            *w = vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(i as u32)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(slice::from_ref(&infos[i]));
+        }
         // SAFETY: `set` and all buffer handles belong to `self.device` and GPU is idle for `set`.
-        unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+        unsafe { self.device.update_descriptor_sets(&writes[..buffers.len()], &[]) };
+    }
+
+    /// Allocate an additional primary command buffer from the context's command pool.
+    pub(crate) fn alloc_command_buffer(&self) -> Result<vk::CommandBuffer, String> {
+        let alloc_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(self.cmd_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: `cmd_pool` belongs to `self.device`.
+        Ok(unsafe { self.device.allocate_command_buffers(&alloc_info) }
+            .map_err(|e| format!("vkAllocateCommandBuffers failed: {e:?}"))?[0])
+    }
+
+    /// Create a fence (signaled if `signaled` is true).
+    pub(crate) fn create_fence(&self, signaled: bool) -> Result<vk::Fence, String> {
+        let flags =
+            if signaled { vk::FenceCreateFlags::SIGNALED } else { vk::FenceCreateFlags::empty() };
+        let info = vk::FenceCreateInfo::default().flags(flags);
+        // SAFETY: `device` is valid.
+        unsafe { self.device.create_fence(&info, None) }
+            .map_err(|e| format!("vkCreateFence failed: {e:?}"))
+    }
+
+    /// Destroy a fence created by [`Self::create_fence`].
+    pub(crate) fn destroy_fence(&self, fence: vk::Fence) {
+        // SAFETY: caller guarantees GPU is idle for `fence`.
+        unsafe { self.device.destroy_fence(fence, None) };
+    }
+
+    /// Wait for `fence` to become signaled.
+    pub(crate) fn wait_fence(&self, fence: vk::Fence) -> Result<(), String> {
+        // SAFETY: `fence` belongs to `self.device`.
+        unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) }
+            .map_err(|e| format!("vkWaitForFences failed: {e:?}"))
+    }
+
+    /// Record commands into `cmd_buf`, submit with `fence`, and optionally wait synchronously.
+    pub(crate) fn submit_on(
+        &self,
+        cmd_buf: vk::CommandBuffer,
+        fence: vk::Fence,
+        wait_sem: Option<vk::Semaphore>,
+        signal_sem: Option<vk::Semaphore>,
+        wait_sync: bool,
+        record: impl FnOnce(&CmdRecorder<'_>),
+    ) -> Result<(), String> {
+        // SAFETY: caller guarantees `cmd_buf` and `fence` are not currently executing on the GPU.
+        unsafe {
+            self.device
+                .reset_command_buffer(cmd_buf, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| format!("vkResetCommandBuffer failed: {e:?}"))?;
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            self.device
+                .begin_command_buffer(cmd_buf, &begin)
+                .map_err(|e| format!("vkBeginCommandBuffer failed: {e:?}"))?;
+        }
+
+        let rec =
+            CmdRecorder { device: &self.device, cmd: cmd_buf, queue_family: self.queue_family };
+        record(&rec);
+
+        // SAFETY: finishing command buffer, resetting `fence`, and submitting to `self.queue`.
+        unsafe {
+            self.device
+                .end_command_buffer(cmd_buf)
+                .map_err(|e| format!("vkEndCommandBuffer failed: {e:?}"))?;
+            self.device
+                .reset_fences(&[fence])
+                .map_err(|e| format!("vkResetFences failed: {e:?}"))?;
+
+            let cmds = [cmd_buf];
+            let wait_sems = wait_sem.map(|s| [s]);
+            let wait_stages = [vk::PipelineStageFlags::COMPUTE_SHADER];
+            let sig_sems = signal_sem.map(|s| [s]);
+            let mut sub = vk::SubmitInfo::default().command_buffers(&cmds);
+            if let Some(ref ws) = wait_sems {
+                sub = sub.wait_semaphores(ws).wait_dst_stage_mask(&wait_stages);
+            }
+            if let Some(ref ss) = sig_sems {
+                sub = sub.signal_semaphores(ss);
+            }
+            self.device
+                .queue_submit(self.queue, &[sub], fence)
+                .map_err(|e| format!("vkQueueSubmit failed: {e:?}"))?;
+            if wait_sync {
+                self.device
+                    .wait_for_fences(&[fence], true, u64::MAX)
+                    .map_err(|e| format!("vkWaitForFences failed: {e:?}"))?;
+            }
+        }
+        Ok(())
     }
 
     /// Free a previously allocated descriptor set.
@@ -817,53 +924,7 @@ impl VkContext {
         signal_sem: Option<vk::Semaphore>,
         record: impl FnOnce(&CmdRecorder<'_>),
     ) -> Result<(), String> {
-        // SAFETY: `self.fence` is unsignaled or waited before reuse; `cmd_buf` is idle.
-        unsafe {
-            self.device
-                .reset_command_buffer(self.cmd_buf, vk::CommandBufferResetFlags::empty())
-                .map_err(|e| format!("vkResetCommandBuffer failed: {e:?}"))?;
-            let begin = vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            self.device
-                .begin_command_buffer(self.cmd_buf, &begin)
-                .map_err(|e| format!("vkBeginCommandBuffer failed: {e:?}"))?;
-        }
-
-        let rec = CmdRecorder {
-            device: &self.device,
-            cmd: self.cmd_buf,
-            queue_family: self.queue_family,
-        };
-        record(&rec);
-
-        // SAFETY: finishing command buffer, submitting to `self.queue`, and awaiting `self.fence`.
-        unsafe {
-            self.device
-                .end_command_buffer(self.cmd_buf)
-                .map_err(|e| format!("vkEndCommandBuffer failed: {e:?}"))?;
-            self.device
-                .reset_fences(&[self.fence])
-                .map_err(|e| format!("vkResetFences failed: {e:?}"))?;
-
-            let cmds = [self.cmd_buf];
-            let wait_sems = wait_sem.map(|s| [s]);
-            let wait_stages = [vk::PipelineStageFlags::COMPUTE_SHADER];
-            let sig_sems = signal_sem.map(|s| [s]);
-            let mut sub = vk::SubmitInfo::default().command_buffers(&cmds);
-            if let Some(ref ws) = wait_sems {
-                sub = sub.wait_semaphores(ws).wait_dst_stage_mask(&wait_stages);
-            }
-            if let Some(ref ss) = sig_sems {
-                sub = sub.signal_semaphores(ss);
-            }
-            self.device
-                .queue_submit(self.queue, &[sub], self.fence)
-                .map_err(|e| format!("vkQueueSubmit failed: {e:?}"))?;
-            self.device
-                .wait_for_fences(&[self.fence], true, u64::MAX)
-                .map_err(|e| format!("vkWaitForFences failed: {e:?}"))?;
-        }
-        Ok(())
+        self.submit_on(self.cmd_buf, self.fence, wait_sem, signal_sem, true, record)
     }
 }
 
@@ -890,7 +951,7 @@ pub(crate) struct CmdRecorder<'a> {
 }
 
 impl CmdRecorder<'_> {
-    /// Dispatch a compute shader with optional 32-bit push-constant words.
+    /// Dispatch a compute shader with optional 32-bit push-constant words (stack-allocated, zero heap alloc).
     pub(crate) fn dispatch(
         &self,
         pipeline: &ComputePipeline,
@@ -900,9 +961,11 @@ impl CmdRecorder<'_> {
         gy: u32,
         gz: u32,
     ) {
-        let mut push_bytes = Vec::with_capacity(push_words.len() * 4);
-        for &w in push_words {
-            push_bytes.extend_from_slice(&w.to_ne_bytes());
+        let mut push_buf = [0u8; 64];
+        let push_len = push_words.len() * 4;
+        assert!(push_len <= push_buf.len(), "push constants exceed 64 bytes");
+        for (chunk, &w) in push_buf[..push_len].as_chunks_mut::<4>().0.iter_mut().zip(push_words) {
+            *chunk = w.to_ne_bytes();
         }
         // SAFETY: `cmd` is in recording state and `pipeline`/`desc_set` belong to `device`.
         unsafe {
@@ -919,13 +982,13 @@ impl CmdRecorder<'_> {
                 &[desc_set],
                 &[],
             );
-            if !push_bytes.is_empty() {
+            if push_len > 0 {
                 self.device.cmd_push_constants(
                     self.cmd,
                     pipeline.layout,
                     vk::ShaderStageFlags::COMPUTE,
                     0,
-                    &push_bytes,
+                    &push_buf[..push_len],
                 );
             }
             self.device.cmd_dispatch(self.cmd, gx, gy, gz);

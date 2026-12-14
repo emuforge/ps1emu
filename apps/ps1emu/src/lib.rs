@@ -263,7 +263,7 @@ struct Game {
     #[cfg(not(target_arch = "wasm32"))]
     gpu_label: Option<String>,
     #[cfg(all(unix, not(target_arch = "wasm32")))]
-    sharing_failed: bool,
+    sharing_state: u8, // 0 = unknown, 1 = active zero-copy, 2 = unavailable/failed
     #[cfg(feature = "overscan")]
     overscan: OverscanPreset,
     #[cfg(feature = "ntsc")]
@@ -317,7 +317,7 @@ impl Game {
             #[cfg(not(target_arch = "wasm32"))]
             gpu_label: None,
             #[cfg(all(unix, not(target_arch = "wasm32")))]
-            sharing_failed: false,
+            sharing_state: 0,
             #[cfg(feature = "overscan")]
             overscan: OverscanPreset::Off,
             #[cfg(feature = "ntsc")]
@@ -399,7 +399,7 @@ impl Game {
         self.gpu_mode = mode;
         #[cfg(unix)]
         {
-            self.sharing_failed = false;
+            self.sharing_state = 0;
         }
         if mode == 2 {
             self.system.set_gpu_backend(None);
@@ -441,7 +441,15 @@ impl Console for Game {
         let media = if self.is_disc { "CD-ROM" } else { "PS-X EXE" };
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref gpu) = self.gpu_label {
-            return ("System", format!("PlayStation ({region}, {media}, Vulkan: {gpu})"));
+            #[cfg(unix)]
+            let mode = match self.sharing_state {
+                1 => ", zero-copy",
+                2 => ", host copy",
+                _ => "",
+            };
+            #[cfg(not(unix))]
+            let mode = "";
+            return ("System", format!("PlayStation ({region}, {media}, Vulkan: {gpu}{mode})"));
         }
         ("System", format!("PlayStation ({region}, {media})"))
     }
@@ -514,54 +522,78 @@ impl Console for Game {
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
         if !self.video_postprocess_active() {
             #[cfg(all(unix, not(target_arch = "wasm32")))]
-            if !self.sharing_failed
+            if self.sharing_state != 2
                 && let Some(sharing) = screen.sharing()
             {
                 let info = self.system.bus.gpu.display_info();
                 if let Some(backend) = self.system.bus.gpu.backend_mut()
                     && let Some(vk) = backend.as_any_mut().downcast_mut::<VulkanGpu>()
-                    && vk.supports_sharing()
-                    && sharing.accepts(vk.device_info().device_uuid, vk.device_info().driver_uuid)
                 {
-                    match vk.present_shared(info) {
-                        Ok(present) => {
-                            let mut ok = true;
-                            if !present.new_buffers.is_empty() {
-                                let exported: Vec<SharedBuffer> = present
-                                    .new_buffers
-                                    .into_iter()
-                                    .map(|b| SharedBuffer {
-                                        id: b.id,
-                                        memory: b.memory,
-                                        allocation: b.allocation,
-                                        size: b.size,
-                                        dedicated: b.dedicated,
-                                        ready: b.ready,
-                                        released: b.released,
-                                    })
-                                    .collect();
-                                if screen.share(exported).is_err() {
-                                    ok = false;
-                                }
-                            }
-                            if ok
-                                && screen
-                                    .shared(SharedPicture {
-                                        id: present.frame.id,
-                                        size: present.frame.size,
-                                        offset: present.frame.offset,
-                                        stride: present.frame.stride,
-                                    })
-                                    .is_ok()
-                            {
-                                return Ok(());
-                            }
-                            vk.disable_sharing();
-                            self.sharing_failed = true;
+                    let accepted = vk.supports_sharing()
+                        && sharing
+                            .accepts(vk.device_info().device_uuid, vk.device_info().driver_uuid);
+                    if !accepted {
+                        if self.sharing_state == 0 {
+                            eprintln!(
+                                "ps1emu: Vulkan/OpenGL zero-copy sharing unavailable for {}, using host copy",
+                                vk.device_info().name
+                            );
                         }
-                        Err(_) => {
-                            vk.disable_sharing();
-                            self.sharing_failed = true;
+                        self.sharing_state = 2;
+                    } else {
+                        match vk.present_shared(info) {
+                            Ok(present) => {
+                                let mut ok = true;
+                                if !present.new_buffers.is_empty() {
+                                    let exported: Vec<SharedBuffer> = present
+                                        .new_buffers
+                                        .into_iter()
+                                        .map(|b| SharedBuffer {
+                                            id: b.id,
+                                            memory: b.memory,
+                                            allocation: b.allocation,
+                                            size: b.size,
+                                            dedicated: b.dedicated,
+                                            ready: b.ready,
+                                            released: b.released,
+                                        })
+                                        .collect();
+                                    if let Err(e) = screen.share(exported) {
+                                        eprintln!(
+                                            "ps1emu: Vulkan/OpenGL buffer import failed ({e}), falling back to host copy"
+                                        );
+                                        ok = false;
+                                    }
+                                }
+                                if ok
+                                    && screen
+                                        .shared(SharedPicture {
+                                            id: present.frame.id,
+                                            size: present.frame.size,
+                                            offset: present.frame.offset,
+                                            stride: present.frame.stride,
+                                        })
+                                        .is_ok()
+                                {
+                                    if self.sharing_state == 0 {
+                                        eprintln!(
+                                            "ps1emu: Vulkan/OpenGL zero-copy buffer sharing active ({})",
+                                            vk.device_info().name
+                                        );
+                                        self.sharing_state = 1;
+                                    }
+                                    return Ok(());
+                                }
+                                vk.disable_sharing();
+                                self.sharing_state = 2;
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "ps1emu: Vulkan zero-copy present failed ({e}), falling back to host copy"
+                                );
+                                vk.disable_sharing();
+                                self.sharing_state = 2;
+                            }
                         }
                     }
                 }

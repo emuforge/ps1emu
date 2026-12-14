@@ -12,6 +12,11 @@ layout(set = 0, binding = 1, std430) readonly buffer PrimBuf {
     GpuPrim prims[];
 };
 
+layout(set = 0, binding = 2, std430) readonly buffer BboxBuf {
+    // Packed 1x inclusive bbox: .x = min_x | (min_y << 16), .y = max_x | (max_y << 16)
+    uvec2 bboxes[];
+};
+
 layout(push_constant) uniform Push {
     uint cmd_offset;
     uint cmd_count;
@@ -177,9 +182,13 @@ void main() {
 
         uint local_i = chunk + tid;
         if (local_i < pc.cmd_count) {
-            GpuPrim p = prims[pc.cmd_offset + local_i];
-            if (p.min_x <= tile_x1 && p.max_x >= tile_x0 &&
-                p.min_y <= tile_y1 && p.max_y >= tile_y0) {
+            uvec2 bb = bboxes[pc.cmd_offset + local_i];
+            int b_min_x = int(bb.x & 0xFFFFu);
+            int b_min_y = int(bb.x >> 16u);
+            int b_max_x = int(bb.y & 0xFFFFu);
+            int b_max_y = int(bb.y >> 16u);
+            if (b_min_x <= tile_x1 && b_max_x >= tile_x0 &&
+                b_min_y <= tile_y1 && b_max_y >= tile_y0) {
                 atomicOr(s_mask[tid >> 5u], 1u << (tid & 31u));
             }
         }
@@ -192,11 +201,12 @@ void main() {
                     uint bit = uint(findLSB(bits));
                     bits &= bits - 1u;
                     uint idx = pc.cmd_offset + chunk + (w << 5u) + bit;
-                    GpuPrim p = prims[idx];
-
-                    if (x < p.min_x || x > p.max_x || y < p.min_y || y > p.max_y) {
+                    uvec2 bb = bboxes[idx];
+                    if (x < int(bb.x & 0xFFFFu) || x > int(bb.y & 0xFFFFu) ||
+                        y < int(bb.x >> 16u)    || y > int(bb.y >> 16u)) {
                         continue;
                     }
+                    GpuPrim p = prims[idx];
 
                     uint flags = p.flags;
                     bool check_mask = (flags & FLAG_CHECK_MASK) != 0u;

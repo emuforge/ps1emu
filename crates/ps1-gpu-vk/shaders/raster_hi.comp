@@ -26,6 +26,11 @@ layout(set = 0, binding = 3, std430) buffer HiresMaskBuf {
     uint hires_mask[];
 };
 
+layout(set = 0, binding = 4, std430) readonly buffer BboxBuf {
+    // Packed 1x inclusive bbox: .x = min_x | (min_y << 16), .y = max_x | (max_y << 16)
+    uvec2 bboxes[];
+};
+
 layout(push_constant) uniform Push {
     uint cmd_offset;
     uint cmd_count;
@@ -113,8 +118,8 @@ vec3 unpack_rgb555_f(uint px) {
     return vec3(float(px & 31u), float((px >> 5u) & 31u), float((px >> 10u) & 31u));
 }
 
-// Bilinear 2x2 texel filter respecting PS1 zero-texel transparency and STP bit.
-// Returns (rgb5 in 0..31, alpha: >0 if opaque/visible, stp_bit in w: 0 or 1).
+// Bilinear 2x2 texel filter respecting PS1 zero-texel transparency.
+// Returns (rgb5 in 0..31, w = 1.0 if visible, 0.0 if transparent).
 vec4 sample_bilinear(GpuPrim p, float uf, float vf) {
     float fu = uf - 0.5;
     float fv = vf - 0.5;
@@ -128,9 +133,9 @@ vec4 sample_bilinear(GpuPrim p, float uf, float vf) {
     uint t01 = sample_texel_1x_raw(p, u0,     v0 + 1);
     uint t11 = sample_texel_1x_raw(p, u0 + 1, v0 + 1);
 
-    // Center nearest texel determines alpha cutoff and STP bit to avoid halo fringes.
-    uint center = sample_texel_1x_raw(p, int(floor(uf)), int(floor(vf)));
-    if (center == 0u) {
+    // Nearest of the 4 already-fetched texels determines alpha cutoff (zero extra VRAM load).
+    uint nearest = (wx < 0.5) ? ((wy < 0.5) ? t00 : t01) : ((wy < 0.5) ? t10 : t11);
+    if (nearest == 0u) {
         return vec4(0.0);
     }
 
@@ -139,16 +144,13 @@ vec4 sample_bilinear(GpuPrim p, float uf, float vf) {
     float w01 = (t01 != 0u) ? (1.0 - wx) * wy : 0.0;
     float w11 = (t11 != 0u) ? wx * wy : 0.0;
     float wsum = w00 + w10 + w01 + w11;
-    if (wsum <= 1e-5) {
-        return vec4(unpack_rgb555_f(center), ((center & 0x8000u) != 0u) ? 1.0 : 0.0);
-    }
     vec3 rgb = (
         unpack_rgb555_f(t00) * w00 +
         unpack_rgb555_f(t10) * w10 +
         unpack_rgb555_f(t01) * w01 +
         unpack_rgb555_f(t11) * w11
-    ) / wsum;
-    return vec4(rgb, ((center & 0x8000u) != 0u) ? 1.0 : 0.0);
+    ) / max(wsum, 1e-5);
+    return vec4(rgb, 1.0);
 }
 
 // Sample textured color with Nearest, Bilinear, or Anisotropic filtering.
@@ -204,9 +206,7 @@ bool sample_filtered_tex(
                 vec2 uv_t = vec2(uf, vf) + major * frac;
                 if (pc.filter_mode != 0u) {
                     vec4 s = sample_bilinear(p, uv_t.x, uv_t.y);
-                    // Only accumulate non-transparent samples.
-                    uint c_t = sample_texel_1x_raw(p, int(floor(uv_t.x)), int(floor(uv_t.y)));
-                    if (c_t != 0u) {
+                    if (s.w > 0.0) {
                         acc += s.xyz;
                         wsum += 1.0;
                     }
@@ -344,11 +344,11 @@ void main() {
 
         uint local_i = chunk + tid;
         if (local_i < pc.cmd_count) {
-            GpuPrim p = prims[pc.cmd_offset + local_i];
-            int p_min_x = p.min_x * s;
-            int p_min_y = p.min_y * s;
-            int p_max_x = (p.max_x + 1) * s - 1;
-            int p_max_y = (p.max_y + 1) * s - 1;
+            uvec2 bb = bboxes[pc.cmd_offset + local_i];
+            int p_min_x = int(bb.x & 0xFFFFu) * s;
+            int p_min_y = int(bb.x >> 16u) * s;
+            int p_max_x = (int(bb.y & 0xFFFFu) + 1) * s - 1;
+            int p_max_y = (int(bb.y >> 16u) + 1) * s - 1;
             if (p_min_x <= tile_x1 && p_max_x >= tile_x0 &&
                 p_min_y <= tile_y1 && p_max_y >= tile_y0) {
                 atomicOr(s_mask[tid >> 5u], 1u << (tid & 31u));
@@ -363,15 +363,15 @@ void main() {
                     uint bit = uint(findLSB(bits));
                     bits &= bits - 1u;
                     uint idx = pc.cmd_offset + chunk + (w << 5u) + bit;
-                    GpuPrim p = prims[idx];
-
-                    int p_min_x = p.min_x * s;
-                    int p_min_y = p.min_y * s;
-                    int p_max_x = (p.max_x + 1) * s - 1;
-                    int p_max_y = (p.max_y + 1) * s - 1;
+                    uvec2 bb = bboxes[idx];
+                    int p_min_x = int(bb.x & 0xFFFFu) * s;
+                    int p_min_y = int(bb.x >> 16u) * s;
+                    int p_max_x = (int(bb.y & 0xFFFFu) + 1) * s - 1;
+                    int p_max_y = (int(bb.y >> 16u) + 1) * s - 1;
                     if (x_hi < p_min_x || x_hi > p_max_x || y_hi < p_min_y || y_hi > p_max_y) {
                         continue;
                     }
+                    GpuPrim p = prims[idx];
 
                     uint flags = p.flags;
                     bool check_mask = (flags & FLAG_CHECK_MASK) != 0u;

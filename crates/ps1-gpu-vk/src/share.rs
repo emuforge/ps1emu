@@ -97,6 +97,11 @@ impl SharedRing {
         self.cursor = 0;
     }
 
+    pub(crate) fn needs_realloc(&self, needed_bytes: u64) -> bool {
+        let aligned = needed_bytes.next_multiple_of(4096);
+        self.slots.is_empty() || self.capacity_bytes < aligned
+    }
+
     /// Ensure the ring has 3 exportable buffers of at least `needed_bytes`, returning
     /// any newly created exports for `Screen::share`.
     #[allow(clippy::too_many_arguments)]
