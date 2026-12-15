@@ -100,9 +100,19 @@ pub const TRAP_B0_BASE: u32 = 0xE_1100;
 /// Base trap code for `C0` services (`0xE_1200 + fn_idx`).
 pub const TRAP_C0_BASE: u32 = 0xE_1200;
 
+/// ROM address of the `B(5Bh) ChangeClearPAD` stub (`0xBFC2_0000`), which stands apart from
+/// the others: a game's pad library takes this address from the `B0` table and calls code at
+/// fixed distances after it.
+pub const B0_5B_PC: u32 = ROM_BASE + 0x20000;
+/// Bytes after [`B0_5B_PC`] where every word returns to the caller and changes nothing.
+pub const B0_5B_SPAN: u32 = 0x900;
+
 /// Compute the ROM address of the default stub for table (`0=A0, 1=B0, 2=C0`) and index.
 #[inline]
 pub const fn stub_addr(table: u32, fn_idx: u32) -> u32 {
+    if table == 1 && fn_idx == 0x5B {
+        return B0_5B_PC;
+    }
     STUBS_BASE_PC + (table * 256 + fn_idx) * STUB_STRIDE
 }
 
@@ -313,6 +323,18 @@ pub fn build_rom(rom: &mut [u8; BIOS_ROM_BYTES]) {
             let off = stub_addr(table, fn_idx) - ROM_BASE;
             emit_words(rom, off, &[break_trap(base + fn_idx), jr(31), nop()]);
         }
+    }
+    // The place `B(5Bh)` had among them, which a `B0` table in an older savestate still names.
+    let old_5b = STUBS_BASE_PC + (256 + 0x5B) * STUB_STRIDE - ROM_BASE;
+    emit_words(rom, old_5b, &[break_trap(TRAP_B0_BASE + 0x5B), jr(31), nop()]);
+
+    // 0xBFC2_000C: after the `B(5Bh)` stub, `jr $ra; nop` over and over. A game's pad library
+    // calls `B0[5Bh] + 884h` and keeps `+ 894h`, and others call other distances. On a console
+    // these are routines of its kernel. Here a call to any of them returns and changes nothing.
+    let mut off = B0_5B_PC - ROM_BASE + 12;
+    while off < B0_5B_PC - ROM_BASE + B0_5B_SPAN + 8 {
+        emit_words(rom, off, &[jr(31), nop()]);
+        off += 8;
     }
 
     // 0xBFC7_FF32: ASCII version string (ps1emu's own identifier).
