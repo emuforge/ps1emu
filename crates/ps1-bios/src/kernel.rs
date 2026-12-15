@@ -530,6 +530,8 @@ impl KernelState {
         host.set_i_stat(0);
         host.set_i_mask(0);
         host.io_write32(0x1F80_1814, 0x0000_0000); // GP1(00h): GPU reset
+        // GP1(03h): display on, as a console's own program leaves it. Some games never send it.
+        host.io_write32(0x1F80_1814, 0x0300_0000);
         host.io_write16(0x1F80_1DAA, 0xC000); // SPU enable, unmute
         // Set Timer 1 clock source to HBlank (0x0100) so PsyQ VSync() measures scanlines accurately.
         host.io_write32(0x1F80_1114, 0x0100);
