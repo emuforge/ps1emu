@@ -33,6 +33,8 @@ pub const DELIVER_EVENT_PC: u32 = ROM_BASE + 0x05A0;
 
 /// ROM address of a routine that only returns (`jr $ra; nop`, `0xBFC0_05E0`).
 pub const RETURN_PC: u32 = ROM_BASE + 0x05E0;
+/// ROM address a routine of a game's own device returns to (`break; lw $ra; jr $ra`).
+pub const DEVICE_RET_PC: u32 = ROM_BASE + 0x0600;
 
 /// ROM base address for the 3 x 256 default `A0`/`B0`/`C0` service stubs (`0xBFC1_0000`).
 pub const STUBS_BASE_PC: u32 = ROM_BASE + 0x10000;
@@ -65,6 +67,9 @@ pub const RAM_DCB_ARRAY: u32 = 0x8000_3000;
 pub const RAM_DCB_STRINGS: u32 = 0x8000_3380;
 /// Main RAM scratch `FCB` passed to patched `dcb->firstfile` hooks.
 pub const RAM_SCRATCH_FCB: u32 = 0x8000_3400;
+/// Main RAM base address of the file blocks (`FCB`, `0x2C` bytes per file) that a game's own
+/// device is handed.
+pub const RAM_FCB_ARRAY: u32 = 0x8000_3440;
 /// Main RAM stub address for `C(06h) ExceptionHandler` (provides safe kernel-RAM
 /// target metadata at `+0x70/+0x74` for SDK patchers inspecting `GetC0Table()[0x06]`).
 pub const RAM_C0_06_STUB: u32 = 0x8000_6000;
@@ -92,6 +97,8 @@ pub const TRAP_EXEC_RET: u32 = 0xE_0006;
 pub const TRAP_DCB_FIRSTFILE: u32 = 0xE_0007;
 /// `BREAK` code that loads the next handler of a `DeliverEvent` call into `$t0` (0 when done).
 pub const TRAP_DELIVER_NEXT: u32 = 0xE_0008;
+/// Trap code: a routine of a game's own device has returned.
+pub const TRAP_DEVICE_RET: u32 = 0xE_0009;
 
 /// Base trap code for `A0` services (`0xE_1000 + fn_idx`).
 pub const TRAP_A0_BASE: u32 = 0xE_1000;
@@ -316,6 +323,14 @@ pub fn build_rom(rom: &mut [u8; BIOS_ROM_BYTES]) {
 
     // 0xBFC0_05E0: a routine that only returns.
     emit_words(rom, 0x05E0, &[jr(31), nop()]);
+
+    // 0xBFC0_0600: where a routine of a game's own device returns. The kernel finishes the
+    // call, then the caller's return address comes off the frame the kernel made.
+    emit_words(
+        rom,
+        0x0600,
+        &[break_trap(TRAP_DEVICE_RET), lw(31, 29, 24), nop(), jr(31), addiu(29, 29, 32)],
+    );
 
     // 0xBFC1_0000: 3 x 256 default service stubs (`break; jr $ra; nop`).
     for (table, base) in [(0u32, TRAP_A0_BASE), (1u32, TRAP_B0_BASE), (2u32, TRAP_C0_BASE)] {

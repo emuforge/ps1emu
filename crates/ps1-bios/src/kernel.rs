@@ -7,12 +7,13 @@ use std::collections::VecDeque;
 use crate::BiosHost;
 use crate::rom::{
     A0_DISPATCH_PC, B0_DISPATCH_PC, C0_DISPATCH_PC, DCB_FIRSTFILE_PC, DELIVER_EVENT_PC,
-    EXC_HANDLER_PC, EXEC_RET_PC, IDLE_LOOP_PC, KERNEL_EXC_STACK, RAM_A0_TABLE, RAM_B0_TABLE,
-    RAM_C0_06_STUB, RAM_C0_TABLE, RAM_DCB_ARRAY, RAM_DCB_STRINGS, RAM_EVCB_ARRAY,
-    RAM_PATCH_SCRATCH, RAM_PCB_SLOT, RAM_SCRATCH_FCB, RAM_SYSINTRP_HEADS, RAM_TCB_ARRAY, RETURN_PC,
-    RFE_EXIT_PC, ROM_FONT_BASE, ROM_VERSION_STR, TRAP_A0_BASE, TRAP_B0_BASE, TRAP_BOOT,
-    TRAP_C0_BASE, TRAP_DCB_FIRSTFILE, TRAP_DELIVER_NEXT, TRAP_EXC_ENTER, TRAP_EXC_NEXT,
-    TRAP_EXC_RFE, TRAP_EXEC_RET, TRAP_WAIT_EVENT, WAIT_EVENT_PC, jr, lui, nop, ori, stub_addr,
+    DEVICE_RET_PC, EXC_HANDLER_PC, EXEC_RET_PC, IDLE_LOOP_PC, KERNEL_EXC_STACK, RAM_A0_TABLE,
+    RAM_B0_TABLE, RAM_C0_06_STUB, RAM_C0_TABLE, RAM_DCB_ARRAY, RAM_DCB_STRINGS, RAM_EVCB_ARRAY,
+    RAM_FCB_ARRAY, RAM_PATCH_SCRATCH, RAM_PCB_SLOT, RAM_SCRATCH_FCB, RAM_SYSINTRP_HEADS,
+    RAM_TCB_ARRAY, RETURN_PC, RFE_EXIT_PC, ROM_FONT_BASE, ROM_VERSION_STR, TRAP_A0_BASE,
+    TRAP_B0_BASE, TRAP_BOOT, TRAP_C0_BASE, TRAP_DCB_FIRSTFILE, TRAP_DELIVER_NEXT, TRAP_DEVICE_RET,
+    TRAP_EXC_ENTER, TRAP_EXC_NEXT, TRAP_EXC_RFE, TRAP_EXEC_RET, TRAP_WAIT_EVENT, WAIT_EVENT_PC, jr,
+    lui, nop, ori, stub_addr,
 };
 
 /// The word `malloc` keeps after the last block of the heap.
@@ -25,6 +26,15 @@ const EVCB_SIZE: u32 = 0x1C;
 const DCB_SIZE: u32 = 0x50;
 /// Number of Device Control Block slots in the kernel DCB table.
 const DCB_COUNT: u32 = 10;
+/// The device table's first entries are the kernel's own (`tty`, `cdrom`, `bu`).
+const BUILTIN_DEVICES: u32 = 3;
+/// Size of a file block (`FCB`).
+const FCB_SIZE: u32 = 0x2C;
+/// Which call a device routine's return finishes (see `call_device`).
+const DEVICE_ADD: u32 = 1;
+const DEVICE_OPEN: u32 = 2;
+const DEVICE_TRANSFER: u32 = 3;
+const DEVICE_CLOSE: u32 = 4;
 
 /// Event status: slot free.
 const EV_FREE: u32 = 0x0000;
@@ -91,6 +101,10 @@ enum OpenFile {
         pos: u32,
         async_io: bool,
     },
+    /// A file on a device the game added itself: its routines do the work.
+    Device {
+        dcb: u32,
+    },
 }
 
 /// Directory entry discovered by ISO-9660 or memory card enumeration.
@@ -149,6 +163,7 @@ impl forge_state::Stateful for OpenFile {
             Self::Tty => 1,
             Self::Cdrom { .. } => 2,
             Self::MemCard { .. } => 3,
+            Self::Device { .. } => 4,
         };
         io.io(&mut tag);
         if io.loading() {
@@ -159,6 +174,7 @@ impl forge_state::Stateful for OpenFile {
                 3 => {
                     Self::MemCard { port: 0, blocks: Vec::new(), size: 0, pos: 0, async_io: false }
                 }
+                4 => Self::Device { dcb: 0 },
                 _ => {
                     io.fail("invalid BIOS open file descriptor");
                     return;
@@ -167,6 +183,7 @@ impl forge_state::Stateful for OpenFile {
         }
         match self {
             Self::Closed | Self::Tty => {}
+            Self::Device { dcb } => io.io(dcb),
             Self::Cdrom { lba, size, pos } => {
                 io.io(lba);
                 io.io(size);
@@ -472,6 +489,10 @@ impl KernelState {
             }
             TRAP_DELIVER_NEXT => {
                 host.regs_mut()[8] = self.deliver_callbacks.pop_front().unwrap_or(0);
+                true
+            }
+            TRAP_DEVICE_RET => {
+                self.on_device_return(host);
                 true
             }
             TRAP_WAIT_EVENT => {
@@ -2372,7 +2393,11 @@ impl KernelState {
             // undelete(filename)
             0x46 => self.svc_undelete(host, a0),
             // AddDrv / DelDrv / PrintInstalledDevices
-            0x47..=0x49 => host.regs_mut()[2] = 1,
+            // AddDevice(dcb)
+            0x47 => self.svc_add_device(host, a0),
+            // DelDevice(name)
+            0x48 => self.svc_del_device(host, a0),
+            0x49 => host.regs_mut()[2] = 1,
             // InitCard / StartCard / StopCard
             0x4A => {
                 self.card_started = false;
@@ -2703,6 +2728,10 @@ impl KernelState {
         self.last_error = 0;
         let path = read_cstr_host(host, path_ptr);
         let lower = path.to_ascii_lowercase();
+        if let Some((dcb, name_len)) = find_game_device(host.ram(), &lower) {
+            self.open_on_game_device(host, dcb, path_ptr.wrapping_add(name_len), mode);
+            return;
+        }
         let mut is_async_card = false;
         let mut card_file_missing = false;
         let entry = if lower.starts_with("tty") {
@@ -2808,6 +2837,7 @@ impl KernelState {
             return;
         };
         match file {
+            OpenFile::Device { dcb } => self.transfer_on_game_device(host, dcb, fd, 1, dst, len),
             OpenFile::Cdrom { lba, size, mut pos } => {
                 let to_read = len.min(size.saturating_sub(pos));
                 let mut raw = [0u8; 2352];
@@ -2875,6 +2905,7 @@ impl KernelState {
             return;
         };
         match file {
+            OpenFile::Device { dcb } => self.transfer_on_game_device(host, dcb, fd, 2, src, len),
             OpenFile::Tty => {
                 for i in 0..len {
                     let b = host.mem_read8(src.wrapping_add(i));
@@ -2969,7 +3000,126 @@ impl KernelState {
         host.regs_mut()[2] = u32::from(undelete_memcard_file(host, port, fname));
     }
 
+    /// `B(47h) AddDevice(dcb)`: the game's device block goes into the device table and its
+    /// start routine runs. The call answers 1 whatever that routine answers.
+    fn svc_add_device<H: BiosHost>(&mut self, host: &mut H, src: u32) {
+        let ram = host.ram_mut();
+        let free = (BUILTIN_DEVICES..DCB_COUNT)
+            .map(|idx| RAM_DCB_ARRAY + idx * DCB_SIZE)
+            .find(|&dcb| read_ram32(ram, dcb) == 0);
+        let Some(dcb) = free else {
+            host.regs_mut()[2] = 0;
+            return;
+        };
+        for off in (0..DCB_SIZE).step_by(4) {
+            let word = read_ram32(ram, src.wrapping_add(off));
+            write_ram32(ram, dcb + off, word);
+        }
+        let start = read_ram32(ram, dcb + 0x10);
+        if start == 0 {
+            host.regs_mut()[2] = 1;
+            return;
+        }
+        call_device(host, start, DEVICE_ADD, 0, [0, 0, 0]);
+    }
+
+    /// `B(48h) DelDevice(name)`: a device the game added leaves the table. The built-in ones
+    /// stay.
+    fn svc_del_device<H: BiosHost>(&mut self, host: &mut H, name_ptr: u32) {
+        let name = read_cstr_host(host, name_ptr).to_ascii_lowercase();
+        if let Some((dcb, _)) = find_game_device(host.ram(), &format!("{name}:")) {
+            write_ram32(host.ram_mut(), dcb, 0);
+        }
+        host.regs_mut()[2] = 1;
+    }
+
+    /// `open` on a device the game added: a file block is filled in and the device's open
+    /// routine runs as `open(fcb, name after the colon, mode)`.
+    fn open_on_game_device<H: BiosHost>(&mut self, host: &mut H, dcb: u32, name: u32, mode: u32) {
+        let free =
+            self.files.iter().enumerate().skip(2).find(|(_, f)| matches!(f, OpenFile::Closed));
+        let Some((fd, _)) = free else {
+            self.last_error = 24; // EMFILE
+            host.regs_mut()[2] = 0xFFFF_FFFF;
+            return;
+        };
+        self.files[fd] = OpenFile::Device { dcb };
+        let fd = fd as u32;
+        let fcb = RAM_FCB_ARRAY + fd * FCB_SIZE;
+        let ram = host.ram_mut();
+        for off in (0..FCB_SIZE).step_by(4) {
+            write_ram32(ram, fcb + off, 0);
+        }
+        write_ram32(ram, fcb, mode);
+        write_ram32(ram, fcb + 0x1C, dcb);
+        let open = read_ram32(ram, dcb + 0x14);
+        if open == 0 {
+            host.regs_mut()[2] = fd;
+            return;
+        }
+        call_device(host, open, DEVICE_OPEN, fd, [fcb, name, mode]);
+    }
+
+    /// `read` and `write` on a device the game added: the buffer and the length go into the
+    /// file block and the device's transfer routine runs as `inout(fcb, 1 or 2)`. What it
+    /// answers is what the call answers.
+    fn transfer_on_game_device<H: BiosHost>(
+        &mut self,
+        host: &mut H,
+        dcb: u32,
+        fd: u32,
+        cmd: u32,
+        buf: u32,
+        len: u32,
+    ) {
+        let fcb = RAM_FCB_ARRAY + fd * FCB_SIZE;
+        let ram = host.ram_mut();
+        write_ram32(ram, fcb + 0x08, buf);
+        write_ram32(ram, fcb + 0x0C, len);
+        let inout = read_ram32(ram, dcb + 0x18);
+        if inout == 0 {
+            host.regs_mut()[2] = 0xFFFF_FFFF;
+            return;
+        }
+        call_device(host, inout, DEVICE_TRANSFER, fd, [fcb, cmd, len]);
+    }
+
+    /// A routine of a game's own device has returned: finish the call that ran it. The frame
+    /// `call_device` made says which call that was.
+    fn on_device_return<H: BiosHost>(&mut self, host: &mut H) {
+        let sp = host.regs()[29];
+        let kind = host.mem_read32(sp.wrapping_add(16));
+        let fd = host.mem_read32(sp.wrapping_add(20));
+        let answer = host.regs()[2];
+        let result = match kind {
+            DEVICE_ADD => 1,
+            DEVICE_OPEN if answer == 0 => fd,
+            DEVICE_OPEN => {
+                if let Some(slot) = self.files.get_mut(fd as usize) {
+                    *slot = OpenFile::Closed;
+                }
+                0xFFFF_FFFF
+            }
+            DEVICE_CLOSE => {
+                if let Some(slot) = self.files.get_mut(fd as usize) {
+                    *slot = OpenFile::Closed;
+                }
+                fd
+            }
+            _ => answer,
+        };
+        host.regs_mut()[2] = result;
+    }
+
     fn svc_close<H: BiosHost>(&mut self, host: &mut H, fd: u32) {
+        if let Some(OpenFile::Device { dcb }) = self.files.get(fd as usize).cloned() {
+            let close = read_ram32(host.ram(), dcb + 0x1C);
+            if close != 0 {
+                let fcb = RAM_FCB_ARRAY + fd * FCB_SIZE;
+                call_device(host, close, DEVICE_CLOSE, fd, [fcb, 0, 0]);
+                return;
+            }
+        }
         if let Some(slot) = self.files.get_mut(fd as usize)
             && fd >= 2
         {
@@ -2984,6 +3134,37 @@ impl KernelState {
 // =============================================================================
 // RAM, ISO-9660, PS-X EXE, Memory Card, and C-string helpers
 // =============================================================================
+
+/// Finds the device a game added whose name begins `path` (`name:` or `name` and digits,
+/// then `:`). Answers its device block and how many bytes of the path the name and the colon
+/// take. The kernel's own devices are never answered.
+fn find_game_device(ram: &[u8], lower_path: &str) -> Option<(u32, u32)> {
+    let colon = lower_path.find(':')?;
+    let name = lower_path[..colon].trim_end_matches(|c: char| c.is_ascii_digit());
+    (BUILTIN_DEVICES..DCB_COUNT).map(|idx| RAM_DCB_ARRAY + idx * DCB_SIZE).find_map(|dcb| {
+        let name_ptr = read_ram32(ram, dcb);
+        (name_ptr != 0 && read_cstr(ram, name_ptr).eq_ignore_ascii_case(name))
+            .then_some((dcb, colon as u32 + 1))
+    })
+}
+
+/// Runs a routine of a game's own device and comes back through `DEVICE_RET_PC`. The frame it
+/// makes on the caller's stack keeps the return address, which call this is and its file, so
+/// nothing of it lives outside the console's own memory.
+fn call_device<H: BiosHost>(host: &mut H, routine: u32, kind: u32, fd: u32, args: [u32; 3]) {
+    let regs = host.regs_mut();
+    let sp = regs[29].wrapping_sub(32);
+    let ra = regs[31];
+    regs[29] = sp;
+    regs[4] = args[0];
+    regs[5] = args[1];
+    regs[6] = args[2];
+    regs[31] = DEVICE_RET_PC;
+    host.mem_write32(sp.wrapping_add(16), kind);
+    host.mem_write32(sp.wrapping_add(20), fd);
+    host.mem_write32(sp.wrapping_add(24), ra);
+    host.set_pc(routine);
+}
 
 #[inline]
 fn ram_idx(addr: u32, mask: u32) -> usize {

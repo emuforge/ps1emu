@@ -1752,4 +1752,139 @@ mod tests {
         assert_eq!(host.cdrom_settled, 1, "the drive is brought to rest once");
         assert_eq!(host.i_stat, 0x0041, "only the drive's interrupt is taken back");
     }
+
+    /// Writes a device block as a game hands it to `AddDevice`: a name and four routines.
+    fn write_game_device(host: &mut MockHost) -> u32 {
+        let dcb = 0x10_0000usize;
+        host.ram[0x10_0100..0x10_0104].copy_from_slice(b"sio\0");
+        for (off, word) in [
+            (0x00, 0x8010_0100u32),
+            (0x04, 0x0000_0003),
+            (0x08, 1),
+            (0x10, 0x8010_1000),
+            (0x14, 0x8010_2000),
+            (0x18, 0x8010_3000),
+            (0x1C, 0x8010_4000),
+        ] {
+            host.ram[dcb + off..dcb + off + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        0x8010_0000
+    }
+
+    fn word(host: &MockHost, addr: u32) -> u32 {
+        let a = (addr & 0x1F_FFFF) as usize;
+        u32::from_le_bytes(host.ram[a..a + 4].try_into().unwrap())
+    }
+
+    /// Adds the game's device and opens `sio:` on it, the routines answering 0.
+    fn open_game_device(bios: &mut Bios, host: &mut MockHost) -> u32 {
+        host.regs[4] = write_game_device(host);
+        host.regs[29] = 0x801F_FF00;
+        assert!(bios.handle_trap(host, rom::TRAP_B0_BASE + 0x47));
+        host.regs[2] = 0;
+        assert!(bios.handle_trap(host, rom::TRAP_DEVICE_RET));
+        host.regs[29] = 0x801F_FF00;
+
+        host.ram[0x10_0200..0x10_0205].copy_from_slice(b"sio:\0");
+        host.regs[4] = 0x8010_0200;
+        host.regs[5] = 0x8001;
+        assert!(bios.handle_trap(host, rom::TRAP_B0_BASE + 0x32));
+        let fcb = host.regs[4];
+        host.regs[2] = 0;
+        assert!(bios.handle_trap(host, rom::TRAP_DEVICE_RET));
+        host.regs[29] = 0x801F_FF00;
+        fcb
+    }
+
+    #[test]
+    fn add_device_runs_the_devices_start_routine_and_answers_one() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        host.regs[4] = write_game_device(&mut host);
+        host.regs[29] = 0x801F_FF00;
+        host.regs[31] = 0x8002_0000;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x47));
+        assert_eq!(host.pc, 0x8010_1000, "the device's start routine runs");
+        assert_eq!(host.regs[31], rom::DEVICE_RET_PC, "and comes back to the kernel");
+
+        // The routine answers something of its own; the call answers 1 and goes back.
+        host.regs[2] = 0x109;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_DEVICE_RET));
+        assert_eq!(host.regs[2], 1);
+        assert_eq!(word(&host, host.regs[29] + 24), 0x8002_0000, "the caller's return address");
+    }
+
+    #[test]
+    fn open_on_a_games_own_device_runs_its_open_routine() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        host.regs[4] = write_game_device(&mut host);
+        host.regs[29] = 0x801F_FF00;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x47));
+        assert!(bios.handle_trap(&mut host, rom::TRAP_DEVICE_RET));
+        host.regs[29] = 0x801F_FF00;
+
+        host.ram[0x10_0200..0x10_0205].copy_from_slice(b"sio:\0");
+        host.regs[4] = 0x8010_0200;
+        host.regs[5] = 0x8001;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x32));
+        assert_eq!(host.pc, 0x8010_2000, "the device's open routine runs");
+        let fcb = host.regs[4];
+        assert_eq!(word(&host, fcb), 0x8001, "the file block holds the mode");
+        assert_eq!(host.regs[5], 0x8010_0204, "the name after the colon");
+        assert_eq!(host.regs[6], 0x8001);
+
+        host.regs[2] = 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_DEVICE_RET));
+        assert_eq!(host.regs[2], 2, "the first free file");
+    }
+
+    #[test]
+    fn read_on_a_games_own_device_runs_its_transfer_routine() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+        let fcb = open_game_device(&mut bios, &mut host);
+
+        host.regs[4] = 2;
+        host.regs[5] = 0x8010_0300;
+        host.regs[6] = 8;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x34));
+        assert_eq!(host.pc, 0x8010_3000, "the device's transfer routine runs");
+        assert_eq!((host.regs[4], host.regs[5]), (fcb, 1), "with the file block, to read");
+        assert_eq!(word(&host, fcb + 8), 0x8010_0300);
+        assert_eq!(word(&host, fcb + 12), 8);
+
+        // What the routine answers is what the call answers.
+        host.regs[2] = 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_DEVICE_RET));
+        assert_eq!(host.regs[2], 0);
+    }
+
+    #[test]
+    fn close_on_a_games_own_device_runs_its_close_routine_and_frees_the_file() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+        let fcb = open_game_device(&mut bios, &mut host);
+
+        host.regs[4] = 2;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x36));
+        assert_eq!(host.pc, 0x8010_4000, "the device's close routine runs");
+        assert_eq!(host.regs[4], fcb);
+        host.regs[2] = 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_DEVICE_RET));
+        assert_eq!(host.regs[2], 2);
+
+        // The file is free again: a read on it fails without running the device.
+        host.pc = 0;
+        host.regs[4] = 2;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x34));
+        assert_eq!(host.regs[2], 0xFFFF_FFFF);
+        assert_eq!(host.pc, 0);
+    }
 }
