@@ -1579,6 +1579,27 @@ mod tests {
     }
 
     #[test]
+    fn exec_keeps_the_callers_stack_when_the_stack_base_is_zero() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // A header whose stack base a game cleared, and whose stack offset is what came off
+        // the disc.
+        let hdr = 0x1F_FF80usize;
+        host.ram[hdr..hdr + 4].copy_from_slice(&0x800B_C190u32.to_le_bytes());
+        host.ram[hdr + 0x20..hdr + 0x24].copy_from_slice(&0u32.to_le_bytes());
+        host.ram[hdr + 0x24..hdr + 0x28].copy_from_slice(&0xC90C_DF20u32.to_le_bytes());
+        host.regs[4] = 0x801F_FF80;
+        host.regs[29] = 0x801F_FF58;
+        host.regs[30] = 0x8020_0000;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x43));
+        assert_eq!(host.pc, 0x800B_C190);
+        assert_eq!(host.regs[29], 0x801F_FF58);
+        assert_eq!(host.regs[30], 0x8020_0000);
+    }
+
+    #[test]
     fn load_exec_leaves_the_drive_at_rest() {
         let mut bios = Bios::new();
         let mut host = MockHost::new();

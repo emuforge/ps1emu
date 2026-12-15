@@ -1769,7 +1769,8 @@ impl KernelState {
                 regs[16] = a0;
                 regs[28] = gp;
                 regs[31] = EXEC_RET_PC;
-                if sp != 0 {
+                // The caller's stack stays when the base is 0, whatever the offset holds.
+                if sp_base != 0 {
                     regs[29] = sp;
                     regs[30] = sp;
                 }
