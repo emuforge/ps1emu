@@ -27,6 +27,11 @@ const LEAD_IN_SECTORS: u32 = 2 * SECTORS_PER_SECOND;
 
 /// Standard command first-response (`INT3`/`INT5`) latency in CPU cycles.
 const CMD_ACK_CYCLES: u64 = 25_000;
+/// What a seek takes for each sector of distance, on top of one sector's time. A seek across a
+/// whole disc (about 330,000 sectors) then takes some 0.6 s.
+const SEEK_CYCLES_PER_SECTOR: u64 = 60;
+/// The longest distance a seek is charged for.
+const SEEK_MAX_SECTORS: u64 = 330_000;
 /// Longer first-response latency for `Init` and `ReadTOC`.
 const CMD_INIT_ACK_CYCLES: u64 = 50_000;
 /// Delay between `HCLRCTL` interrupt acknowledge and promoting the next queued interrupt.
@@ -1289,6 +1294,25 @@ impl Cdrom {
         core::mem::take(&mut self.irq_requested)
     }
 
+    /// How long a seek to `target` takes: the time of one sector at the drive's speed, for the
+    /// head to find its place, and more the further it goes.
+    fn seek_cycles(&self, target: u32) -> u64 {
+        let distance = u64::from(self.current_lba.abs_diff(target)).min(SEEK_MAX_SECTORS);
+        self.sector_period_cycles() + distance * SEEK_CYCLES_PER_SECTOR
+    }
+
+    /// A command that moves the drive came while a seek was underway: the seek ends here, with
+    /// no answer of its own, and the drive is where the seek was going.
+    fn supersede_seek(&mut self) {
+        if let Some(SecondStage::SeekL(target) | SecondStage::SeekP(target)) = self.second_stage {
+            self.second_stage = None;
+            self.second_due_cycle = u64::MAX;
+            self.seeking = false;
+            self.current_lba = target;
+            self.xa.reset();
+        }
+    }
+
     #[inline]
     fn sector_period_cycles(&self) -> u64 {
         if (self.mode & 0x80) != 0 { CYCLES_PER_SECTOR_2X } else { CYCLES_PER_SECTOR_1X }
@@ -1337,6 +1361,7 @@ impl Cdrom {
                     self.enqueue_response(5, &[stat | 0x01, 0x80]);
                     return;
                 }
+                self.supersede_seek();
                 let track_param = if pcount >= 1 { params[0] } else { 0 };
                 if track_param != 0 {
                     let Some(tnum) = from_bcd(track_param) else {
@@ -1391,6 +1416,7 @@ impl Cdrom {
                     self.enqueue_response(5, &[stat | 0x01, 0x80]);
                     return;
                 }
+                self.supersede_seek();
                 if self.setloc_pending {
                     self.current_lba = self.setloc_lba;
                     self.setloc_pending = false;
@@ -1422,6 +1448,7 @@ impl Cdrom {
             }
             // 0x08 Stop
             0x08 => {
+                self.supersede_seek();
                 self.drive_mode = DriveMode::Idle;
                 self.seeking = false;
                 self.xa_playing = false;
@@ -1433,6 +1460,7 @@ impl Cdrom {
             }
             // 0x09 Pause
             0x09 => {
+                self.supersede_seek();
                 let first_stat = self.stat_byte();
                 let was_active = self.drive_mode != DriveMode::Idle;
                 self.drive_mode = DriveMode::Idle;
@@ -1582,6 +1610,7 @@ impl Cdrom {
                     self.enqueue_response(5, &[stat | 0x01, 0x80]);
                     return;
                 }
+                self.supersede_seek();
                 let target = if self.setloc_pending {
                     self.setloc_pending = false;
                     self.setloc_lba
@@ -1600,7 +1629,7 @@ impl Cdrom {
                 } else {
                     SecondStage::SeekP(target)
                 });
-                self.second_due_cycle = self.current_cycle.saturating_add(40_000);
+                self.second_due_cycle = self.current_cycle.saturating_add(self.seek_cycles(target));
             }
             // 0x19 Test(sub, ...)
             0x19 => {
@@ -2421,20 +2450,126 @@ mod tests {
         cd.write8(1, 0x16);
         cd.step_to(90_000);
         assert_eq!(ack_int(&mut cd).0, 3);
-        cd.step_to(140_000);
+        // The seek takes a sector's time and a little for the distance.
+        let sought = 140_000 + CYCLES_PER_SECTOR_1X;
+        cd.step_to(sought);
         assert_eq!(ack_int(&mut cd).0, 2);
 
         // Play() with no track parameter must adopt track 2 as play_track, not auto-pause on LBA 2.
         cd.write8(0, 0);
         cd.write8(1, 0x03);
-        cd.step_to(170_000);
+        cd.step_to(sought + 30_000);
         assert_eq!(ack_int(&mut cd).0, 3);
 
-        cd.step_to(170_000 + CYCLES_PER_SECTOR_1X + 1_000);
+        cd.step_to(sought + 30_000 + CYCLES_PER_SECTOR_1X + 1_000);
         assert_eq!(cd.current_lba(), 3, "Play after SeekP must advance instead of auto-pausing");
         let mut samples = Vec::new();
         cd.drain_audio(|l, r| samples.push((l, r)));
         assert_eq!(samples.len(), 588);
+    }
+
+    /// A drive with a data disc of `end` sectors, the first 32 of them real, and all
+    /// interrupts on.
+    fn drive_with_disc(end: u32) -> Cdrom {
+        let mut cd = Cdrom::new();
+        let sectors = (0..32).map(|lba| make_mode2_sector(lba, (lba + 0x40) as u8)).collect();
+        cd.insert_memory_disc(
+            vec![Track { number: 1, kind: TrackKind::Data, pause: 0, start: 0, end }],
+            sectors,
+        );
+        cd.write8(0, 1);
+        cd.write8(2, 0x1F);
+        cd
+    }
+
+    /// Sends `Setloc` to a BCD minute, second and sector and takes its answer.
+    fn setloc(cd: &mut Cdrom, at: u64, msf: [u8; 3]) {
+        cd.write8(0, 0);
+        for b in msf {
+            cd.write8(2, b);
+        }
+        cd.write8(1, 0x02);
+        cd.step_to(at + 30_000);
+        assert_eq!(ack_int(cd).0, 3);
+    }
+
+    /// How long a `SeekL` to `msf` takes from its first answer to its second.
+    fn seek_time(msf: [u8; 3]) -> u64 {
+        let mut cd = drive_with_disc(300_000);
+        setloc(&mut cd, 0, msf);
+        cd.write8(0, 0);
+        cd.write8(1, 0x15);
+        cd.step_to(60_000);
+        assert_eq!(ack_int(&mut cd).0, 3);
+        let mut now = 60_000;
+        while cd.read8(3) & 7 == 0 {
+            now += 10_000;
+            assert!(now < 100_000_000, "the seek never ends");
+            cd.step_to(now);
+        }
+        assert_eq!(ack_int(&mut cd).0, 2);
+        now - 60_000
+    }
+
+    #[test]
+    fn a_short_seek_is_still_underway_when_setmode_and_a_read_follow_it() {
+        // Formula 1 Championship Edition seeks two sectors on, and sends Setmode 66,800 cycles
+        // after the seek and ReadN 25,600 after that. It takes the next interrupt for Setmode's.
+        let mut cd = drive_with_disc(32);
+        setloc(&mut cd, 0, [0x00, 0x02, 0x02]);
+        let t0 = 40_000;
+        cd.step_to(t0);
+        cd.write8(0, 0);
+        cd.write8(1, 0x15);
+        cd.step_to(t0 + 30_000);
+        assert_eq!(ack_int(&mut cd).0, 3);
+
+        cd.step_to(t0 + 66_800);
+        cd.write8(0, 0);
+        cd.write8(2, 0x80);
+        cd.write8(1, 0x0E);
+        cd.step_to(t0 + 92_400);
+        assert_eq!(ack_int(&mut cd).0, 3, "Setmode's answer, not the end of the seek");
+        cd.write8(0, 0);
+        cd.write8(1, 0x06);
+        cd.step_to(t0 + 122_400);
+        assert_eq!(ack_int(&mut cd).0, 3);
+
+        // The read runs at the double speed Setmode asked for, from where the seek was going.
+        cd.step_to(t0 + 122_400 + CYCLES_PER_SECTOR_2X);
+        assert_eq!(ack_int(&mut cd).0, 1);
+        cd.write8(0, 0);
+        cd.write8(3, 0x80);
+        assert_eq!(cd.read_dma_word(), 0x4544_4342, "sector 2");
+    }
+
+    #[test]
+    fn a_read_sent_during_a_seek_starts_at_the_seeks_target() {
+        let mut cd = drive_with_disc(32);
+        setloc(&mut cd, 0, [0x00, 0x02, 0x16]);
+        cd.write8(0, 0);
+        cd.write8(1, 0x15);
+        cd.step_to(60_000);
+        assert_eq!(ack_int(&mut cd).0, 3);
+
+        cd.write8(0, 0);
+        cd.write8(1, 0x06);
+        cd.step_to(90_000);
+        assert_eq!(ack_int(&mut cd).0, 3);
+        cd.step_to(90_000 + CYCLES_PER_SECTOR_1X);
+        assert_eq!(ack_int(&mut cd).0, 1, "a sector, and no end of the seek before it");
+        cd.write8(0, 0);
+        cd.write8(3, 0x80);
+        assert_eq!(cd.read_dma_word(), 0x5352_5150, "sector 16");
+    }
+
+    #[test]
+    fn a_seek_across_the_disc_takes_longer_than_one_to_the_next_sector() {
+        let near = seek_time([0x00, 0x02, 0x02]);
+        let far = seek_time([0x60, 0x00, 0x00]);
+        assert!(near >= CYCLES_PER_SECTOR_1X, "a seek waits at least for a sector: {near}");
+        assert!(far > near * 10, "near {near}, far {far}");
+        assert!(far < CPU_CLOCK_HZ, "and less than a second: {far}");
     }
 
     #[test]
@@ -2948,7 +3083,7 @@ mod tests {
         cycle += 30_000;
         cd.step_to(cycle);
         assert_eq!(ack_int(&mut cd).0, 3);
-        cycle += 60_000;
+        cycle += 60_000 + CYCLES_PER_SECTOR_1X;
         cd.step_to(cycle);
         assert_eq!(ack_int(&mut cd).0, 2);
         assert_eq!(query_getlocp(&mut cd, &mut cycle), vec![1, 1, 0, 0, 5, 0, 2, 5]);
