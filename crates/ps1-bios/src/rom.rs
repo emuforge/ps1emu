@@ -31,6 +31,9 @@ pub const DCB_FIRSTFILE_PC: u32 = ROM_BASE + 0x0580;
 /// ROM address of the `B(07h) DeliverEvent` loop that calls event handlers before it returns.
 pub const DELIVER_EVENT_PC: u32 = ROM_BASE + 0x05A0;
 
+/// ROM address of a routine that only returns (`jr $ra; nop`, `0xBFC0_05E0`).
+pub const RETURN_PC: u32 = ROM_BASE + 0x05E0;
+
 /// ROM base address for the 3 x 256 default `A0`/`B0`/`C0` service stubs (`0xBFC1_0000`).
 pub const STUBS_BASE_PC: u32 = ROM_BASE + 0x10000;
 /// Stride in bytes of each service stub (`break; jr $ra; nop` = 12 bytes).
@@ -300,6 +303,9 @@ pub fn build_rom(rom: &mut [u8; BIOS_ROM_BYTES]) {
             addiu(29, 29, 24),             // 0x05D0
         ],
     );
+
+    // 0xBFC0_05E0: a routine that only returns.
+    emit_words(rom, 0x05E0, &[jr(31), nop()]);
 
     // 0xBFC1_0000: 3 x 256 default service stubs (`break; jr $ra; nop`).
     for (table, base) in [(0u32, TRAP_A0_BASE), (1u32, TRAP_B0_BASE), (2u32, TRAP_C0_BASE)] {

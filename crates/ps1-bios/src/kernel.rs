@@ -9,7 +9,7 @@ use crate::rom::{
     A0_DISPATCH_PC, B0_DISPATCH_PC, C0_DISPATCH_PC, DCB_FIRSTFILE_PC, DELIVER_EVENT_PC,
     EXC_HANDLER_PC, EXEC_RET_PC, IDLE_LOOP_PC, KERNEL_EXC_STACK, RAM_A0_TABLE, RAM_B0_TABLE,
     RAM_C0_06_STUB, RAM_C0_TABLE, RAM_DCB_ARRAY, RAM_DCB_STRINGS, RAM_EVCB_ARRAY,
-    RAM_PATCH_SCRATCH, RAM_PCB_SLOT, RAM_SCRATCH_FCB, RAM_SYSINTRP_HEADS, RAM_TCB_ARRAY,
+    RAM_PATCH_SCRATCH, RAM_PCB_SLOT, RAM_SCRATCH_FCB, RAM_SYSINTRP_HEADS, RAM_TCB_ARRAY, RETURN_PC,
     RFE_EXIT_PC, ROM_FONT_BASE, ROM_VERSION_STR, TRAP_A0_BASE, TRAP_B0_BASE, TRAP_BOOT,
     TRAP_C0_BASE, TRAP_DCB_FIRSTFILE, TRAP_DELIVER_NEXT, TRAP_EXC_ENTER, TRAP_EXC_NEXT,
     TRAP_EXC_RFE, TRAP_EXEC_RET, TRAP_WAIT_EVENT, WAIT_EVENT_PC, jr, lui, nop, ori, stub_addr,
@@ -748,6 +748,12 @@ impl KernelState {
     }
 
     fn on_exception_next<H: BiosHost>(&mut self, host: &mut H) {
+        // Entries passed in this call without a handler to run. A chain that a game has
+        // overwritten can loop: past this many, go back to the guest through a routine that
+        // only returns, and walk on at the next call. The guest stays in its exception
+        // handler, as on a console, and the host is not held.
+        const CHAIN_STEPS: u32 = 64;
+        let mut steps = 0u32;
         loop {
             match self.exc_phase.clone() {
                 ExcPhase::SysIntCheck { prio, node } => {
@@ -760,6 +766,11 @@ impl KernelState {
                     // If func1 == 0, treat as not matched and advance.
                     let next = read_ram32(host.ram(), node);
                     self.exc_phase = self.advance_sysintrp(host.ram(), prio, next);
+                    steps += 1;
+                    if steps > CHAIN_STEPS {
+                        host.regs_mut()[8] = RETURN_PC;
+                        return;
+                    }
                 }
                 ExcPhase::SysIntAfterCheck { prio, node } => {
                     let matched = host.regs()[2] != 0; // $v0 from func1
@@ -781,6 +792,11 @@ impl KernelState {
                     let next = read_ram32(host.ram(), node);
                     if next != 0 {
                         self.exc_phase = ExcPhase::SyscallIntCheck { node: next };
+                        steps += 1;
+                        if steps > CHAIN_STEPS {
+                            host.regs_mut()[8] = RETURN_PC;
+                            return;
+                        }
                     } else {
                         self.handle_builtin_syscall_on_tcb(host);
                         self.exc_phase = ExcPhase::Done;

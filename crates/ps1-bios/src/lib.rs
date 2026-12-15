@@ -956,6 +956,29 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupt_chain_that_loops_does_not_stop_the_host() {
+        // A game that overwrites low RAM can leave a chain entry that names itself and has no
+        // handler. A console then never leaves its exception handler. Neither does ours, but
+        // each call of ours comes back, so the frames go on.
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+        let heads = u32::from_le_bytes(host.ram[0x100..0x104].try_into().unwrap());
+        let heads = (heads & 0x1F_FFFF) as usize;
+        host.ram[heads..heads + 4].copy_from_slice(&0x8001_1000u32.to_le_bytes());
+        host.ram[0x1_1000..0x1_1004].copy_from_slice(&0x8001_1000u32.to_le_bytes());
+
+        host.i_stat = 1;
+        host.i_mask = 1;
+        host.pc = rom::EXC_HANDLER_PC;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_ENTER));
+        for _ in 0..3 {
+            assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_NEXT));
+            assert_eq!(host.regs[8], rom::RETURN_PC);
+        }
+    }
+
+    #[test]
     fn realloc_keeps_the_address_of_a_block_that_shrinks() {
         let mut bios = Bios::new();
         let mut host = MockHost::new();
