@@ -1462,8 +1462,9 @@ impl KernelState {
             0x24 => {
                 let hay = read_cstr_bytes_host(host, a0);
                 let needle = read_cstr_bytes_host(host, a1);
+                // An empty string is not found, as a console answers.
                 let found = if needle.is_empty() {
-                    Some(0)
+                    None
                 } else {
                     hay.windows(needle.len()).position(|w| w == needle.as_slice())
                 };
