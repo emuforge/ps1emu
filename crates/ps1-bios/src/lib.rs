@@ -299,6 +299,7 @@ mod tests {
         mc_data: [Vec<u8>; 2],
         tty: Vec<u8>,
         disc: Vec<(u32, [u8; 2048])>,
+        gp1: Vec<u32>,
     }
 
     impl MockHost {
@@ -321,6 +322,7 @@ mod tests {
                 mc_data: [vec![0u8; 128 * 1024], vec![0u8; 128 * 1024]],
                 tty: Vec::new(),
                 disc: Vec::new(),
+                gp1: Vec::new(),
             }
         }
     }
@@ -388,7 +390,11 @@ mod tests {
         fn io_read32(&mut self, _phys_addr: u32) -> u32 {
             0
         }
-        fn io_write32(&mut self, _phys_addr: u32, _val: u32) {}
+        fn io_write32(&mut self, phys_addr: u32, val: u32) {
+            if phys_addr == 0x1F80_1814 {
+                self.gp1.push(val);
+            }
+        }
         fn io_read16(&mut self, _phys_addr: u32) -> u16 {
             0
         }
@@ -1048,6 +1054,17 @@ mod tests {
         assert_eq!(boot(b"PS-X EXE"), (0x8001_0000, 0x1234_5678));
         assert_eq!(boot(b"SCE EXE\0"), (0x8001_0000, 0x1234_5678));
         assert_eq!(boot(b"NOT EXE\0"), (rom::IDLE_LOOP_PC, 0));
+    }
+
+    #[test]
+    fn boot_leaves_the_display_on() {
+        // A console's own program resets the GPU and then turns the display on (GP1(03h) with
+        // 0) before a game starts. Games that never send GP1(03h) themselves count on it.
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        assert!(bios.handle_trap(&mut host, rom::TRAP_BOOT));
+        let reset = host.gp1.iter().rposition(|&w| w >> 24 == 0x00).expect("a GPU reset");
+        assert_eq!(host.gp1[reset + 1..], [0x0300_0000]);
     }
 
     #[test]
