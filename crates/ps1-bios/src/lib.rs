@@ -805,6 +805,25 @@ mod tests {
     }
 
     #[test]
+    fn pad_buffers_shorter_than_four_bytes_are_still_written() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // InitPAD(buf1, 2, buf2, 2), then StartPAD.
+        host.regs[4] = 0x8001_0000;
+        host.regs[5] = 2;
+        host.regs[6] = 0x8001_0020;
+        host.regs[7] = 2;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x12));
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x13));
+
+        // A pad in port 1 with nothing held but one button, and no pad in port 2.
+        assert_eq!(host.ram[0x1_0000..0x1_0004], [0x00, 0x41, 0xFF, 0xBF]);
+        assert_eq!(host.ram[0x1_0020], 0xFF);
+    }
+
+    #[test]
     fn bzero_and_memset_write_nothing_for_a_negative_length_or_a_null_pointer() {
         let mut bios = Bios::new();
         let mut host = MockHost::new();
