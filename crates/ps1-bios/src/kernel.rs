@@ -2219,6 +2219,8 @@ impl KernelState {
             // StartPad()
             0x13 => {
                 self.pad_started = true;
+                // StartPAD turns the pad's auto-clear on: a ChangeClearPAD(0) after it answers 1.
+                self.pad_auto_clear = true;
                 host.set_i_mask(host.i_mask() | 1); // ensure VBlank IRQ0 enabled
                 self.poll_pads_into_ram(host);
                 // Returns with interrupts on, as ExitCriticalSection leaves them.
