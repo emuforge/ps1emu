@@ -847,6 +847,59 @@ mod tests {
     }
 
     #[test]
+    fn change_clear_pad_after_start_pad_returns_one() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+        host.regs[4] = 0x8001_0000;
+        host.regs[5] = 0x22;
+        host.regs[6] = 0x8001_0040;
+        host.regs[7] = 0x22;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x12));
+
+        // Before StartPAD the flag is off.
+        host.regs[4] = 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x5B));
+        assert_eq!(host.regs[2], 0);
+
+        // StartPAD turns it on, and ChangeClearPAD(0) answers what it was.
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x13));
+        host.regs[4] = 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x5B));
+        assert_eq!(host.regs[2], 1);
+        host.regs[4] = 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x5B));
+        assert_eq!(host.regs[2], 0);
+    }
+
+    #[test]
+    fn code_reached_from_change_clear_pads_address_returns_and_traps_nothing() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+        let entry = u32::from_le_bytes(host.ram[0x600 + 0x5B * 4..][..4].try_into().unwrap());
+        assert_eq!(entry, rom::stub_addr(1, 0x5B));
+        let word = |at: u32| {
+            let off = (at - rom::ROM_BASE) as usize;
+            u32::from_le_bytes(bios.rom()[off..off + 4].try_into().unwrap())
+        };
+        // The call itself.
+        assert_eq!(word(entry), rom::break_trap(rom::TRAP_B0_BASE + 0x5B));
+        // A game's pad library calls entry + 884h and keeps entry + 894h for later. A call to
+        // any word after the stub runs `jr $ra` within two instructions, and no `break`.
+        for at in (entry + 12..entry + rom::B0_5B_SPAN).step_by(4) {
+            let (w0, w1) = (word(at), word(at + 4));
+            assert!(
+                (w0 == rom::jr(31) && w1 == rom::nop()) || (w0 == rom::nop() && w1 == rom::jr(31)),
+                "at +{:X}h",
+                at - entry
+            );
+        }
+        assert_eq!(word(entry + 0x884), rom::jr(31));
+        assert_eq!(word(entry + 0x894), rom::jr(31));
+    }
+
+    #[test]
     fn bzero_and_memset_write_nothing_for_a_negative_length_or_a_null_pointer() {
         let mut bios = Bios::new();
         let mut host = MockHost::new();
