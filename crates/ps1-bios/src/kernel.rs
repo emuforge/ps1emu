@@ -1083,7 +1083,8 @@ impl KernelState {
         for port in 0..2 {
             let dst = self.pad_buf[port];
             let siz = self.pad_size[port];
-            if dst == 0 || siz < 4 {
+            // A console writes the pad's four bytes whatever length below four was given.
+            if dst == 0 || siz == 0 {
                 continue;
             }
             if let Some((id_lo, buttons, axes)) = host.pad_poll(port) {
@@ -1463,8 +1464,9 @@ impl KernelState {
             0x24 => {
                 let hay = read_cstr_bytes_host(host, a0);
                 let needle = read_cstr_bytes_host(host, a1);
+                // An empty string is not found, as a console answers.
                 let found = if needle.is_empty() {
-                    Some(0)
+                    None
                 } else {
                     hay.windows(needle.len()).position(|w| w == needle.as_slice())
                 };
@@ -1771,7 +1773,8 @@ impl KernelState {
                 regs[16] = a0;
                 regs[28] = gp;
                 regs[31] = EXEC_RET_PC;
-                if sp != 0 {
+                // The caller's stack stays when the base is 0, whatever the offset holds.
+                if sp_base != 0 {
                     regs[29] = sp;
                     regs[30] = sp;
                 }
@@ -2221,6 +2224,8 @@ impl KernelState {
             // StartPad()
             0x13 => {
                 self.pad_started = true;
+                // StartPAD turns the pad's auto-clear on: a ChangeClearPAD(0) after it answers 1.
+                self.pad_auto_clear = true;
                 host.set_i_mask(host.i_mask() | 1); // ensure VBlank IRQ0 enabled
                 self.poll_pads_into_ram(host);
                 // Returns with interrupts on, as ExitCriticalSection leaves them.

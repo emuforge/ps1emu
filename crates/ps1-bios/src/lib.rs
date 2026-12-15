@@ -811,6 +811,101 @@ mod tests {
     }
 
     #[test]
+    fn strstr_does_not_find_an_empty_string() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+        host.ram[0x1_0000..0x1_0008].copy_from_slice(b"\\GTO;1\0\0");
+        host.ram[0x1_0010] = 0;
+
+        // strstr("\\GTO;1", ""): a game asks this of each empty entry of a table of names.
+        host.regs[2] = 1;
+        host.regs[4] = 0x8001_0000;
+        host.regs[5] = 0x8001_0010;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x24));
+        assert_eq!(host.regs[2], 0);
+
+        // A string that is there is still found.
+        host.ram[0x1_0010..0x1_0013].copy_from_slice(b"TO\0");
+        host.regs[4] = 0x8001_0000;
+        host.regs[5] = 0x8001_0010;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x24));
+        assert_eq!(host.regs[2], 0x8001_0002);
+    }
+
+    #[test]
+    fn pad_buffers_shorter_than_four_bytes_are_still_written() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // InitPAD(buf1, 2, buf2, 2), then StartPAD.
+        host.regs[4] = 0x8001_0000;
+        host.regs[5] = 2;
+        host.regs[6] = 0x8001_0020;
+        host.regs[7] = 2;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x12));
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x13));
+
+        // A pad in port 1 with nothing held but one button, and no pad in port 2.
+        assert_eq!(host.ram[0x1_0000..0x1_0004], [0x00, 0x41, 0xFF, 0xBF]);
+        assert_eq!(host.ram[0x1_0020], 0xFF);
+    }
+
+    #[test]
+    fn change_clear_pad_after_start_pad_returns_one() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+        host.regs[4] = 0x8001_0000;
+        host.regs[5] = 0x22;
+        host.regs[6] = 0x8001_0040;
+        host.regs[7] = 0x22;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x12));
+
+        // Before StartPAD the flag is off.
+        host.regs[4] = 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x5B));
+        assert_eq!(host.regs[2], 0);
+
+        // StartPAD turns it on, and ChangeClearPAD(0) answers what it was.
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x13));
+        host.regs[4] = 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x5B));
+        assert_eq!(host.regs[2], 1);
+        host.regs[4] = 0;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x5B));
+        assert_eq!(host.regs[2], 0);
+    }
+
+    #[test]
+    fn code_reached_from_change_clear_pads_address_returns_and_traps_nothing() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+        let entry = u32::from_le_bytes(host.ram[0x600 + 0x5B * 4..][..4].try_into().unwrap());
+        assert_eq!(entry, rom::stub_addr(1, 0x5B));
+        let word = |at: u32| {
+            let off = (at - rom::ROM_BASE) as usize;
+            u32::from_le_bytes(bios.rom()[off..off + 4].try_into().unwrap())
+        };
+        // The call itself.
+        assert_eq!(word(entry), rom::break_trap(rom::TRAP_B0_BASE + 0x5B));
+        // A game's pad library calls entry + 884h and keeps entry + 894h for later. A call to
+        // any word after the stub runs `jr $ra` within two instructions, and no `break`.
+        for at in (entry + 12..entry + rom::B0_5B_SPAN).step_by(4) {
+            let (w0, w1) = (word(at), word(at + 4));
+            assert!(
+                (w0 == rom::jr(31) && w1 == rom::nop()) || (w0 == rom::nop() && w1 == rom::jr(31)),
+                "at +{:X}h",
+                at - entry
+            );
+        }
+        assert_eq!(word(entry + 0x884), rom::jr(31));
+        assert_eq!(word(entry + 0x894), rom::jr(31));
+    }
+
+    #[test]
     fn bzero_and_memset_write_nothing_for_a_negative_length_or_a_null_pointer() {
         let mut bios = Bios::new();
         let mut host = MockHost::new();
@@ -1593,6 +1688,27 @@ mod tests {
         assert_eq!(host.regs[30], 0x8001_7FB0);
         assert_eq!(host.regs[31], 0x8001_09D0);
         assert_eq!(host.regs[2], 1);
+    }
+
+    #[test]
+    fn exec_keeps_the_callers_stack_when_the_stack_base_is_zero() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // A header whose stack base a game cleared, and whose stack offset is what came off
+        // the disc.
+        let hdr = 0x1F_FF80usize;
+        host.ram[hdr..hdr + 4].copy_from_slice(&0x800B_C190u32.to_le_bytes());
+        host.ram[hdr + 0x20..hdr + 0x24].copy_from_slice(&0u32.to_le_bytes());
+        host.ram[hdr + 0x24..hdr + 0x28].copy_from_slice(&0xC90C_DF20u32.to_le_bytes());
+        host.regs[4] = 0x801F_FF80;
+        host.regs[29] = 0x801F_FF58;
+        host.regs[30] = 0x8020_0000;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x43));
+        assert_eq!(host.pc, 0x800B_C190);
+        assert_eq!(host.regs[29], 0x801F_FF58);
+        assert_eq!(host.regs[30], 0x8020_0000);
     }
 
     #[test]
