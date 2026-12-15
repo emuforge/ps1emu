@@ -1081,7 +1081,8 @@ impl KernelState {
         for port in 0..2 {
             let dst = self.pad_buf[port];
             let siz = self.pad_size[port];
-            if dst == 0 || siz < 4 {
+            // A console writes the pad's four bytes whatever length below four was given.
+            if dst == 0 || siz == 0 {
                 continue;
             }
             if let Some((id_lo, buttons, axes)) = host.pad_poll(port) {
