@@ -805,6 +805,48 @@ mod tests {
     }
 
     #[test]
+    fn strstr_does_not_find_an_empty_string() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+        host.ram[0x1_0000..0x1_0008].copy_from_slice(b"\\GTO;1\0\0");
+        host.ram[0x1_0010] = 0;
+
+        // strstr("\\GTO;1", ""): a game asks this of each empty entry of a table of names.
+        host.regs[2] = 1;
+        host.regs[4] = 0x8001_0000;
+        host.regs[5] = 0x8001_0010;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x24));
+        assert_eq!(host.regs[2], 0);
+
+        // A string that is there is still found.
+        host.ram[0x1_0010..0x1_0013].copy_from_slice(b"TO\0");
+        host.regs[4] = 0x8001_0000;
+        host.regs[5] = 0x8001_0010;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_A0_BASE + 0x24));
+        assert_eq!(host.regs[2], 0x8001_0002);
+    }
+
+    #[test]
+    fn pad_buffers_shorter_than_four_bytes_are_still_written() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+
+        // InitPAD(buf1, 2, buf2, 2), then StartPAD.
+        host.regs[4] = 0x8001_0000;
+        host.regs[5] = 2;
+        host.regs[6] = 0x8001_0020;
+        host.regs[7] = 2;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x12));
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x13));
+
+        // A pad in port 1 with nothing held but one button, and no pad in port 2.
+        assert_eq!(host.ram[0x1_0000..0x1_0004], [0x00, 0x41, 0xFF, 0xBF]);
+        assert_eq!(host.ram[0x1_0020], 0xFF);
+    }
+
+    #[test]
     fn change_clear_pad_after_start_pad_returns_one() {
         let mut bios = Bios::new();
         let mut host = MockHost::new();

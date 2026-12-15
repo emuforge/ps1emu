@@ -1081,7 +1081,8 @@ impl KernelState {
         for port in 0..2 {
             let dst = self.pad_buf[port];
             let siz = self.pad_size[port];
-            if dst == 0 || siz < 4 {
+            // A console writes the pad's four bytes whatever length below four was given.
+            if dst == 0 || siz == 0 {
                 continue;
             }
             if let Some((id_lo, buttons, axes)) = host.pad_poll(port) {
@@ -1461,8 +1462,9 @@ impl KernelState {
             0x24 => {
                 let hay = read_cstr_bytes_host(host, a0);
                 let needle = read_cstr_bytes_host(host, a1);
+                // An empty string is not found, as a console answers.
                 let found = if needle.is_empty() {
-                    Some(0)
+                    None
                 } else {
                     hay.windows(needle.len()).position(|w| w == needle.as_slice())
                 };
