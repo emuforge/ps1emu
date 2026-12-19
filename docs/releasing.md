@@ -45,7 +45,7 @@ followed by the CI report. Published files (shown with `<prefix>` = `ps1emu-<com
 Each artifact carries a GitHub build provenance attestation:
 
 ```sh
-gh attestation verify <file> --repo emuforge/ps1emu
+gh attestation verify <file> --repo emuforge/ps1emu --signer-repo emuforge/forge
 ```
 
 `ps1emu --version` prints the version or commit the binary was built from.

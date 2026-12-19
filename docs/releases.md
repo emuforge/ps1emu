@@ -3,12 +3,23 @@
 Versioned release notes for ps1emu. Live per-game test results are maintained separately in the
 [compatibility database](https://emuforge.org/emulators/ps1emu/compatibility/).
 
-## Next
+## 0.1.1
 
-- The disc of a game with several can be changed while it runs: from a front end's menu, in the
+Discs that change while a game runs, and controllers that the game chooses.
+
+- **The disc of a game with several can be changed while it runs:** from a front end's menu, in the
   browser, and by the `insert_disc` call. A playlist (`.m3u`) opens as one game.
-- The built-in BIOS goes on reading the controllers when a game starts them (`StartPad`) before it
+- **Discs from a server:** in a browser, a disc is read as it is needed and not downloaded first.
+- **The built-in BIOS** goes on reading the controllers when a game starts them (`StartPad`) before it
   gives their buffers (`InitPad`).
+- **A front end is told which controller the game reads,** the Digital Pad or the DualShock, and can show
+  that one on a touch screen. The DualShock has its ANALOG button.
+- **Smaller downloads:** the Linux programs, libraries and AppImages have no debug information. CI keeps
+  it apart, for reading crash reports.
+- **Every button has a default key,** also one that a gamepad does not have.
+- **For front ends:** core interface 0.3. A page is told the exact shape of the picture, so a game in a
+  browser looks as it does in the app.
+- **The app** looks at gamepads less often while there is none, which uses less of the processor.
 
 ## 0.1.0 - Alpha baseline
 
