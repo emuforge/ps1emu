@@ -2245,7 +2245,7 @@ impl KernelState {
             0x12 => {
                 self.pad_buf = [a0, a2];
                 self.pad_size = [a1, a3];
-                self.pad_started = false;
+                // Polling that StartPad started goes on: a game may call that first.
                 if a0 != 0 && a1 > 0 {
                     for i in 0..a1 {
                         write_ram8(host.ram_mut(), a0.wrapping_add(i), 0x00);

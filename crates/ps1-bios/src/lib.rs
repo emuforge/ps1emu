@@ -713,6 +713,26 @@ mod tests {
     }
 
     #[test]
+    fn pads_are_read_when_they_are_started_before_their_buffers_are_given() {
+        let mut bios = Bios::new();
+        let mut host = MockHost::new();
+        bios.install_ram_kernel(&mut host.ram, 4, 16);
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x13)); // StartPad
+        host.regs[4] = 0x8001_0000;
+        host.regs[5] = 4;
+        host.regs[6] = 0x8001_0022;
+        host.regs[7] = 4;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_B0_BASE + 0x12)); // InitPad
+        assert_eq!(host.ram[0x1_0000..0x1_0004], [0; 4], "cleared");
+        (host.i_stat, host.i_mask, host.cause) = (1, 1, 0);
+        host.pc = rom::EXC_HANDLER_PC;
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_ENTER));
+        assert!(bios.handle_trap(&mut host, rom::TRAP_EXC_NEXT));
+        assert_eq!(host.ram[0x1_0000..0x1_0004], [0x00, 0x41, 0xFF, 0xBF]);
+        assert_eq!(host.ram[0x1_0022], 0xFF, "nothing is in port 2");
+    }
+
+    #[test]
     fn deliver_event_runs_a_handler_before_it_returns() {
         // `B(07h) DeliverEvent` on an event opened with a handler (mode `0x1000`) goes on to
         // the ROM loop that calls the handler, and comes back to the caller after it.
