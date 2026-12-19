@@ -36,7 +36,7 @@ and what is missing here. Take a row out when a test shows that it is kept.
 | | Missing |
 |---|---|
 | 6 | Rewind (shared in `forge-app`; fast forward is implemented) |
-| 8 | Multi-disc `.m3u` live disc swap (shared work in `forge-disc` and `forge-app`) |
+| 8 | Changing the disc in the app's own menu and through libretro's disc control (front ends have it) |
 | 9 | Automated speed-standard benchmark wiring |
 
 ## Known gaps and guesses

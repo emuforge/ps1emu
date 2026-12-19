@@ -75,6 +75,7 @@ Useful debugging and backend flags (on `boot-disc` and `run-exe`):
 - `--gpu cpu|vulkan|auto` selects the GPU backend (default `cpu`), paired with `--scale 1|2|4`, `--filter nearest|bilinear`, `--anisotropy 1|2|4|8|16`, and `--fxaa` when using Vulkan.
 - `--state <file.state>` loads a standalone `forge-state` savestate (such as a playtest `slot0.state`) before stepping `--frames` frames with `--press` inputs, making playtest bugs directly reproducible offline.
 - `--press <start:dur:btn1+btn2>` schedules active-low button holds (repeatable; buttons: `up`, `down`, `left`, `right`, `cross`/`x`, `circle`/`o`, `square`/`sq`, `triangle`/`tri`, `start`, `select`, `l1`, `r1`, `l2`, `r2`).
+- `--insert <frame:disc>` changes the disc at a frame (repeatable), as a player does: the lid is open for 120 frames. `--dump-every <frames:prefix>` writes the display each so many frames, to see what a game says about it.
 - `--trace-bios` prints the A0/B0/C0 call histogram, exception counts, final registers, instruction disassembly around `PC` and `RA`, and any kernel table patches. Combine with `--dump-addr 0xADDR` (repeatable) to inspect specific RAM locations.
 - `--trace-hw` prints periodic CD-ROM, root timer, and SPU summaries (including `I_STAT`, `I_MASK`, audio peak, clipping, and SPU voice/reverb state).
 - `--trace-frames` prints per-frame hashes, display resolution, CD-ROM LBA, audio peak, `I_STAT`, and `PC` to pinpoint freezes, blackouts, or frame pacing issues.

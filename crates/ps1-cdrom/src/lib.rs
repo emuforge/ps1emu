@@ -808,6 +808,26 @@ impl Cdrom {
         }
     }
 
+    /// Open the drive lid and change the disc. It is read once [`Cdrom::close_lid`] is called.
+    pub fn change_disc(&mut self, disc: Disc) {
+        self.eject_disc();
+        self.disc = Some(DiscImage::Forge(disc));
+        self.current_lba = 0;
+        self.xa.reset();
+    }
+
+    /// Close the drive lid: the disc under it spins up.
+    pub fn close_lid(&mut self) {
+        self.shell_open = false;
+        self.motor_on = self.disc.is_some();
+    }
+
+    /// Whether the drive lid is open.
+    #[must_use]
+    pub fn lid_open(&self) -> bool {
+        self.shell_open
+    }
+
     /// Returns `true` if a disc is currently inserted and the lid is closed.
     #[inline]
     pub fn has_disc(&self) -> bool {
@@ -3087,5 +3107,48 @@ mod tests {
         cd.step_to(cycle);
         assert_eq!(ack_int(&mut cd).0, 2);
         assert_eq!(query_getlocp(&mut cd, &mut cycle), vec![1, 1, 0, 0, 5, 0, 2, 5]);
+    }
+
+    #[test]
+    fn a_changed_disc_is_seen_by_its_lid_and_read_once_it_is_closed() {
+        let disc = |mark: u8| {
+            let raw: Vec<u8> = (0..32).flat_map(|lba| make_mode2_sector(lba, mark)).collect();
+            let sheet = "FILE \"disc.bin\" BINARY\nTRACK 01 MODE2/2352\nINDEX 01 00:00:00\n";
+            Disc::from_cue(sheet, |_| Ok(Box::new(std::io::Cursor::new(raw.clone()))))
+                .expect("a disc")
+        };
+        let mut cycle = 0u64;
+        let mut command = |cd: &mut Cdrom, number: u8, params: &[u8]| {
+            cd.write8(0, 0);
+            for &param in params {
+                cd.write8(2, param);
+            }
+            cd.write8(1, number);
+            cycle += 60_000;
+            cd.step_to(cycle);
+            ack_int(cd)
+        };
+        let mut cd = Cdrom::new();
+        cd.insert_disc(disc(1));
+        assert_eq!(command(&mut cd, 0x01, &[]), (3, vec![0x02]), "the motor is on");
+
+        cd.change_disc(disc(2));
+        assert!(cd.lid_open() && !cd.has_disc());
+        // What was going on is broken off with the lid.
+        let (irq, said) = command(&mut cd, 0x01, &[]);
+        assert_eq!((irq, &said[..]), (5, &[0x11, 0x08][..]));
+        for _ in 0..3 {
+            let (_, said) = command(&mut cd, 0x01, &[]);
+            assert_eq!(said[0] & 0x12, 0x10, "the lid is open and the motor is off");
+        }
+        let mut raw = [0; SECTOR];
+        assert!(!cd.read_raw_sector(0, &mut raw));
+
+        cd.close_lid();
+        let seen: Vec<u8> = (0..3).map(|_| command(&mut cd, 0x01, &[]).1[0]).collect();
+        assert_eq!(seen.iter().filter(|stat| **stat & 0x10 != 0).count(), 1, "once more: {seen:?}");
+        assert_eq!(seen[2], 0x02);
+        assert!(cd.read_raw_sector(3, &mut raw) && cd.has_disc());
+        assert_eq!(raw[..], make_mode2_sector(3, 2)[..], "the new disc's");
     }
 }

@@ -3,6 +3,13 @@
 Versioned release notes for ps1emu. Live per-game test results are maintained separately in the
 [compatibility database](https://emuforge.org/emulators/ps1emu/compatibility/).
 
+## Next
+
+- The disc of a game with several can be changed while it runs: from a front end's menu, in the
+  browser, and by the `insert_disc` call. A playlist (`.m3u`) opens as one game.
+- The built-in BIOS goes on reading the controllers when a game starts them (`StartPad`) before it
+  gives their buffers (`InitPad`).
+
 ## 0.1.0 - Alpha baseline
 
 First standardized 0.1.0 alpha baseline release of ps1emu. ps1emu is a from-scratch PlayStation

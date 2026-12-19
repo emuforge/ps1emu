@@ -106,6 +106,10 @@ static MEMORY: [Memory; 1] =
 static MEMORY_8M: [Memory; 1] =
     [Memory { name: "ram", size: EXPANDED_RAM_BYTES as u64, about: "8 MiB Main RAM" }];
 
+/// How long the drive's lid stays open when the disc is changed: two seconds, which every game's
+/// own question about the lid falls into.
+const LID_FRAMES: u32 = 120;
+
 const PORT1_DEVICES: Values = Values::Choice(&["DualShock (Analog)", "Digital Pad", "None"]);
 const PORT2_DEVICES: Values = Values::Choice(&["None", "DualShock (Analog)", "Digital Pad"]);
 
@@ -366,6 +370,8 @@ struct Game {
     id_data: Vec<u8>,
     is_disc: bool,
     exe_backup: Option<Vec<u8>>,
+    /// How many frames the drive's lid stays open, after the disc was changed.
+    lid_frames: u32,
     port_kinds: [ControllerKind; 2],
     analog_override: i32,
     rumble_enabled: bool,
@@ -431,6 +437,7 @@ impl Game {
             id_data,
             is_disc,
             exe_backup,
+            lid_frames: 0,
             port_kinds,
             analog_override: 0,
             rumble_enabled: true,
@@ -749,6 +756,12 @@ impl Console for Game {
     }
 
     fn step(&mut self, input: &[Input; PLAYERS]) -> Result<(), String> {
+        if self.lid_frames > 0 {
+            self.lid_frames -= 1;
+            if self.lid_frames == 0 {
+                self.system.bus.cdrom.close_lid();
+            }
+        }
         for (port, src) in input.iter().take(2).enumerate() {
             let mut btn_bits = src.buttons;
             #[cfg(feature = "autofire")]
@@ -779,7 +792,22 @@ impl Console for Game {
         Ok(())
     }
 
+    fn changes_discs(&self) -> bool {
+        self.is_disc
+    }
+
+    fn insert_disc(&mut self, mut disc: forge_disc::Disc) -> Result<(), String> {
+        self.id_data = disc_id_data(&mut disc);
+        self.system.bus.cdrom.change_disc(disc);
+        self.lid_frames = LID_FRAMES;
+        Ok(())
+    }
+
     fn reset(&mut self) -> bool {
+        if self.lid_frames > 0 {
+            self.lid_frames = 0;
+            self.system.bus.cdrom.close_lid();
+        }
         #[cfg(feature = "ram8m")]
         if self.system.ram_bytes() != self.ram_mode.bytes() {
             self.system.set_ram_bytes(self.ram_mode.bytes());
@@ -1187,6 +1215,10 @@ impl Console for Game {
 
     fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
         let res = self.system.load_state(state);
+        if res.is_ok() {
+            // A state made while the lid was open goes on with closing it.
+            self.lid_frames = if self.system.bus.cdrom.lid_open() { LID_FRAMES } else { 0 };
+        }
         #[cfg(feature = "autofire")]
         if res.is_ok() {
             for af in &mut self.autofire {

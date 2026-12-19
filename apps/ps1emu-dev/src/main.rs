@@ -63,6 +63,9 @@ fn print_usage() {
     println!("  info                                    Show core hardware configuration");
     println!("  run-exe <file.exe> [options]            Sideload a PS-X EXE and stream TTY output");
     println!("    --frames N                            Number of frames to run (default 120)");
+    println!("    --insert <frame:disc>                 Change the disc (repeatable; the lid is");
+    println!("                                          open for 120 frames)");
+    println!("    --dump-every <frames:prefix>          Write the display each so many frames");
     println!("    --dump-vram <out.ppm>                 Write 1024x512 RGB PPM of VRAM at end");
     println!("    --dump-screen <out.ppm>               Write active display RGB PPM at end");
     println!(
@@ -563,6 +566,8 @@ fn boot_disc(args: &[String]) -> ExitCode {
     let mut trace_frames = false;
     let mut dump_addrs: Vec<u32> = Vec::new();
     let mut presses: Vec<(u32, u32, u16)> = Vec::new();
+    let mut inserts: Vec<(u32, &str)> = Vec::new();
+    let mut dump_every: Option<(u32, &str)> = None;
     #[cfg(feature = "firmware")]
     let mut firmware_path: Option<&str> = None;
 
@@ -654,6 +659,21 @@ fn boot_disc(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
                 state_path = Some(&args[i]);
+            }
+            option @ ("--insert" | "--dump-every") => {
+                i += 1;
+                let given = args.get(i).and_then(|given| given.split_once(':'));
+                let Some((frames, path)) =
+                    given.and_then(|(frames, path)| Some((frames.parse::<u32>().ok()?, path)))
+                else {
+                    eprintln!("{option} requires frames:path");
+                    return ExitCode::FAILURE;
+                };
+                if option == "--insert" {
+                    inserts.push((frames, path));
+                } else {
+                    dump_every = Some((frames.max(1), path));
+                }
             }
             "--press" => {
                 i += 1;
@@ -842,6 +862,19 @@ fn boot_disc(args: &[String]) -> ExitCode {
     let mut stdout = std::io::stdout().lock();
     let start = std::time::Instant::now();
     for frame in 0..frames {
+        for &(at, path) in &inserts {
+            if at == frame {
+                match ps1_cdrom::Disc::open(std::path::Path::new(path)) {
+                    Ok(disc) => sys.bus.cdrom.change_disc(disc),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else if at + 120 == frame {
+                sys.bus.cdrom.close_lid();
+            }
+        }
         let mut pressed = 0u16;
         for &(s, d, mask) in &presses {
             if frame >= s && frame < s + d {
@@ -853,6 +886,16 @@ fn boot_disc(args: &[String]) -> ExitCode {
         sys.step_frame();
         if has_vk && !trace_frames {
             let _ = sys.present_rgba(&mut present_rgba);
+        }
+        if let Some((every, prefix)) = dump_every
+            && frame % every == 0
+        {
+            let mut rgb = Vec::new();
+            let (w, h) = sys.present_rgb24(&mut rgb);
+            let at = format!("{prefix}{frame:06}.ppm");
+            if let Err(e) = write_ppm(&at, w, h, &rgb) {
+                eprintln!("failed to write '{at}': {e}");
+            }
         }
         let f_ms = ft0.elapsed().as_secs_f64() * 1000.0;
         if dump_wav.is_some() {

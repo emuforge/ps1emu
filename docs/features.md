@@ -43,7 +43,7 @@ that every emuforge core has, and emulates the PlayStation's hardware. **State**
 | Controller port: digital pad, analog controller with rumble, mouse, light gun (best effort), and the multitap | done (digital pad and DualShock analog); mouse, light gun, and multitap planned (the order in [the roadmap](../ROADMAP.md)) |
 | Memory cards, of 128 KiB | done |
 | Disc formats: CUE with BIN (`MODE2/2352`), CHD and ZIP, through forge-disc; PBP planned later | done (CUE/BIN, CHD, ZIP, renamed `.disk1`/`.disk2`); PBP planned later |
-| Multi-disc games: a playlist (`.m3u`) opens as one game and the disc can be changed while it runs | planned. Needs shared work in forge: [the roadmap](../ROADMAP.md) |
+| Multi-disc games: a playlist (`.m3u`) opens as one game and the disc can be changed while it runs | done in front ends, in the browser and by the `insert_disc` call. The app's own menu and libretro's disc control do not have it yet |
 | The discs' subchannel Q data, and the `.sbi` files that carry it for some discs | done (shared in `forge-disc`: `.sbi` sidecars for `.chd`/`.cue`/`.zip`, bundled `.sbi` inside `.zip`, and embedded CHD `SUBTYPE:RW` / `RW_RAW` subchannels) |
 | Each region: NTSC-U, NTSC-J and PAL, found from the disc (60 Hz and 50 Hz) | done |
 | Our own BIOS (`ps1-bios`), with our own font: no console BIOS file is ever needed | done ([how](hw/bios.md)) |

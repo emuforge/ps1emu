@@ -42,6 +42,6 @@ Implemented in `crates/ps1-cdrom/src/lib.rs` and `crates/ps1-cdrom/src/xa.rs`, w
 
 - **The XA resampler (`crates/ps1-tables::XA_ZIGZAG`) is only nearly exact:** psx-spx says its printed tables give small rounding differences in some cases, and the exact hardware coefficients have not been measured on a console for ps1emu.
 - **Seek timing model:** A seek (`SeekL`, `SeekP`) takes the time of one sector at the drive's speed plus 60 cycles for each sector of distance, up to 330,000 sectors, so a seek to the next sector takes about 7 ms at double speed and one across a whole disc about 0.6 s. This is a straight line, not a measured coarse/fine sled model, and a read that begins with a `Setloc` still starts after one sector's time whatever the distance.
-- **Multi-disc `.m3u` live disc swaps:** `.m3u` playlist loading and live disc swapping depend on shared work in `forge-disc` and `forge-app`.
+- **Changing the disc:** the lid opens, what the drive was doing ends with `INT5(0x11, 0x08)`, and the lid closes 120 frames later with the new disc under it. `stat` bit 4 stays set until the first `GetStat` after that. How long a real drive needs to spin the new disc up is not modelled.
 - **Fast-loading drive speed setting:** Authentic 1x/2x timing is implemented; the optional `Fast` speed setting is planned.
 - **Multi-session `GetQ (1Dh)` and HC05 RAM poke (`19h,60h`):** Not yet implemented; unsupported commands return `INT5(stat | 1, 0x40)` without clearing the parameter FIFO as on hardware.
