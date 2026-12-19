@@ -76,6 +76,11 @@ can be customized from the menu's **Controls** page and is saved to `controls.tx
 | `L3` / `R3` | L3 / R3 (stick clicks) |
 | Select / Start | Select / Start |
 
+On a touch screen, the emuforge app shows the Digital Pad, and goes over to the DualShock when the
+game turns its sticks on. **Controls → Touch** has either of them by hand. The DualShock's **ANALOG**
+button turns the sticks on in a game that leaves that to the player; on a gamepad or keyboard, map
+`analog` to a button.
+
 Keyboard bindings can be viewed and remapped per port on the **Controls** menu page. DualShock
 rumble motors (`strong_low` and `weak_high`) map to connected gamepads when Rumble is enabled.
 

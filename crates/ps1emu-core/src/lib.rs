@@ -477,6 +477,12 @@ impl System {
         }
     }
 
+    /// Whether the DualShock on `port` has its sticks on (its red light).
+    #[must_use]
+    pub fn analog_mode(&self, port: usize) -> bool {
+        self.bus.sio0.controllers.get(port).is_some_and(|controller| controller.analog_mode)
+    }
+
     /// Current rumble motor intensities `[strong_low, weak_high]` (`0.0..=1.0`) for `port`.
     #[must_use]
     pub fn rumble_motors(&self, port: usize) -> [f32; 2] {

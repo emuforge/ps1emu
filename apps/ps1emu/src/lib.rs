@@ -53,8 +53,9 @@ const fn btn(name: &'static str, pad: &'static str) -> Button {
     Button { name, pad }
 }
 
-/// All 16 PlayStation DualShock / Digital Pad buttons.
-static BUTTONS: [Button; 16] = [
+/// All 16 PlayStation DualShock / Digital Pad buttons, and the DualShock's ANALOG, which turns its
+/// sticks on and off in a game that leaves that to the player.
+static BUTTONS: [Button; 17] = [
     btn("up", "up"),
     btn("down", "down"),
     btn("left", "left"),
@@ -71,7 +72,11 @@ static BUTTONS: [Button; 16] = [
     btn("r3", "r3"),
     btn("select", "select"),
     btn("start", "start"),
+    btn("analog", "none"),
 ];
+
+/// The place of `analog` in [`BUTTONS`].
+const ANALOG: u32 = 16;
 
 const BUTTON_BITS: [u16; 16] = [
     buttons::UP,
@@ -374,6 +379,10 @@ struct Game {
     lid_frames: u32,
     port_kinds: [ControllerKind; 2],
     analog_override: i32,
+    /// Whether each port's ANALOG button is held.
+    analog_held: [bool; 2],
+    /// Whether the game had the sticks of the first controller on since it was started.
+    sticks_used: bool,
     rumble_enabled: bool,
     frame_buf: Vec<u8>,
     #[cfg(all(target_arch = "x86_64", unix))]
@@ -440,6 +449,8 @@ impl Game {
             lid_frames: 0,
             port_kinds,
             analog_override: 0,
+            analog_held: [false; 2],
+            sticks_used: false,
             rumble_enabled: true,
             // Pre-allocate for the maximum PlayStation display resolution (640x512 RGBA8)
             // so interlaced PAL/NTSC mode switches never reallocate during frame presentation.
@@ -740,6 +751,16 @@ impl Console for Game {
         &AXES
     }
 
+    /// The DualShock once the game had its sticks on, also while it has them off, as in its menus.
+    fn controller(&self) -> Option<String> {
+        let sticks = self.sticks_used && self.analog_override != 2;
+        match self.port_kinds[0] {
+            ControllerKind::None => None,
+            ControllerKind::DualShock if sticks => Some("dualshock".into()),
+            _ => Some("digital".into()),
+        }
+    }
+
     fn rumbles(&self) -> bool {
         true
     }
@@ -781,6 +802,11 @@ impl Console for Game {
                 axis_y_to_ps1(src.axes[1]),
             ];
             self.system.set_controller_state(port, active_low, axes);
+            let analog = btn_bits >> ANALOG & 1 != 0;
+            if analog && !self.analog_held[port] {
+                self.system.set_analog_mode(port, !self.system.analog_mode(port));
+            }
+            self.analog_held[port] = analog;
             match self.analog_override {
                 1 => self.system.set_analog_mode(port, true),
                 2 => self.system.set_analog_mode(port, false),
@@ -789,6 +815,7 @@ impl Console for Game {
         }
 
         self.system.step_frame();
+        self.sticks_used |= self.system.analog_mode(0);
         Ok(())
     }
 
@@ -1340,6 +1367,30 @@ mod tests {
         assert_eq!(c.buttons & buttons::CROSS, 0);
         // Left stick (+X right, +Y up) -> (0xFF, 0x00); Right stick (-X left, -Y down) -> (0x00, 0xFF).
         assert_eq!(c.axes, [0x00, 0xFF, 0xFF, 0x00]);
+    }
+
+    #[test]
+    fn the_controller_is_the_dualshock_once_the_sticks_were_on() {
+        let mut game = Game::load_exe(&minimal_psx_exe(), &Start::for_tests(&default_values()))
+            .expect("loads");
+        let press = |game: &mut Game, buttons: u32| {
+            let mut input = [Input::default(); PLAYERS];
+            input[0].buttons = buttons;
+            game.step(&input).expect("step");
+            (game.controller().unwrap_or_default(), game.system.analog_mode(0))
+        };
+        let (digital, dualshock) = ("digital".to_owned(), "dualshock".to_owned());
+        assert_eq!(press(&mut game, 0), (digital.clone(), false));
+        assert_eq!(press(&mut game, 1 << ANALOG), (dualshock.clone(), true));
+        assert_eq!(press(&mut game, 1 << ANALOG), (dualshock.clone(), true), "it is held");
+        press(&mut game, 0);
+        assert_eq!(press(&mut game, 1 << ANALOG), (dualshock.clone(), false), "it stays");
+        let port = |name| SETTINGS.iter().position(|s| s.name == name).expect("a setting");
+        game.set(port("port_1"), 1);
+        assert_eq!(press(&mut game, 0).0, digital);
+        game.set(port("port_1"), 0);
+        game.set(port("analog_mode"), 1);
+        assert_eq!(press(&mut game, 0), (dualshock, true));
     }
 
     #[test]
