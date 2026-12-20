@@ -4,7 +4,9 @@
 
 use forge_app::screen::Screen;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
-use forge_app::screen::{SharedBuffer, SharedPicture};
+use forge_app::screen::{
+    DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, DmabufPicture, SharedBuffer, SharedPicture,
+};
 use forge_app::standalone::{
     Axis, Button, Console, Core, Emulator, Input, Memory, Opens, PLAYERS, Setting, Start, Values,
 };
@@ -398,6 +400,8 @@ struct Game {
     gpu_label: Option<String>,
     #[cfg(all(unix, not(target_arch = "wasm32")))]
     sharing_state: u8, // 0 = unknown, 1 = active zero-copy, 2 = unavailable/failed
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    dmabuf_state: u8, // 0 = unknown, 1 = active zero-copy DMA-BUF, 2 = unavailable/failed
     #[cfg(feature = "overscan")]
     overscan: OverscanPreset,
     #[cfg(feature = "ntsc")]
@@ -468,6 +472,8 @@ impl Game {
             gpu_label: None,
             #[cfg(all(unix, not(target_arch = "wasm32")))]
             sharing_state: 0,
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            dmabuf_state: 0,
             #[cfg(feature = "overscan")]
             overscan: OverscanPreset::Off,
             #[cfg(feature = "ntsc")]
@@ -598,6 +604,28 @@ impl Game {
     /// Apply active overscan crop to a zero-copy GPU [`SharedPicture`] purely via buffer offset
     /// and dimensions, avoiding any GPU-to-CPU readback or row copy.
     #[cfg(all(unix, not(target_arch = "wasm32")))]
+    fn crop_dmabuf_picture(
+        #[cfg(feature = "overscan")] overscan: OverscanPreset,
+        mut picture: DmabufPicture,
+    ) -> DmabufPicture {
+        #[cfg(feature = "overscan")]
+        if !overscan.is_off() && picture.size.0 > 0 && picture.size.1 > 0 {
+            let w = picture.size.0 as usize;
+            let h = picture.size.1 as usize;
+            let crop = overscan.crop_for_dimensions(w, h);
+            if !crop.is_empty() {
+                let clamped = forge_extra_overscan::clamp_crop(w, h, crop);
+                let cw = w - clamped.left - clamped.right;
+                let ch = h - clamped.top - clamped.bottom;
+                picture.offset +=
+                    (clamped.top as u64) * u64::from(picture.stride) + (clamped.left as u64) * 4;
+                picture.size = (cw as u32, ch as u32);
+            }
+        }
+        picture
+    }
+
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
     fn crop_shared_picture(
         #[cfg(feature = "overscan")] overscan: OverscanPreset,
         mut picture: SharedPicture,
@@ -686,6 +714,7 @@ impl Game {
         #[cfg(unix)]
         {
             self.sharing_state = 0;
+            self.dmabuf_state = 0;
         }
         if mode == 2 {
             self.system.set_gpu_backend(None);
@@ -869,6 +898,62 @@ impl Console for Game {
                 // Left 480i mode: clear temporal field history so returning later starts fresh.
                 self.deinterlacer.reset();
             }
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            if self.dmabuf_state != 2 && screen.accepts_dmabuf() {
+                let info = self.system.display_info();
+                if let Some(backend) = self.system.bus.gpu.backend_mut()
+                    && let Some(vk) = backend.as_any_mut().downcast_mut::<VulkanGpu>()
+                {
+                    if !vk.supports_dmabuf() {
+                        if self.dmabuf_state == 0 {
+                            eprintln!(
+                                "ps1emu: Vulkan DMA-BUF export unavailable for {}, using host copy",
+                                vk.device_info().name
+                            );
+                        }
+                        self.dmabuf_state = 2;
+                    } else {
+                        match vk.present_dmabuf(info) {
+                            Ok(frame) => {
+                                #[cfg(feature = "overscan")]
+                                let overscan = self.overscan;
+                                let pic = Self::crop_dmabuf_picture(
+                                    #[cfg(feature = "overscan")]
+                                    overscan,
+                                    DmabufPicture {
+                                        fd: frame.fd,
+                                        size: frame.size,
+                                        offset: frame.offset,
+                                        stride: frame.stride,
+                                        drm_format: DRM_FORMAT_ABGR8888,
+                                        modifier: DRM_FORMAT_MOD_LINEAR,
+                                    },
+                                );
+                                if screen.dmabuf(pic).is_ok() {
+                                    if self.dmabuf_state == 0 {
+                                        eprintln!(
+                                            "ps1emu: Vulkan zero-copy DMA-BUF active ({})",
+                                            vk.device_info().name
+                                        );
+                                        self.dmabuf_state = 1;
+                                    }
+                                    return Ok(());
+                                }
+                                vk.disable_dmabuf();
+                                self.dmabuf_state = 2;
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "ps1emu: Vulkan DMA-BUF present failed ({e}), falling back to host copy"
+                                );
+                                vk.disable_dmabuf();
+                                self.dmabuf_state = 2;
+                            }
+                        }
+                    }
+                }
+            }
+
             #[cfg(all(unix, not(target_arch = "wasm32")))]
             if self.sharing_state != 2
                 && let Some(sharing) = screen.sharing()

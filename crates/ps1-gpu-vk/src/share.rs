@@ -1,7 +1,7 @@
 //! Zero-copy Vulkan-to-OpenGL external-memory buffer ring for `forge-app`'s
 //! `Screen::share` / `Screen::shared` presentation path on Unix.
 
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
 use ash::vk;
 
@@ -51,6 +51,131 @@ pub struct SharedPresent {
     pub new_buffers: Vec<SharedBufferExport>,
     /// The frame just rendered into one of the shared buffers.
     pub frame: SharedFrame,
+}
+
+/// Linear RGBA8 picture exported as a Linux DRM PRIME DMA-BUF (`DRM_FORMAT_ABGR8888`,
+/// `DRM_FORMAT_MOD_LINEAR`) for zero-copy headless streaming hosts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmabufFrame {
+    /// Borrowed Linux DMA-BUF file descriptor valid until the next resize or disable.
+    pub fd: RawFd,
+    /// Output width and height in pixels.
+    pub size: (u32, u32),
+    /// Byte offset of row 0 inside the DMA-BUF (always 0 before overscan crop).
+    pub offset: u64,
+    /// Row stride in bytes (aligned to 256 bytes for VA-API / NVENC).
+    pub stride: u32,
+}
+
+struct DmabufSlot {
+    buffer: Buffer,
+    fd: OwnedFd,
+    display_set: vk::DescriptorSet,
+    post2_set: vk::DescriptorSet,
+    deint_set: vk::DescriptorSet,
+}
+
+pub(crate) struct DmabufTarget {
+    slot: Option<DmabufSlot>,
+    capacity_bytes: u64,
+}
+
+impl DmabufTarget {
+    pub(crate) fn new() -> Self {
+        Self { slot: None, capacity_bytes: 0 }
+    }
+
+    pub(crate) fn destroy_all(&mut self, vk: &VkContext) {
+        if let Some(slot) = self.slot.take() {
+            vk.wait_idle();
+            vk.free_descriptor_set(slot.display_set);
+            vk.free_descriptor_set(slot.post2_set);
+            vk.free_descriptor_set(slot.deint_set);
+            vk.destroy_buffer(slot.buffer);
+        }
+        self.capacity_bytes = 0;
+    }
+
+    pub(crate) fn needs_realloc(&self, needed_bytes: u64) -> bool {
+        let aligned = needed_bytes.next_multiple_of(4096);
+        self.slot.is_none() || self.capacity_bytes < aligned
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ensure_capacity(
+        &mut self,
+        vk: &VkContext,
+        needed_bytes: u64,
+        display_pipe: &ComputePipeline,
+        post2_pipe: &ComputePipeline,
+        deint_pipe: &ComputePipeline,
+        vram_1x: &Buffer,
+        vram_hi: &Image2D,
+        post_tmp_a: &Buffer,
+        deint_hist: &Buffer,
+        deint_prev: &Buffer,
+    ) -> Result<
+        (RawFd, vk::Buffer, u64, vk::DescriptorSet, vk::DescriptorSet, vk::DescriptorSet),
+        String,
+    > {
+        let aligned = needed_bytes.next_multiple_of(4096);
+        if self.slot.is_none() || self.capacity_bytes < aligned {
+            self.destroy_all(vk);
+            let (buffer, fd) = vk.create_dmabuf_buffer(aligned)?;
+            let display_set = vk.alloc_and_update_descriptor_set_mixed(
+                display_pipe.desc_layout,
+                &[
+                    DescResource::Buffer(vram_1x),
+                    DescResource::StorageImage(vram_hi),
+                    DescResource::Buffer(&buffer),
+                ],
+            )?;
+            let post2_set =
+                vk.alloc_and_update_descriptor_set(post2_pipe, &[post_tmp_a, &buffer])?;
+            let deint_set = vk.alloc_and_update_descriptor_set(
+                deint_pipe,
+                &[post_tmp_a, &buffer, deint_hist, deint_prev],
+            )?;
+            self.slot = Some(DmabufSlot { buffer, fd, display_set, post2_set, deint_set });
+            self.capacity_bytes = aligned;
+        }
+        let slot = self.slot.as_ref().expect("allocated above");
+        Ok((
+            slot.fd.as_raw_fd(),
+            slot.buffer.handle,
+            slot.buffer.size,
+            slot.display_set,
+            slot.post2_set,
+            slot.deint_set,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rebind_sources(
+        &self,
+        vk: &VkContext,
+        vram_1x: &Buffer,
+        vram_hi: &Image2D,
+        post_tmp_a: &Buffer,
+        deint_hist: &Buffer,
+        deint_prev: &Buffer,
+    ) {
+        if let Some(slot) = &self.slot {
+            vk.update_descriptor_set_mixed(
+                slot.display_set,
+                &[
+                    DescResource::Buffer(vram_1x),
+                    DescResource::StorageImage(vram_hi),
+                    DescResource::Buffer(&slot.buffer),
+                ],
+            );
+            vk.update_descriptor_set(slot.post2_set, &[post_tmp_a, &slot.buffer]);
+            vk.update_descriptor_set(
+                slot.deint_set,
+                &[post_tmp_a, &slot.buffer, deint_hist, deint_prev],
+            );
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

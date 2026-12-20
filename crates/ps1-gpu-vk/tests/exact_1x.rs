@@ -1529,3 +1529,52 @@ fn vulkan_6x_rtt_dirty_rect_handles_non_overlapping_and_overlapping_strips() {
         px(40, 61)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn vulkan_dmabuf_export_direct_and_strided() {
+    let Ok(mut vk) = VulkanGpu::new(None) else {
+        return;
+    };
+    if !vk.supports_dmabuf() {
+        return;
+    }
+    let direct = vk
+        .present_dmabuf(ps1_gpu::DisplayInfo {
+            vram_x: 0,
+            vram_y: 0,
+            width: 320,
+            height: 240,
+            rgb24: false,
+            disabled: false,
+            interlace: false,
+            vres_480: false,
+            interlace_field: false,
+        })
+        .expect("direct 320x240 DMA-BUF export");
+    assert!(direct.fd >= 0);
+    assert_eq!(direct.size, (320, 240));
+    assert_eq!(direct.stride, 320 * 4);
+    assert_eq!(direct.stride % 256, 0);
+
+    // 368 is not a multiple of 64, exercising the GPU strided-row copy path.
+    let strided = vk
+        .present_dmabuf(ps1_gpu::DisplayInfo {
+            vram_x: 0,
+            vram_y: 0,
+            width: 368,
+            height: 240,
+            rgb24: false,
+            disabled: false,
+            interlace: false,
+            vres_480: false,
+            interlace_field: false,
+        })
+        .expect("strided 368x240 DMA-BUF export");
+    assert!(strided.fd >= 0);
+    assert_eq!(strided.size, (368, 240));
+    assert_eq!(strided.stride, 384 * 4);
+    assert_eq!(strided.stride % 256, 0);
+
+    vk.disable_dmabuf();
+}

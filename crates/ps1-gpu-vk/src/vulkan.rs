@@ -363,6 +363,8 @@ pub(crate) struct VkContext {
     ext_mem_fd: Option<ash::khr::external_memory_fd::Device>,
     #[cfg(unix)]
     ext_sem_fd: Option<ash::khr::external_semaphore_fd::Device>,
+    #[cfg(unix)]
+    can_dmabuf: bool,
 }
 
 // SAFETY: `VkContext` is uniquely owned by `VulkanGpu` and never shared concurrently across threads.
@@ -457,9 +459,39 @@ impl VkContext {
         let can_share_fd = has_ext(ash::khr::external_memory_fd::NAME)
             && has_ext(ash::khr::external_semaphore_fd::NAME);
         #[cfg(unix)]
+        let mut can_dmabuf = false;
+        #[cfg(unix)]
         if can_share_fd {
             enabled_exts.push(ash::khr::external_memory_fd::NAME.as_ptr());
             enabled_exts.push(ash::khr::external_semaphore_fd::NAME.as_ptr());
+            if has_ext(ash::ext::external_memory_dma_buf::NAME) {
+                let dma = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+                let dma_info = vk::PhysicalDeviceExternalBufferInfo::default()
+                    .usage(
+                        vk::BufferUsageFlags::STORAGE_BUFFER
+                            | vk::BufferUsageFlags::TRANSFER_DST
+                            | vk::BufferUsageFlags::TRANSFER_SRC,
+                    )
+                    .handle_type(dma);
+                let mut dma_props = vk::ExternalBufferProperties::default();
+                // SAFETY: Vulkan 1.1 physical-device query on `phys`.
+                unsafe {
+                    instance.get_physical_device_external_buffer_properties(
+                        phys,
+                        &dma_info,
+                        &mut dma_props,
+                    );
+                }
+                let props = dma_props.external_memory_properties;
+                if props
+                    .external_memory_features
+                    .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+                    && props.compatible_handle_types.contains(dma)
+                {
+                    enabled_exts.push(ash::ext::external_memory_dma_buf::NAME.as_ptr());
+                    can_dmabuf = true;
+                }
+            }
         }
 
         let priorities = [1.0f32];
@@ -542,6 +574,8 @@ impl VkContext {
             ext_mem_fd,
             #[cfg(unix)]
             ext_sem_fd,
+            #[cfg(unix)]
+            can_dmabuf,
         })
     }
 
@@ -561,6 +595,12 @@ impl VkContext {
     #[cfg(unix)]
     pub(crate) fn supports_external_fd(&self) -> bool {
         self.ext_mem_fd.is_some() && self.ext_sem_fd.is_some()
+    }
+
+    /// Returns `true` if Linux DRM PRIME DMA-BUF buffer export is supported on this device.
+    #[cfg(unix)]
+    pub(crate) fn supports_dmabuf(&self) -> bool {
+        self.ext_mem_fd.is_some() && self.can_dmabuf
     }
 
     fn find_memory_type(
@@ -788,6 +828,88 @@ impl VkContext {
         };
         let handles = ExportedHandles { memory_fd, ready_sem, ready_fd, released_sem, released_fd };
         Ok((buffer, handles))
+    }
+
+    /// Create a dedicated device-local storage buffer exported as a Linux DRM PRIME DMA-BUF
+    /// (`DMA_BUF_EXT`) for zero-copy headless streaming hosts.
+    #[cfg(unix)]
+    pub(crate) fn create_dmabuf_buffer(&self, size: u64) -> Result<(Buffer, OwnedFd), String> {
+        use std::os::fd::FromRawFd;
+
+        if !self.can_dmabuf {
+            return Err("VK_EXT_external_memory_dma_buf not enabled".to_string());
+        }
+        let ext_mem = self
+            .ext_mem_fd
+            .as_ref()
+            .ok_or_else(|| "VK_KHR_external_memory_fd not enabled".to_string())?;
+        let handle_type = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+        let size = size.max(256);
+        let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle_type);
+        let buf_info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_DST
+                    | vk::BufferUsageFlags::TRANSFER_SRC,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .push_next(&mut ext_buf);
+        // SAFETY: `device` is valid and `ext_buf` outlives the call.
+        let handle = unsafe { self.device.create_buffer(&buf_info, None) }
+            .map_err(|e| format!("vkCreateBuffer(dmabuf) failed: {e:?}"))?;
+        // SAFETY: `handle` belongs to `self.device`.
+        let req = unsafe { self.device.get_buffer_memory_requirements(handle) };
+
+        let mem_type = self.find_memory_type(
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::empty(),
+        )?;
+        let mut export_alloc = vk::ExportMemoryAllocateInfo::default().handle_types(handle_type);
+        let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().buffer(handle);
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_type)
+            .push_next(&mut export_alloc)
+            .push_next(&mut dedicated_info);
+        // SAFETY: `alloc_info` and chained structs are valid for this call.
+        let memory = unsafe { self.device.allocate_memory(&alloc_info, None) }.map_err(|e| {
+            // SAFETY: clean up buffer on failure.
+            unsafe { self.device.destroy_buffer(handle, None) };
+            format!("vkAllocateMemory(dmabuf) failed: {e:?}")
+        })?;
+        // SAFETY: `memory` satisfies `req`.
+        if let Err(e) = unsafe { self.device.bind_buffer_memory(handle, memory, 0) } {
+            // SAFETY: clean up on failure.
+            unsafe {
+                self.device.destroy_buffer(handle, None);
+                self.device.free_memory(memory, None);
+            }
+            return Err(format!("vkBindBufferMemory(dmabuf) failed: {e:?}"));
+        }
+
+        let fd_info = vk::MemoryGetFdInfoKHR::default().memory(memory).handle_type(handle_type);
+        // SAFETY: `memory` was allocated with `DMA_BUF_EXT` export support.
+        let raw_fd = unsafe { ext_mem.get_memory_fd(&fd_info) }.map_err(|e| {
+            // SAFETY: clean up on failure.
+            unsafe {
+                self.device.destroy_buffer(handle, None);
+                self.device.free_memory(memory, None);
+            }
+            format!("vkGetMemoryFdKHR(dmabuf) failed: {e:?}")
+        })?;
+        // SAFETY: Vulkan transferred ownership of `raw_fd` to this process.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let buffer = Buffer {
+            handle,
+            memory,
+            size,
+            allocation_size: req.size,
+            dedicated: true,
+            mapped: std::ptr::null_mut(),
+        };
+        Ok((buffer, fd))
     }
 
     /// Create a device-local 2D image and its default 2D view.
@@ -2056,6 +2178,31 @@ impl CmdRecorder<'_> {
         unsafe { self.device.cmd_copy_buffer(self.cmd, src, dst, &[region]) };
     }
 
+    /// Copy `rows` tightly packed rows (`src_stride` bytes each) into `dst` with row stride `dst_stride`.
+    #[cfg(unix)]
+    pub(crate) fn copy_buffer_strided(
+        &self,
+        src: vk::Buffer,
+        dst: vk::Buffer,
+        src_stride: u64,
+        dst_stride: u64,
+        rows: u32,
+    ) {
+        if rows == 0 || src_stride == 0 {
+            return;
+        }
+        let regions: Vec<vk::BufferCopy> = (0..u64::from(rows))
+            .map(|r| {
+                vk::BufferCopy::default()
+                    .src_offset(r * src_stride)
+                    .dst_offset(r * dst_stride)
+                    .size(src_stride)
+            })
+            .collect();
+        // SAFETY: caller ensures both buffers fit all rows and `cmd` is recording.
+        unsafe { self.device.cmd_copy_buffer(self.cmd, src, dst, &regions) };
+    }
+
     /// Fill `size` bytes (multiple of 4) of `dst` starting at `dst_off` with 32-bit word `data`.
     pub(crate) fn fill_buffer(&self, dst: &Buffer, dst_off: u64, size: u64, data: u32) {
         assert!(dst_off.is_multiple_of(4) && size.is_multiple_of(4) && dst_off + size <= dst.size);
@@ -2092,7 +2239,7 @@ impl CmdRecorder<'_> {
     #[cfg(unix)]
     pub(crate) fn release_to_external(&self, handle: vk::Buffer, size: u64) {
         let b = vk::BufferMemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(vk::AccessFlags::empty())
             .src_queue_family_index(self.queue_family)
             .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
@@ -2103,7 +2250,7 @@ impl CmdRecorder<'_> {
         unsafe {
             self.device.cmd_pipeline_barrier(
                 self.cmd,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::BOTTOM_OF_PIPE,
                 vk::DependencyFlags::empty(),
                 &[],

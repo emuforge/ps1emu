@@ -39,9 +39,9 @@ use crate::cmd::{
     pack_draw_cmd_into, pack_hw_draw_cmd_into, vram_rects_overlap,
 };
 #[cfg(unix)]
-use crate::share::SharedRing;
+pub use crate::share::{DmabufFrame, SharedBufferExport, SharedFrame, SharedPresent};
 #[cfg(unix)]
-pub use crate::share::{SharedBufferExport, SharedFrame, SharedPresent};
+use crate::share::{DmabufTarget, SharedRing};
 use crate::vulkan::{
     Buffer, BufferMem, CmdRecorder, ComputePipeline, DescResource, GraphicsPipelineSet,
     HwPipelineKey, Image2D, MaskInitPipeline, VkContext,
@@ -277,6 +277,8 @@ pub struct VulkanGpu {
 
     #[cfg(unix)]
     shared: SharedRing,
+    #[cfg(unix)]
+    dmabuf: DmabufTarget,
 }
 
 impl VulkanGpu {
@@ -675,6 +677,8 @@ impl VulkanGpu {
             hires_dirty: false,
             #[cfg(unix)]
             shared: SharedRing::new(),
+            #[cfg(unix)]
+            dmabuf: DmabufTarget::new(),
         })
     }
 
@@ -708,6 +712,20 @@ impl VulkanGpu {
     pub fn disable_sharing(&mut self) {
         self.wait_all_in_flight();
         self.shared.destroy_all(&self.vk);
+    }
+
+    /// Returns `true` if this Vulkan device can export linear Linux DMA-BUF frames.
+    #[cfg(unix)]
+    #[inline]
+    pub fn supports_dmabuf(&self) -> bool {
+        self.vk.supports_dmabuf()
+    }
+
+    /// Release the exported DMA-BUF target.
+    #[cfg(unix)]
+    pub fn disable_dmabuf(&mut self) {
+        self.wait_all_in_flight();
+        self.dmabuf.destroy_all(&self.vk);
     }
 
     /// Ensure the active frame slot's staging buffers and command buffer are idle before writing.
@@ -1211,6 +1229,15 @@ impl VulkanGpu {
         );
         #[cfg(unix)]
         self.shared.rebind_sources(
+            &self.vk,
+            &self.vram_1x,
+            &self.vram_hi,
+            &self.post_tmp_a,
+            &self.deint_hist,
+            &self.deint_prev,
+        );
+        #[cfg(unix)]
+        self.dmabuf.rebind_sources(
             &self.vk,
             &self.vram_1x,
             &self.vram_hi,
@@ -1986,6 +2013,101 @@ impl VulkanGpu {
         })
     }
 
+    /// Render the active display region directly into a linear 256-byte-stride Linux DMA-BUF
+    /// for zero-copy headless streaming hosts (VA-API / NVENC), waiting for GPU completion.
+    ///
+    /// # Errors
+    /// Returns an error if DMA-BUF export is unavailable or buffer allocation/submission fails.
+    #[cfg(unix)]
+    pub fn present_dmabuf(&mut self, info: DisplayInfo) -> Result<DmabufFrame, String> {
+        let plan = self.prepare_post_pass(info);
+        let row_bytes = u64::from(plan.out_w) * 4;
+        let stride = plan.out_w.next_multiple_of(64) * 4;
+        let dmabuf_bytes = u64::from(stride) * u64::from(plan.out_h);
+        if self.dmabuf.needs_realloc(dmabuf_bytes) {
+            self.wait_all_in_flight();
+        }
+        let (fd, dmabuf_handle, dmabuf_size, display_set, post2_set, deint_set) =
+            self.dmabuf.ensure_capacity(
+                &self.vk,
+                dmabuf_bytes,
+                &self.pipe_display,
+                &self.pipe_fxaa,
+                &self.pipe_deinterlace,
+                &self.vram_1x,
+                &self.vram_hi,
+                &self.post_tmp_a,
+                &self.deint_hist,
+                &self.deint_prev,
+            )?;
+
+        self.ensure_cur_slot_ready();
+        let hw_pipes = self.prepare_hw_pipelines();
+        let slot_idx = self.cur_frame;
+        let prev_in_flight = self.frames[(slot_idx + 1) % FRAMES_IN_FLIGHT].in_flight;
+        let has_ops = !self.ops.is_empty();
+        let had_draws = self.ops_have_draws();
+        let direct = u64::from(stride) == row_bytes;
+
+        let slot = &self.frames[slot_idx];
+        self.vk.submit_on(slot.cmd_buf, slot.fence, None, None, true, |rec| {
+            if prev_in_flight {
+                rec.full_barrier();
+            }
+            if has_ops {
+                self.record_queued_ops(rec, slot, &hw_pipes);
+                rec.full_barrier();
+            }
+            if direct {
+                self.record_display_pass(
+                    rec,
+                    info,
+                    plan,
+                    dmabuf_handle,
+                    display_set,
+                    post2_set,
+                    deint_set,
+                );
+            } else {
+                self.record_display_pass(
+                    rec,
+                    info,
+                    plan,
+                    self.display_out.handle,
+                    self.ds_display,
+                    self.ds_post2_a_to_out,
+                    self.ds_deint_a_to_out,
+                );
+                rec.full_barrier();
+                rec.copy_buffer_strided(
+                    self.display_out.handle,
+                    dmabuf_handle,
+                    row_bytes,
+                    u64::from(stride),
+                    plan.out_h,
+                );
+            }
+            if had_draws {
+                if self.config.pgxp_depth_buffer && self.use_hw_raster() {
+                    self.clear_hw_depth_buffer(rec);
+                } else if self.depth_hi_scale > 1 {
+                    rec.fill_buffer(&self.depth_hi, 0, self.depth_hi.size, DEPTH_CLEAR_BITS);
+                }
+            }
+            rec.release_to_external(dmabuf_handle, dmabuf_size);
+        })?;
+
+        self.finish_post_pass(plan);
+        self.frames[slot_idx].in_flight = false;
+        if self.vram_hi_active && had_draws {
+            self.hires_dirty = true;
+        }
+        self.clear_queued_ops();
+        self.cur_frame = (self.cur_frame + 1) % FRAMES_IN_FLIGHT;
+
+        Ok(DmabufFrame { fd, size: (plan.out_w, plan.out_h), offset: 0, stride })
+    }
+
     fn push_hw_cmd(&mut self, cmd: GpuDrawCmd) {
         if (self.hw_vert_count as usize) + 24 > self.hw_vert_cap
             || (self.hw_meta_count as usize) + 1 > self.prim_cap
@@ -2567,6 +2689,8 @@ impl Drop for VulkanGpu {
         self.vk.wait_idle();
         #[cfg(unix)]
         self.shared.destroy_all(&self.vk);
+        #[cfg(unix)]
+        self.dmabuf.destroy_all(&self.vk);
 
         if self.fb_hw != vk::Framebuffer::null() {
             self.vk.destroy_framebuffer(self.fb_hw);

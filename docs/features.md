@@ -29,6 +29,7 @@ that every emuforge core has, and emulates the PlayStation's hardware. **State**
 | The drive's own speed: authentic, or fast loading | done (authentic speed); fast-loading option planned |
 | A choice of ways to run the CPU (`--cpu`): interpreter everywhere, plus cycle-exact native x86_64 Unix JIT (`Automatic` / `JIT` / `Interpreter` in native settings, live-switchable; omitted on WebAssembly and unsupported hosts) | done |
 | Asking the host for its performance profile | to be surveyed |
+| Streaming from a server | done: `ps1-gpu-vk` hands a streaming host (`emuserver-session`) each frame as a Linux dmabuf (`forge-c` 0.4 `show_dmabuf`), overscan crop included, which it encodes without reading pixels back |
 
 ## The console's hardware
 
