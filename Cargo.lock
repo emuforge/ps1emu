@@ -1959,14 +1959,14 @@ dependencies = [
 
 [[package]]
 name = "ps1-bios"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "forge-state",
 ]
 
 [[package]]
 name = "ps1-cdrom"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "forge-disc",
  "forge-state",
@@ -1975,22 +1975,22 @@ dependencies = [
 
 [[package]]
 name = "ps1-deinterlace"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "ps1-downsample"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "ps1-gpu"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "forge-state",
 ]
 
 [[package]]
 name = "ps1-gpu-vk"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ash",
  "ps1-gpu",
@@ -1998,25 +1998,25 @@ dependencies = [
 
 [[package]]
 name = "ps1-gte"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "forge-state",
 ]
 
 [[package]]
 name = "ps1-mdec"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "forge-state",
 ]
 
 [[package]]
 name = "ps1-mdec-chroma"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "ps1-pgxp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ps1-gpu",
  "ps1-gte",
@@ -2026,14 +2026,14 @@ dependencies = [
 
 [[package]]
 name = "ps1-r3000"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "forge-state",
 ]
 
 [[package]]
 name = "ps1-r3000-jit"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "forge-jit-memory",
  "ps1-r3000",
@@ -2042,11 +2042,11 @@ dependencies = [
 
 [[package]]
 name = "ps1-ram8m"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "ps1-spu"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "forge-state",
  "ps1-tables",
@@ -2054,19 +2054,19 @@ dependencies = [
 
 [[package]]
 name = "ps1-tables"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "ps1-texfilter"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "ps1-truecolor"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "ps1emu"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "forge-app",
  "forge-disc",
@@ -2089,7 +2089,7 @@ dependencies = [
 
 [[package]]
 name = "ps1emu-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "forge-state",
  "ps1-bios",
@@ -2103,7 +2103,7 @@ dependencies = [
 
 [[package]]
 name = "ps1emu-dev"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "forge-firmware",
  "forge-state",
@@ -2117,7 +2117,7 @@ dependencies = [
 
 [[package]]
 name = "ps1emu-lab"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "forge-app",
  "forge-disc",
@@ -2128,7 +2128,7 @@ dependencies = [
 
 [[package]]
 name = "ps1emu-libretro"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "forge-c",
  "forge-disc",
@@ -2139,7 +2139,7 @@ dependencies = [
 
 [[package]]
 name = "ps1emu-wasm"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "forge-wasm",
  "ps1emu",
