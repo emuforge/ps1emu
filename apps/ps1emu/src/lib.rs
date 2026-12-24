@@ -913,8 +913,23 @@ impl Console for Game {
                         }
                         self.dmabuf_state = 2;
                     } else {
-                        match vk.present_dmabuf(info) {
-                            Ok(frame) => {
+                        let use_ring = screen.accepts_dmabuf_ring();
+                        match vk.present_dmabuf(info, |id| {
+                            if use_ring {
+                                screen.dmabuf_wait(id);
+                            }
+                        }) {
+                            Ok(None) => {
+                                if self.dmabuf_state == 0 {
+                                    eprintln!(
+                                        "ps1emu: Vulkan zero-copy DMA-BUF active ({})",
+                                        vk.device_info().name
+                                    );
+                                    self.dmabuf_state = 1;
+                                }
+                                return Ok(());
+                            }
+                            Ok(Some(frame)) => {
                                 #[cfg(feature = "overscan")]
                                 let overscan = self.overscan;
                                 let pic = Self::crop_dmabuf_picture(
@@ -929,7 +944,12 @@ impl Console for Game {
                                         modifier: DRM_FORMAT_MOD_LINEAR,
                                     },
                                 );
-                                if screen.dmabuf(pic).is_ok() {
+                                let sent = if use_ring {
+                                    screen.dmabuf_push(frame.id, pic)
+                                } else {
+                                    screen.dmabuf(pic)
+                                };
+                                if sent.is_ok() {
                                     if self.dmabuf_state == 0 {
                                         eprintln!(
                                             "ps1emu: Vulkan zero-copy DMA-BUF active ({})",
@@ -939,6 +959,9 @@ impl Console for Game {
                                     }
                                     return Ok(());
                                 }
+                                if use_ring {
+                                    screen.dmabuf_wait(0);
+                                }
                                 vk.disable_dmabuf();
                                 self.dmabuf_state = 2;
                             }
@@ -946,6 +969,9 @@ impl Console for Game {
                                 eprintln!(
                                     "ps1emu: Vulkan DMA-BUF present failed ({e}), falling back to host copy"
                                 );
+                                if use_ring {
+                                    screen.dmabuf_wait(0);
+                                }
                                 vk.disable_dmabuf();
                                 self.dmabuf_state = 2;
                             }

@@ -1539,42 +1539,59 @@ fn vulkan_dmabuf_export_direct_and_strided() {
     if !vk.supports_dmabuf() {
         return;
     }
+    let direct_info = ps1_gpu::DisplayInfo {
+        vram_x: 0,
+        vram_y: 0,
+        width: 320,
+        height: 240,
+        rgb24: false,
+        disabled: false,
+        interlace: false,
+        vres_480: false,
+        interlace_field: false,
+    };
+    let mut waited = Vec::new();
+    // First call primes slot 0 asynchronously (1-frame-late ring).
+    assert!(
+        vk.present_dmabuf(direct_info, |id| waited.push(id))
+            .expect("prime direct 320x240 DMA-BUF")
+            .is_none()
+    );
     let direct = vk
-        .present_dmabuf(ps1_gpu::DisplayInfo {
-            vram_x: 0,
-            vram_y: 0,
-            width: 320,
-            height: 240,
-            rgb24: false,
-            disabled: false,
-            interlace: false,
-            vres_480: false,
-            interlace_field: false,
-        })
-        .expect("direct 320x240 DMA-BUF export");
+        .present_dmabuf(direct_info, |id| waited.push(id))
+        .expect("direct 320x240 DMA-BUF export")
+        .expect("completed direct frame");
+    assert!(direct.id != 0);
     assert!(direct.fd >= 0);
     assert_eq!(direct.size, (320, 240));
     assert_eq!(direct.stride, 320 * 4);
     assert_eq!(direct.stride % 256, 0);
 
-    // 368 is not a multiple of 64, exercising the GPU strided-row copy path.
+    // 368 is not a multiple of 64, exercising the GPU strided-row copy path and ring reallocation.
+    let strided_info = ps1_gpu::DisplayInfo {
+        vram_x: 0,
+        vram_y: 0,
+        width: 368,
+        height: 240,
+        rgb24: false,
+        disabled: false,
+        interlace: false,
+        vres_480: false,
+        interlace_field: false,
+    };
+    let _ = vk
+        .present_dmabuf(strided_info, |id| waited.push(id))
+        .expect("prime strided 368x240 DMA-BUF");
     let strided = vk
-        .present_dmabuf(ps1_gpu::DisplayInfo {
-            vram_x: 0,
-            vram_y: 0,
-            width: 368,
-            height: 240,
-            rgb24: false,
-            disabled: false,
-            interlace: false,
-            vres_480: false,
-            interlace_field: false,
-        })
-        .expect("strided 368x240 DMA-BUF export");
+        .present_dmabuf(strided_info, |id| waited.push(id))
+        .expect("strided 368x240 DMA-BUF export")
+        .expect("completed strided frame");
+    assert!(strided.id != 0 && strided.id != direct.id);
     assert!(strided.fd >= 0);
     assert_eq!(strided.size, (368, 240));
     assert_eq!(strided.stride, 384 * 4);
     assert_eq!(strided.stride % 256, 0);
+    assert!(waited.contains(&0), "realloc must drain all slots via wait_slot(0)");
 
     vk.disable_dmabuf();
 }

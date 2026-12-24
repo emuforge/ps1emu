@@ -2019,15 +2019,18 @@ impl VulkanGpu {
     /// # Errors
     /// Returns an error if DMA-BUF export is unavailable or buffer allocation/submission fails.
     #[cfg(unix)]
-    pub fn present_dmabuf(&mut self, info: DisplayInfo) -> Result<DmabufFrame, String> {
+    pub fn present_dmabuf(
+        &mut self,
+        info: DisplayInfo,
+        mut wait_slot: impl FnMut(u64),
+    ) -> Result<Option<DmabufFrame>, String> {
         let plan = self.prepare_post_pass(info);
         let row_bytes = u64::from(plan.out_w) * 4;
         let stride = plan.out_w.next_multiple_of(64) * 4;
         let dmabuf_bytes = u64::from(stride) * u64::from(plan.out_h);
         if self.dmabuf.needs_realloc(dmabuf_bytes) {
             self.wait_all_in_flight();
-        }
-        let (fd, dmabuf_handle, dmabuf_size, display_set, post2_set, deint_set) =
+            wait_slot(0);
             self.dmabuf.ensure_capacity(
                 &self.vk,
                 dmabuf_bytes,
@@ -2040,6 +2043,13 @@ impl VulkanGpu {
                 &self.deint_hist,
                 &self.deint_prev,
             )?;
+        }
+
+        let prev = self.dmabuf.take_started();
+        let write_id = self.dmabuf.next_slot_id();
+        wait_slot(write_id);
+        let (ring_idx, id, dmabuf_handle, dmabuf_size, display_set, post2_set, deint_set) =
+            self.dmabuf.next_slot();
 
         self.ensure_cur_slot_ready();
         let hw_pipes = self.prepare_hw_pipelines();
@@ -2050,7 +2060,7 @@ impl VulkanGpu {
         let direct = u64::from(stride) == row_bytes;
 
         let slot = &self.frames[slot_idx];
-        self.vk.submit_on(slot.cmd_buf, slot.fence, None, None, true, |rec| {
+        self.vk.submit_on(slot.cmd_buf, slot.fence, None, None, false, |rec| {
             if prev_in_flight {
                 rec.full_barrier();
             }
@@ -2098,14 +2108,30 @@ impl VulkanGpu {
         })?;
 
         self.finish_post_pass(plan);
-        self.frames[slot_idx].in_flight = false;
+        self.frames[slot_idx].in_flight = true;
         if self.vram_hi_active && had_draws {
             self.hires_dirty = true;
         }
         self.clear_queued_ops();
         self.cur_frame = (self.cur_frame + 1) % FRAMES_IN_FLIGHT;
 
-        Ok(DmabufFrame { fd, size: (plan.out_w, plan.out_h), offset: 0, stride })
+        self.dmabuf.set_started(share::StartedDmabuf {
+            ring_idx,
+            frame_idx: slot_idx,
+            id,
+            size: (plan.out_w, plan.out_h),
+            stride,
+        });
+
+        let Some(prev) = prev else {
+            return Ok(None);
+        };
+        if self.frames[prev.frame_idx].in_flight {
+            let _ = self.vk.wait_fence(self.frames[prev.frame_idx].fence);
+            self.frames[prev.frame_idx].in_flight = false;
+        }
+        let fd = self.dmabuf.fd_at(prev.ring_idx);
+        Ok(Some(DmabufFrame { id: prev.id, fd, size: prev.size, offset: 0, stride: prev.stride }))
     }
 
     fn push_hw_cmd(&mut self, cmd: GpuDrawCmd) {

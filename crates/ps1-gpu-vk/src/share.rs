@@ -57,7 +57,9 @@ pub struct SharedPresent {
 /// `DRM_FORMAT_MOD_LINEAR`) for zero-copy headless streaming hosts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DmabufFrame {
-    /// Borrowed Linux DMA-BUF file descriptor valid until the next resize or disable.
+    /// Monotonic non-zero ring slot id (unique across reallocations).
+    pub id: u64,
+    /// Borrowed Linux DMA-BUF file descriptor valid until the host releases `id` or resizes.
     pub fd: RawFd,
     /// Output width and height in pixels.
     pub size: (u32, u32),
@@ -68,6 +70,7 @@ pub struct DmabufFrame {
 }
 
 struct DmabufSlot {
+    id: u64,
     buffer: Buffer,
     fd: OwnedFd,
     display_set: vk::DescriptorSet,
@@ -75,30 +78,46 @@ struct DmabufSlot {
     deint_set: vk::DescriptorSet,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct StartedDmabuf {
+    pub(crate) ring_idx: usize,
+    pub(crate) frame_idx: usize,
+    pub(crate) id: u64,
+    pub(crate) size: (u32, u32),
+    pub(crate) stride: u32,
+}
+
 pub(crate) struct DmabufTarget {
-    slot: Option<DmabufSlot>,
+    slots: Vec<DmabufSlot>,
     capacity_bytes: u64,
+    next_id: u64,
+    cursor: usize,
+    started: Option<StartedDmabuf>,
 }
 
 impl DmabufTarget {
     pub(crate) fn new() -> Self {
-        Self { slot: None, capacity_bytes: 0 }
+        Self { slots: Vec::new(), capacity_bytes: 0, next_id: 1, cursor: 0, started: None }
     }
 
     pub(crate) fn destroy_all(&mut self, vk: &VkContext) {
-        if let Some(slot) = self.slot.take() {
+        self.started = None;
+        if !self.slots.is_empty() {
             vk.wait_idle();
-            vk.free_descriptor_set(slot.display_set);
-            vk.free_descriptor_set(slot.post2_set);
-            vk.free_descriptor_set(slot.deint_set);
-            vk.destroy_buffer(slot.buffer);
+            for slot in self.slots.drain(..) {
+                vk.free_descriptor_set(slot.display_set);
+                vk.free_descriptor_set(slot.post2_set);
+                vk.free_descriptor_set(slot.deint_set);
+                vk.destroy_buffer(slot.buffer);
+            }
         }
         self.capacity_bytes = 0;
+        self.cursor = 0;
     }
 
     pub(crate) fn needs_realloc(&self, needed_bytes: u64) -> bool {
         let aligned = needed_bytes.next_multiple_of(4096);
-        self.slot.is_none() || self.capacity_bytes < aligned
+        self.slots.len() < RING_SLOTS || self.capacity_bytes < aligned
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -114,13 +133,15 @@ impl DmabufTarget {
         post_tmp_a: &Buffer,
         deint_hist: &Buffer,
         deint_prev: &Buffer,
-    ) -> Result<
-        (RawFd, vk::Buffer, u64, vk::DescriptorSet, vk::DescriptorSet, vk::DescriptorSet),
-        String,
-    > {
+    ) -> Result<(), String> {
         let aligned = needed_bytes.next_multiple_of(4096);
-        if self.slot.is_none() || self.capacity_bytes < aligned {
-            self.destroy_all(vk);
+        if self.slots.len() >= RING_SLOTS && self.capacity_bytes >= aligned {
+            return Ok(());
+        }
+        self.destroy_all(vk);
+        for _ in 0..RING_SLOTS {
+            let id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1).max(1);
             let (buffer, fd) = vk.create_dmabuf_buffer(aligned)?;
             let display_set = vk.alloc_and_update_descriptor_set_mixed(
                 display_pipe.desc_layout,
@@ -136,18 +157,46 @@ impl DmabufTarget {
                 deint_pipe,
                 &[post_tmp_a, &buffer, deint_hist, deint_prev],
             )?;
-            self.slot = Some(DmabufSlot { buffer, fd, display_set, post2_set, deint_set });
-            self.capacity_bytes = aligned;
+            self.slots.push(DmabufSlot { id, buffer, fd, display_set, post2_set, deint_set });
         }
-        let slot = self.slot.as_ref().expect("allocated above");
-        Ok((
-            slot.fd.as_raw_fd(),
+        self.capacity_bytes = aligned;
+        self.cursor = 0;
+        Ok(())
+    }
+
+    pub(crate) fn next_slot_id(&self) -> u64 {
+        self.slots[self.cursor].id
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn next_slot(
+        &mut self,
+    ) -> (usize, u64, vk::Buffer, u64, vk::DescriptorSet, vk::DescriptorSet, vk::DescriptorSet)
+    {
+        let idx = self.cursor;
+        self.cursor = (self.cursor + 1) % self.slots.len();
+        let slot = &self.slots[idx];
+        (
+            idx,
+            slot.id,
             slot.buffer.handle,
             slot.buffer.size,
             slot.display_set,
             slot.post2_set,
             slot.deint_set,
-        ))
+        )
+    }
+
+    pub(crate) fn take_started(&mut self) -> Option<StartedDmabuf> {
+        self.started.take()
+    }
+
+    pub(crate) fn set_started(&mut self, started: StartedDmabuf) {
+        self.started = Some(started);
+    }
+
+    pub(crate) fn fd_at(&self, ring_idx: usize) -> RawFd {
+        self.slots[ring_idx].fd.as_raw_fd()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -160,7 +209,7 @@ impl DmabufTarget {
         deint_hist: &Buffer,
         deint_prev: &Buffer,
     ) {
-        if let Some(slot) = &self.slot {
+        for slot in &self.slots {
             vk.update_descriptor_set_mixed(
                 slot.display_set,
                 &[
