@@ -3,6 +3,13 @@
 Versioned release notes for ps1emu. Live per-game test results are maintained separately in the
 [compatibility database](https://emuforge.org/emulators/ps1emu/compatibility/).
 
+## 0.1.3
+
+Pipelined zero-copy streaming for emuserver and updated shared core interface from `forge`.
+
+- **Streaming from a server:** `ps1-gpu-vk` now exports frames across a 3-slot 1-frame-late DMA-BUF ring so Vulkan upscaling overlaps CPU emulation and hardware video encoding on emuserver. Falls back cleanly to synchronous DMA-BUF on ABI 0.4 hosts.
+- **For front ends:** core interface 0.5 (`Screen::accepts_dmabuf_ring`, `dmabuf_push`, and `dmabuf_wait`) and the `forge-app` descriptor cache fix so native and WebAssembly builds never shadow each other's settings.
+
 ## 0.1.2
 
 The same emulation as 0.1.1. A game streamed from an emuforge server is encoded where the GPU drew it.
