@@ -13,19 +13,19 @@ homepage = "https://emuforge.org/emulators/ps1emu/"
 publish = false
 
 [workspace.dependencies]
-forge-app = { git = "https://github.com/emuforge/forge", rev = "6bde4876f944ea6e20d54c3216dd103ba62809bb" }
-forge-gpu-picture = { git = "https://github.com/emuforge/forge", rev = "6bde4876f944ea6e20d54c3216dd103ba62809bb" }
-forge-c = { git = "https://github.com/emuforge/forge", rev = "6bde4876f944ea6e20d54c3216dd103ba62809bb" }
-forge-disc = { git = "https://github.com/emuforge/forge", rev = "6bde4876f944ea6e20d54c3216dd103ba62809bb" }
-forge-extra-autofire = { git = "https://github.com/emuforge/forge", rev = "6bde4876f944ea6e20d54c3216dd103ba62809bb" }
-forge-extra-ntsc = { git = "https://github.com/emuforge/forge", rev = "6bde4876f944ea6e20d54c3216dd103ba62809bb" }
-forge-extra-overscan = { git = "https://github.com/emuforge/forge", rev = "6bde4876f944ea6e20d54c3216dd103ba62809bb" }
-forge-firmware = { git = "https://github.com/emuforge/forge", rev = "6bde4876f944ea6e20d54c3216dd103ba62809bb" }
-forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "6bde4876f944ea6e20d54c3216dd103ba62809bb" }
-forge-libretro = { git = "https://github.com/emuforge/forge", rev = "6bde4876f944ea6e20d54c3216dd103ba62809bb" }
-forge-state = { git = "https://github.com/emuforge/forge", rev = "6bde4876f944ea6e20d54c3216dd103ba62809bb" }
-forge-sweep = { git = "https://github.com/emuforge/forge", rev = "6bde4876f944ea6e20d54c3216dd103ba62809bb" }
-forge-wasm = { git = "https://github.com/emuforge/forge", rev = "6bde4876f944ea6e20d54c3216dd103ba62809bb" }
+forge-app = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-gpu-picture = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-c = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-disc = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-extra-autofire = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-extra-ntsc = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-extra-overscan = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-firmware = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-libretro = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-state = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-sweep = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-wasm = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
