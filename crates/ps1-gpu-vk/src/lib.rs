@@ -279,6 +279,8 @@ pub struct VulkanGpu {
     shared: SharedRing,
     #[cfg(unix)]
     dmabuf: DmabufTarget,
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pictures: Option<forge_gpu_picture::Ring>,
 }
 
 impl VulkanGpu {
@@ -289,6 +291,8 @@ impl VulkanGpu {
     /// Returns an error if Vulkan cannot be loaded or no compatible device exists.
     pub fn new(device_index: Option<usize>) -> Result<Self, String> {
         let vk = VkContext::open(device_index)?;
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        let pictures = vk.picture_ring();
         let has_gfx = vk.has_graphics();
         let storage_rw = vk::BufferUsageFlags::STORAGE_BUFFER
             | vk::BufferUsageFlags::TRANSFER_SRC
@@ -679,6 +683,8 @@ impl VulkanGpu {
             shared: SharedRing::new(),
             #[cfg(unix)]
             dmabuf: DmabufTarget::new(),
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            pictures,
         })
     }
 
@@ -2013,6 +2019,95 @@ impl VulkanGpu {
         })
     }
 
+    /// Whether the system can show this GPU's pictures from where they are (Android and macOS).
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pub fn shows_pictures(&self) -> bool {
+        self.pictures.is_some()
+    }
+
+    /// Renders the display into a picture that the system shows from where it is. `part` says what
+    /// is shown of a picture of a size: its corner and its size. It is `None` while all are shown or
+    /// wait to be, and nothing is drawn then.
+    ///
+    /// # Errors
+    /// The GPU shares no pictures, or failed.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pub fn present_picture(
+        &mut self,
+        info: DisplayInfo,
+        part: impl FnOnce((u32, u32)) -> ((u32, u32), (u32, u32)),
+    ) -> Result<Option<forge_gpu_picture::Frame>, String> {
+        let (out_w, out_h, _) = self.display_dimensions(info);
+        let ((left, top), size) = part((out_w, out_h));
+        let mut ring = self.pictures.take().ok_or("the GPU shares no pictures")?;
+        let frame = match ring.begin(size) {
+            Ok(Some(target)) => {
+                let offset = (u64::from(top) * u64::from(out_w) + u64::from(left)) * 4;
+                self.present_into(info, &ring, &target, offset)
+                    .and_then(|()| ring.finish(target))
+                    .map(Some)
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        self.pictures = Some(ring);
+        frame
+    }
+
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    fn present_into(
+        &mut self,
+        info: DisplayInfo,
+        ring: &forge_gpu_picture::Ring,
+        target: &forge_gpu_picture::Target,
+        offset: u64,
+    ) -> Result<(), String> {
+        let plan = self.prepare_post_pass(info);
+        self.ensure_cur_slot_ready();
+        let hw_pipes = self.prepare_hw_pipelines();
+        let slot_idx = self.cur_frame;
+        let prev_in_flight = self.frames[(slot_idx + 1) % FRAMES_IN_FLIGHT].in_flight;
+        let has_ops = !self.ops.is_empty();
+        let had_draws = self.ops_have_draws();
+        let out = self.display_out.handle;
+        let slot = &self.frames[slot_idx];
+        self.vk.submit_on(slot.cmd_buf, slot.fence, target.wait, target.signal, false, |rec| {
+            if prev_in_flight {
+                rec.full_barrier();
+            }
+            if has_ops {
+                self.record_queued_ops(rec, slot, &hw_pipes);
+                rec.full_barrier();
+            }
+            let sets = (self.ds_display, self.ds_post2_a_to_out, self.ds_deint_a_to_out);
+            self.record_display_pass(rec, info, plan, out, sets.0, sets.1, sets.2);
+            rec.full_barrier();
+            rec.copy_to_picture(ring, target, out, offset, plan.out_w);
+            if had_draws {
+                if self.config.pgxp_depth_buffer && self.use_hw_raster() {
+                    self.clear_hw_depth_buffer(rec);
+                } else if self.depth_hi_scale > 1 {
+                    rec.fill_buffer(&self.depth_hi, 0, self.depth_hi.size, DEPTH_CLEAR_BITS);
+                }
+            }
+        })?;
+
+        self.finish_post_pass(plan);
+        self.frames[slot_idx].in_flight = true;
+        if self.vram_hi_active && had_draws {
+            self.hires_dirty = true;
+        }
+        self.clear_queued_ops();
+        self.cur_frame = (self.cur_frame + 1) % FRAMES_IN_FLIGHT;
+        // The compositor waits for Android's fence. An `IOSurface` has none.
+        #[cfg(target_os = "macos")]
+        {
+            self.vk.wait_fence(self.frames[slot_idx].fence)?;
+            self.frames[slot_idx].in_flight = false;
+        }
+        Ok(())
+    }
+
     /// Render the active display region directly into a linear 256-byte-stride Linux DMA-BUF
     /// for zero-copy headless streaming hosts (VA-API / NVENC), waiting for GPU completion.
     ///
@@ -2717,6 +2812,10 @@ impl Drop for VulkanGpu {
         self.shared.destroy_all(&self.vk);
         #[cfg(unix)]
         self.dmabuf.destroy_all(&self.vk);
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        if let Some(ring) = &mut self.pictures {
+            ring.destroy();
+        }
 
         if self.fb_hw != vk::Framebuffer::null() {
             self.vk.destroy_framebuffer(self.fb_hw);

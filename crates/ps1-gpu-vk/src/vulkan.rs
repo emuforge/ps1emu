@@ -365,6 +365,10 @@ pub(crate) struct VkContext {
     ext_sem_fd: Option<ash::khr::external_semaphore_fd::Device>,
     #[cfg(unix)]
     can_dmabuf: bool,
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    can_show_pictures: bool,
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    physical: vk::PhysicalDevice,
 }
 
 // SAFETY: `VkContext` is uniquely owned by `VulkanGpu` and never shared concurrently across threads.
@@ -494,6 +498,14 @@ impl VkContext {
             }
         }
 
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        let can_show_pictures = forge_gpu_picture::extensions(has_ext).is_some_and(|needed| {
+            let fences = ash::khr::external_semaphore_fd::NAME;
+            let others = needed.iter().filter(|&&name| !(can_share_fd && name == fences));
+            enabled_exts.extend(others.map(|name| name.as_ptr()));
+            true
+        });
+
         let priorities = [1.0f32];
         let queue_infos = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family)
@@ -576,7 +588,21 @@ impl VkContext {
             ext_sem_fd,
             #[cfg(unix)]
             can_dmabuf,
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            can_show_pictures,
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            physical: phys,
         })
+    }
+
+    /// The ring of the pictures that the system shows from where they are.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pub(crate) fn picture_ring(&self) -> Option<forge_gpu_picture::Ring> {
+        if !self.can_show_pictures {
+            return None;
+        }
+        // SAFETY: the device has the extensions, and `VulkanGpu` frees the ring before it.
+        unsafe { forge_gpu_picture::Ring::new(&self.instance, self.physical, &self.device) }
     }
 
     /// Returns `true` when this device supports hardware graphics rasterization with depth+stencil.
@@ -1800,6 +1826,20 @@ pub(crate) struct CmdRecorder<'a> {
 }
 
 impl CmdRecorder<'_> {
+    /// Copies a part of tightly packed RGBA8 pixels, which starts at `offset`, for the system to show.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pub(crate) fn copy_to_picture(
+        &self,
+        ring: &forge_gpu_picture::Ring,
+        target: &forge_gpu_picture::Target,
+        src: vk::Buffer,
+        offset: u64,
+        stride: u32,
+    ) {
+        // SAFETY: `self.cmd` is being recorded, and `src` holds the part.
+        unsafe { ring.copy_buffer(self.cmd, target, src, offset, stride) };
+    }
+
     /// Dispatch a compute shader with optional 32-bit push-constant words (stack-allocated, zero heap alloc).
     pub(crate) fn dispatch(
         &self,

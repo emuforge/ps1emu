@@ -15,3 +15,6 @@ workspace = true
 [dependencies]
 ash = "0.38.0"
 ps1-gpu = { path = "../ps1-gpu" }
+
+[target.'cfg(any(target_os = "android", target_os = "macos"))'.dependencies]
+forge-gpu-picture.workspace = true

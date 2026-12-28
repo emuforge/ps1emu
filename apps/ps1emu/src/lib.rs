@@ -398,6 +398,8 @@ struct Game {
     extra_tex_filter: ExtraTexFilter,
     #[cfg(not(target_arch = "wasm32"))]
     gpu_label: Option<String>,
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    pictures: forge_app::gpu_picture::GpuPictures,
     #[cfg(all(unix, not(target_arch = "wasm32")))]
     sharing_state: u8, // 0 = unknown, 1 = active zero-copy, 2 = unavailable/failed
     #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -470,6 +472,8 @@ impl Game {
             extra_tex_filter: ExtraTexFilter::Off,
             #[cfg(not(target_arch = "wasm32"))]
             gpu_label: None,
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            pictures: forge_app::gpu_picture::GpuPictures::default(),
             #[cfg(all(unix, not(target_arch = "wasm32")))]
             sharing_state: 0,
             #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -601,6 +605,24 @@ impl Game {
         false
     }
 
+    /// What the overscan setting leaves of a picture: its corner and its size.
+    #[cfg(any(target_os = "android", target_os = "macos"))]
+    #[cfg_attr(not(feature = "overscan"), allow(clippy::missing_const_for_fn))]
+    fn shown_part(
+        #[cfg(feature = "overscan")] overscan: OverscanPreset,
+        size: (u32, u32),
+    ) -> ((u32, u32), (u32, u32)) {
+        #[cfg(feature = "overscan")]
+        if !overscan.is_off() && size.0 > 0 && size.1 > 0 {
+            let (w, h) = (size.0 as usize, size.1 as usize);
+            let crop = overscan.crop_for_dimensions(w, h);
+            let crop = forge_extra_overscan::clamp_crop(w, h, crop);
+            let shown = (w - crop.left - crop.right, h - crop.top - crop.bottom);
+            return ((crop.left as u32, crop.top as u32), (shown.0 as u32, shown.1 as u32));
+        }
+        ((0, 0), size)
+    }
+
     /// Apply active overscan crop to a zero-copy GPU [`SharedPicture`] purely via buffer offset
     /// and dimensions, avoiding any GPU-to-CPU readback or row copy.
     #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -714,6 +736,10 @@ impl Game {
         #[cfg(unix)]
         {
             self.sharing_state = 0;
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            {
+                self.pictures = forge_app::gpu_picture::GpuPictures::default();
+            }
             self.dmabuf_state = 0;
         }
         if mode == 2 {
@@ -898,6 +924,37 @@ impl Console for Game {
                 // Left 480i mode: clear temporal field history so returning later starts fresh.
                 self.deinterlacer.reset();
             }
+            #[cfg(any(target_os = "android", target_os = "macos"))]
+            if self.pictures.wanted(screen) {
+                let info = self.system.display_info();
+                #[cfg(feature = "overscan")]
+                let overscan = self.overscan;
+                if let Some(backend) = self.system.bus.gpu.backend_mut()
+                    && let Some(vk) = backend.as_any_mut().downcast_mut::<VulkanGpu>()
+                    && vk.shows_pictures()
+                {
+                    let part = |size| {
+                        Self::shown_part(
+                            #[cfg(feature = "overscan")]
+                            overscan,
+                            size,
+                        )
+                    };
+                    let shown = match vk.present_picture(info, part) {
+                        Ok(Some(picture)) => self.pictures.show(screen, picture),
+                        Ok(None) => Ok(()),
+                        Err(e) => {
+                            self.pictures.give_up(screen);
+                            Err(e)
+                        }
+                    };
+                    match shown {
+                        Ok(()) => return Ok(()),
+                        Err(e) => eprintln!("ps1emu: pictures are copied from now on: {e}"),
+                    }
+                }
+            }
+
             #[cfg(all(unix, not(target_arch = "wasm32")))]
             if self.dmabuf_state != 2 && screen.accepts_dmabuf() {
                 let info = self.system.display_info();
