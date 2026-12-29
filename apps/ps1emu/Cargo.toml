@@ -39,6 +39,7 @@ ps1-cdrom = { path = "../../crates/ps1-cdrom" }
 ps1-deinterlace = { path = "../../extras/ps1-deinterlace", optional = true }
 ps1-downsample = { path = "../../extras/ps1-downsample", optional = true }
 ps1-gpu = { path = "../../crates/ps1-gpu" }
+ps1-gpu-packet = { path = "../../crates/ps1-gpu-packet" }
 ps1-mdec-chroma = { path = "../../extras/ps1-mdec-chroma", optional = true }
 ps1-pgxp = { path = "../../extras/ps1-pgxp", optional = true }
 ps1-ram8m = { path = "../../extras/ps1-ram8m", optional = true }

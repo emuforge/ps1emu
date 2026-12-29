@@ -151,8 +151,12 @@ memory card backup behavior on state load.
 - **Android (`arm64`):** Install the signed `.apk`. Games are selected via Android's document
   picker.
 - **WebAssembly (`wasm32`):** Runs in any modern browser with zero host imports via
-  `ps1emu-wasm32.zip` (`ps1emu.wasm` and `emuforge-wasm.mjs`). Uses the portable interpreter and
-  exact 1x software GPU; native-only Vulkan and JIT settings are omitted.
+  `ps1emu-wasm32.zip` (`ps1emu.wasm`, `emuforge-wasm.mjs`, `emuforge-gpu.mjs`, and
+  `ps1emu-gpu.mjs`). Uses the portable interpreter and emits `PS1G` hardware GPU command packets
+  (`ps1-gpu-packet`) for WebGPU / WebGL2 acceleration (1x..8x internal resolution scaling, PGXP
+  perspective & depth buffer, 24-bit True Color, texture filtering, hardware anisotropy, and SSAA
+  downsampling) while falling back cleanly to the exact 1x CPU software GPU when no GPU host is
+  active.
 
 ## In a libretro front end
 

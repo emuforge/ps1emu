@@ -700,6 +700,180 @@ impl Gpu {
         self.upload_buf.clear();
     }
 
+    /// Replace canonical 1x VRAM directly (used by shadow-replay [`GpuBackend`] implementations).
+    pub fn load_vram_1x(&mut self, vram: &[u16; VRAM_HALFWORD_COUNT]) {
+        self.vram.copy_from_slice(vram);
+    }
+
+    /// Copy canonical 1x VRAM out into `dst` (used by shadow-replay [`GpuBackend`] implementations).
+    pub fn copy_vram_1x_to(&self, dst: &mut [u16; VRAM_HALFWORD_COUNT]) {
+        dst.copy_from_slice(&self.vram[..]);
+    }
+
+    /// Replay one `GP0(A0h)` rectangular upload onto canonical 1x VRAM (no backend attached).
+    #[allow(clippy::too_many_arguments)]
+    pub fn replay_upload_rect_1x(
+        &mut self,
+        dst_x: u16,
+        dst_y: u16,
+        w: u16,
+        h: u16,
+        set_mask_bit: bool,
+        check_mask_bit: bool,
+        bytes: &[u8],
+    ) {
+        let mask = if set_mask_bit { 0x8000u16 } else { 0 };
+        let wu = usize::from(w);
+        let hu = usize::from(h);
+        let mut pairs = bytes.as_chunks::<2>().0.iter();
+        for dy in 0..hu {
+            let y = (usize::from(dst_y) + dy) & (VRAM_HEIGHT - 1);
+            let row = y * VRAM_WIDTH;
+            for dx in 0..wu {
+                let Some(&pair) = pairs.next() else {
+                    return;
+                };
+                let x = (usize::from(dst_x) + dx) & (VRAM_WIDTH - 1);
+                let idx = row + x;
+                if !check_mask_bit || (self.vram[idx] & 0x8000) == 0 {
+                    self.vram[idx] = u16::from_le_bytes(pair) | mask;
+                }
+            }
+        }
+    }
+
+    /// Replay one [`GpuDrawCmd`] onto canonical 1x VRAM using the exact 1x software rasterizer.
+    pub fn replay_draw_cmd_1x(&mut self, cmd: &GpuDrawCmd) {
+        match *cmd {
+            GpuDrawCmd::QuickFill { x, y, w, h, color15 } => {
+                let fill = color15 & 0x7FFF;
+                for dy in 0..usize::from(h) {
+                    let row = ((usize::from(y) + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                    for dx in 0..usize::from(w) {
+                        let col = (usize::from(x) + dx) & (VRAM_WIDTH - 1);
+                        self.vram[row + col] = fill;
+                    }
+                }
+            }
+            GpuDrawCmd::Triangle {
+                v,
+                gouraud,
+                textured,
+                raw_tex,
+                semi_trans,
+                dither,
+                semi_trans_mode,
+                set_mask_bit,
+                check_mask_bit,
+                draw_area,
+                tex,
+                ..
+            } => {
+                self.dither = dither;
+                self.semi_trans_mode = semi_trans_mode;
+                self.set_mask_bit = set_mask_bit;
+                self.check_mask_bit = check_mask_bit;
+                self.draw_area_x1 = draw_area[0];
+                self.draw_area_y1 = draw_area[1];
+                self.draw_area_x2 = draw_area[2];
+                self.draw_area_y2 = draw_area[3];
+                self.draw_triangle(v[0], v[1], v[2], gouraud, textured, raw_tex, semi_trans, &tex);
+            }
+            GpuDrawCmd::Line {
+                v0,
+                v1,
+                gouraud,
+                semi_trans,
+                dither,
+                semi_trans_mode,
+                set_mask_bit,
+                check_mask_bit,
+                draw_area,
+            } => {
+                self.dither = dither;
+                self.semi_trans_mode = semi_trans_mode;
+                self.set_mask_bit = set_mask_bit;
+                self.check_mask_bit = check_mask_bit;
+                self.draw_area_x1 = draw_area[0];
+                self.draw_area_y1 = draw_area[1];
+                self.draw_area_x2 = draw_area[2];
+                self.draw_area_y2 = draw_area[3];
+                self.draw_line(v0, v1, gouraud, semi_trans);
+            }
+            GpuDrawCmd::Rect {
+                x0,
+                y0,
+                w,
+                h,
+                r,
+                g,
+                b,
+                u0,
+                v0,
+                textured,
+                raw_tex,
+                semi_trans,
+                tex_x_flip,
+                tex_y_flip,
+                semi_trans_mode,
+                set_mask_bit,
+                check_mask_bit,
+                draw_area,
+                tex,
+            } => {
+                self.tex_rect_x_flip = tex_x_flip;
+                self.tex_rect_y_flip = tex_y_flip;
+                self.semi_trans_mode = semi_trans_mode;
+                self.set_mask_bit = set_mask_bit;
+                self.check_mask_bit = check_mask_bit;
+                self.draw_area_x1 = draw_area[0];
+                self.draw_area_y1 = draw_area[1];
+                self.draw_area_x2 = draw_area[2];
+                self.draw_area_y2 = draw_area[3];
+                self.draw_rect(
+                    x0,
+                    y0,
+                    w,
+                    h,
+                    i32::from(r),
+                    i32::from(g),
+                    i32::from(b),
+                    u0,
+                    v0,
+                    textured,
+                    raw_tex,
+                    semi_trans,
+                    &tex,
+                );
+            }
+            GpuDrawCmd::VramCopy {
+                src_x,
+                src_y,
+                dst_x,
+                dst_y,
+                w,
+                h,
+                set_mask_bit,
+                check_mask_bit,
+            } => {
+                let mask = if set_mask_bit { 0x8000u16 } else { 0 };
+                for dy in 0..usize::from(h) {
+                    let sy = ((usize::from(src_y) + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                    let ty = ((usize::from(dst_y) + dy) & (VRAM_HEIGHT - 1)) * VRAM_WIDTH;
+                    for dx in 0..usize::from(w) {
+                        let sx = (usize::from(src_x) + dx) & (VRAM_WIDTH - 1);
+                        let tx = (usize::from(dst_x) + dx) & (VRAM_WIDTH - 1);
+                        let pixel = self.vram[sy + sx];
+                        let dst_idx = ty + tx;
+                        if !check_mask_bit || (self.vram[dst_idx] & 0x8000) == 0 {
+                            self.vram[dst_idx] = pixel | mask;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Synchronize canonical 1x VRAM from the attached backend into `self.vram`.
     ///
     /// No-op when running on the software rasterizer or when no backend commands have run.

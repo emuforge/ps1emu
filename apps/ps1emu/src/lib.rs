@@ -19,19 +19,20 @@ use forge_extra_overscan::OverscanPreset;
 use ps1_cdrom::CdRegion;
 #[cfg(feature = "deinterlace")]
 use ps1_deinterlace::{DeinterlaceMode, Deinterlacer};
-#[cfg(all(feature = "downsample", not(target_arch = "wasm32")))]
+#[cfg(feature = "downsample")]
 use ps1_downsample::DownsampleMode;
 #[cfg(feature = "truecolor")]
 use ps1_gpu::ColorPrecision;
-#[cfg(all(feature = "downsample", not(target_arch = "wasm32")))]
+#[cfg(feature = "downsample")]
 use ps1_gpu::DisplayDownsample;
-#[cfg(all(feature = "deinterlace", not(target_arch = "wasm32")))]
-use ps1_gpu::PostDeinterlaceMode;
-#[cfg(all(feature = "ntsc", not(target_arch = "wasm32")))]
-use ps1_gpu::PostNtscMode;
-use ps1_gpu::RenderConfig;
 #[cfg(not(target_arch = "wasm32"))]
-use ps1_gpu::{GpuBackend, TexFilter};
+use ps1_gpu::GpuBackend;
+#[cfg(feature = "deinterlace")]
+use ps1_gpu::PostDeinterlaceMode;
+#[cfg(feature = "ntsc")]
+use ps1_gpu::PostNtscMode;
+use ps1_gpu::{RenderConfig, TexFilter};
+use ps1_gpu_packet::{PS1G_FORMAT, PacketGpuBackend};
 #[cfg(not(target_arch = "wasm32"))]
 use ps1_gpu_vk::VulkanGpu;
 #[cfg(feature = "mdec_chroma")]
@@ -42,7 +43,7 @@ use ps1_pgxp::{PgxpConfig, PgxpMode, PgxpState};
 use ps1_r3000_jit::R3000Jit;
 #[cfg(feature = "ram8m")]
 use ps1_ram8m::RamMode;
-#[cfg(all(feature = "texfilter", not(target_arch = "wasm32")))]
+#[cfg(feature = "texfilter")]
 use ps1_texfilter::ExtraTexFilter;
 #[cfg(feature = "truecolor")]
 use ps1_truecolor::ColorMode;
@@ -144,7 +145,6 @@ static SETTINGS: &[Setting] = &[
         false,
         false,
     ),
-    #[cfg(not(target_arch = "wasm32"))]
     setting(
         "render_scale",
         "Render scale",
@@ -162,7 +162,6 @@ static SETTINGS: &[Setting] = &[
         false,
         false,
     ),
-    #[cfg(not(target_arch = "wasm32"))]
     setting(
         "tex_filter",
         "Texture filtering",
@@ -171,7 +170,7 @@ static SETTINGS: &[Setting] = &[
         false,
         false,
     ),
-    #[cfg(all(feature = "texfilter", not(target_arch = "wasm32")))]
+    #[cfg(feature = "texfilter")]
     setting(
         ps1_texfilter::SETTING_NAME,
         ps1_texfilter::SETTING_LABEL,
@@ -180,7 +179,6 @@ static SETTINGS: &[Setting] = &[
         false,
         false,
     ),
-    #[cfg(not(target_arch = "wasm32"))]
     setting(
         "anisotropy",
         "Anisotropic filtering",
@@ -189,9 +187,8 @@ static SETTINGS: &[Setting] = &[
         false,
         false,
     ),
-    #[cfg(not(target_arch = "wasm32"))]
     setting("fxaa", "Anti-aliasing (FXAA)", Values::Toggle, 0, false, false),
-    #[cfg(all(feature = "downsample", not(target_arch = "wasm32")))]
+    #[cfg(feature = "downsample")]
     setting(
         ps1_downsample::SETTING_NAME,
         ps1_downsample::SETTING_LABEL,
@@ -391,10 +388,11 @@ struct Game {
     cpu_mode: i32,
     #[cfg(not(target_arch = "wasm32"))]
     gpu_mode: i32,
+    /// True when the host receives `PS1G` GPU command packets via [`PacketGpuBackend`].
+    host_gpu_packet: bool,
     render_config: RenderConfig,
-    #[cfg(not(target_arch = "wasm32"))]
     base_tex_filter: TexFilter,
-    #[cfg(all(feature = "texfilter", not(target_arch = "wasm32")))]
+    #[cfg(feature = "texfilter")]
     extra_tex_filter: ExtraTexFilter,
     #[cfg(not(target_arch = "wasm32"))]
     gpu_label: Option<String>,
@@ -465,10 +463,10 @@ impl Game {
             cpu_mode: -1,
             #[cfg(not(target_arch = "wasm32"))]
             gpu_mode: -1,
+            host_gpu_packet: false,
             render_config: RenderConfig::default(),
-            #[cfg(not(target_arch = "wasm32"))]
             base_tex_filter: TexFilter::Nearest,
-            #[cfg(all(feature = "texfilter", not(target_arch = "wasm32")))]
+            #[cfg(feature = "texfilter")]
             extra_tex_filter: ExtraTexFilter::Off,
             #[cfg(not(target_arch = "wasm32"))]
             gpu_label: None,
@@ -675,22 +673,16 @@ impl Game {
             if self.system.has_pgxp() {
                 self.system.set_pgxp(None);
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                self.render_config.pgxp_perspective = false;
-                self.render_config.pgxp_depth_buffer = false;
-                self.system.set_render_config(self.render_config);
-            }
+            self.render_config.pgxp_perspective = false;
+            self.render_config.pgxp_depth_buffer = false;
+            self.system.set_render_config(self.render_config);
         } else {
             let mut pgxp = PgxpState::new(self.pgxp_config);
             pgxp.set_ram_bytes(self.system.ram_bytes());
             self.system.set_pgxp(Some(Box::new(pgxp)));
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                self.render_config.pgxp_perspective = self.pgxp_config.perspective_correct;
-                self.render_config.pgxp_depth_buffer = self.pgxp_config.depth_buffer;
-                self.system.set_render_config(self.render_config);
-            }
+            self.render_config.pgxp_perspective = self.pgxp_config.perspective_correct;
+            self.render_config.pgxp_depth_buffer = self.pgxp_config.depth_buffer;
+            self.system.set_render_config(self.render_config);
         }
     }
 
@@ -713,7 +705,6 @@ impl Game {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn sync_tex_filter(&mut self) {
         #[cfg(feature = "texfilter")]
         let filter = if self.extra_tex_filter.is_off() {
@@ -918,6 +909,34 @@ impl Console for Game {
     }
 
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
+        if screen.accepts_gpu_packet(PS1G_FORMAT) {
+            if !self.host_gpu_packet {
+                let backend = PacketGpuBackend::new(self.render_config);
+                self.system.set_gpu_backend(Some(Box::new(backend)));
+                self.host_gpu_packet = true;
+            }
+            let info = self.system.display_info();
+            if let Some(buf) =
+                screen.gpu_packet(PS1G_FORMAT, (info.width as u32, info.height as u32))
+                && let Some(backend) = self.system.bus.gpu.backend_mut()
+                && let Some(pkt_gpu) = backend.as_any_mut().downcast_mut::<PacketGpuBackend>()
+            {
+                pkt_gpu.write_packet(info, buf);
+                return Ok(());
+            }
+        } else if self.host_gpu_packet {
+            self.host_gpu_packet = false;
+            self.system.set_gpu_backend(None);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let mode = self.gpu_mode;
+                self.gpu_mode = -1;
+                if mode >= 0 {
+                    self.apply_gpu_mode(mode);
+                }
+            }
+        }
+
         if !self.cpu_postprocess_active() {
             #[cfg(feature = "deinterlace")]
             if self.deinterlacer.mode().needs_postprocess() {
@@ -1203,7 +1222,6 @@ impl Console for Game {
             "gpu" => {
                 self.apply_gpu_mode(value);
             }
-            #[cfg(not(target_arch = "wasm32"))]
             "render_scale" => {
                 self.render_config.scale = match value {
                     1 => 2,
@@ -1217,19 +1235,17 @@ impl Console for Game {
                 };
                 self.system.set_render_config(self.render_config);
             }
-            #[cfg(not(target_arch = "wasm32"))]
             "tex_filter" => {
                 self.base_tex_filter =
                     if value == 1 { TexFilter::Bilinear } else { TexFilter::Nearest };
                 self.sync_tex_filter();
             }
-            #[cfg(all(feature = "texfilter", not(target_arch = "wasm32")))]
+            #[cfg(feature = "texfilter")]
             "tex_filter_extra" => {
                 self.extra_tex_filter =
                     ExtraTexFilter::from_index(usize::try_from(value).unwrap_or(0));
                 self.sync_tex_filter();
             }
-            #[cfg(not(target_arch = "wasm32"))]
             "anisotropy" => {
                 self.render_config.anisotropy = match value {
                     1 => 2,
@@ -1240,12 +1256,11 @@ impl Console for Game {
                 };
                 self.system.set_render_config(self.render_config);
             }
-            #[cfg(not(target_arch = "wasm32"))]
             "fxaa" => {
                 self.render_config.fxaa = value != 0;
                 self.system.set_render_config(self.render_config);
             }
-            #[cfg(all(feature = "downsample", not(target_arch = "wasm32")))]
+            #[cfg(feature = "downsample")]
             ps1_downsample::SETTING_NAME => {
                 let mode = DownsampleMode::from_index(usize::try_from(value).unwrap_or(0));
                 self.render_config.downsample = match mode {
@@ -1355,18 +1370,15 @@ impl Console for Game {
                 if self.ntsc_mode.is_off() {
                     self.ntsc_filter.reset();
                 }
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    self.render_config.ntsc = match self.ntsc_mode {
-                        NtscMode::Off => PostNtscMode::Off,
-                        NtscMode::ColorBleed => PostNtscMode::ColorBleed,
-                        NtscMode::Composite => PostNtscMode::Composite,
-                        NtscMode::SVideo => PostNtscMode::SVideo,
-                        NtscMode::Rgb => PostNtscMode::Rgb,
-                        NtscMode::Monochrome => PostNtscMode::Monochrome,
-                    };
-                    self.system.set_render_config(self.render_config);
-                }
+                self.render_config.ntsc = match self.ntsc_mode {
+                    NtscMode::Off => PostNtscMode::Off,
+                    NtscMode::ColorBleed => PostNtscMode::ColorBleed,
+                    NtscMode::Composite => PostNtscMode::Composite,
+                    NtscMode::SVideo => PostNtscMode::SVideo,
+                    NtscMode::Rgb => PostNtscMode::Rgb,
+                    NtscMode::Monochrome => PostNtscMode::Monochrome,
+                };
+                self.system.set_render_config(self.render_config);
             }
             #[cfg(feature = "mdec_chroma")]
             ps1_mdec_chroma::SETTING_NAME => {
@@ -1383,18 +1395,15 @@ impl Console for Game {
                 let mode = DeinterlaceMode::from_index(usize::try_from(value).unwrap_or(0));
                 self.deinterlacer.set_mode(mode);
                 self.system.set_force_progressive(mode.forces_progressive());
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    self.render_config.deinterlace = match mode {
-                        DeinterlaceMode::Bob => PostDeinterlaceMode::Bob,
-                        DeinterlaceMode::Weave => PostDeinterlaceMode::Weave,
-                        DeinterlaceMode::Adaptive => PostDeinterlaceMode::Adaptive,
-                        DeinterlaceMode::Off | DeinterlaceMode::ForceProgressive => {
-                            PostDeinterlaceMode::Off
-                        }
-                    };
-                    self.system.set_render_config(self.render_config);
-                }
+                self.render_config.deinterlace = match mode {
+                    DeinterlaceMode::Bob => PostDeinterlaceMode::Bob,
+                    DeinterlaceMode::Weave => PostDeinterlaceMode::Weave,
+                    DeinterlaceMode::Adaptive => PostDeinterlaceMode::Adaptive,
+                    DeinterlaceMode::Off | DeinterlaceMode::ForceProgressive => {
+                        PostDeinterlaceMode::Off
+                    }
+                };
+                self.system.set_render_config(self.render_config);
             }
             #[cfg(feature = "ram8m")]
             ps1_ram8m::SETTING_NAME => {
