@@ -886,6 +886,8 @@ class WebGpuPs1Renderer {
 
     this._rebuildBindGroups();
     this._ensureScale(1, null);
+    this._destroyed = false;
+    this._prewarmPipelines();
   }
 
   _rebuildBindGroups() {
@@ -968,11 +970,7 @@ class WebGpuPs1Renderer {
     return false;
   }
 
-  _getRasterPipeline(blend, depth, stencil) {
-    const key = (blend << 5) | (depth << 2) | stencil;
-    let pipe = this._rasterPipes.get(key);
-    if (pipe) return pipe;
-
+  _rasterPipelineDescriptor(blend, depth, stencil) {
     let blendState;
     if (blend === 1) {
       blendState = {
@@ -1004,7 +1002,7 @@ class WebGpuPs1Renderer {
         ? { compare: "equal", passOp: "increment-clamp" }
         : { compare: "always", passOp: "keep" };
 
-    pipe = this._device.createRenderPipeline({
+    return {
       layout: this._rasterLayout,
       vertex: {
         module: this._rasterMod,
@@ -1032,7 +1030,36 @@ class WebGpuPs1Renderer {
         stencilBack: stencilState,
       },
       primitive: { topology: "triangle-list", cullMode: "none" },
-    });
+    };
+  }
+
+  _prewarmPipelines() {
+    if (typeof this._device.createRenderPipelineAsync !== "function") return;
+    // Asynchronously pre-compile common (blend, depth, stencil) variants off the main thread so
+    // first-seen semi-transparent or PGXP depth draws never stall mid-gameplay.
+    const combos = [
+      [0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0], [4, 0, 0],
+      [0, 1, 0], [0, 3, 0], [1, 2, 0], [2, 2, 0], [3, 2, 0], [4, 2, 0],
+      [0, 0, 1], [0, 0, 2],
+    ];
+    for (const [blend, depth, stencil] of combos) {
+      const key = (blend << 5) | (depth << 2) | stencil;
+      if (this._rasterPipes.has(key)) continue;
+      this._device.createRenderPipelineAsync(this._rasterPipelineDescriptor(blend, depth, stencil))
+        .then((pipe) => {
+          if (!this._destroyed && !this._rasterPipes.has(key)) {
+            this._rasterPipes.set(key, pipe);
+          }
+        })
+        .catch(() => {});
+    }
+  }
+
+  _getRasterPipeline(blend, depth, stencil) {
+    const key = (blend << 5) | (depth << 2) | stencil;
+    let pipe = this._rasterPipes.get(key);
+    if (pipe) return pipe;
+    pipe = this._device.createRenderPipeline(this._rasterPipelineDescriptor(blend, depth, stencil));
     this._rasterPipes.set(key, pipe);
     return pipe;
   }
@@ -1215,45 +1242,72 @@ class WebGpuPs1Renderer {
       const kind = p.ops[ob];
 
       if (kind === OP_CPU_UPLOAD) {
-        const dstX = p.ops[ob + 1];
-        const dstY = p.ops[ob + 2];
-        const w = p.ops[ob + 3];
-        const h = p.ops[ob + 4];
-        const flags = p.ops[ob + 5];
-        const halfOffset = p.ops[ob + 6];
-        const checkMask = (flags & 2) !== 0;
+        // Coalesce consecutive GP0(A0h) uploads into one compute pass and minimal vramHi render
+        // passes instead of reopening a full-VRAM render pass for every uploaded texture/CLUT.
+        let endOi = oi + 1;
+        while (endOi < p.opCount && p.ops[endOi * 8] === OP_CPU_UPLOAD) {
+          endOi++;
+        }
 
-        const uOff = allocU32([0, 0, 0, dstX, dstY, w, h, flags, halfOffset]);
         const cp = encoder.beginComputePass();
         cp.setPipeline(this._vramOpsPipe);
-        cp.setBindGroup(0, this._vramOpsBg, [uOff]);
-        cp.dispatchWorkgroups(Math.ceil(w / 16), Math.ceil(h / 16));
+        for (let ui = oi; ui < endOi; ui++) {
+          const ub = ui * 8;
+          const dstX = p.ops[ub + 1];
+          const dstY = p.ops[ub + 2];
+          const w = p.ops[ub + 3];
+          const h = p.ops[ub + 4];
+          const flags = p.ops[ub + 5];
+          const halfOffset = p.ops[ub + 6];
+          const uOff = allocU32([0, 0, 0, dstX, dstY, w, h, flags, halfOffset]);
+          cp.setBindGroup(0, this._vramOpsBg, [uOff]);
+          cp.dispatchWorkgroups(Math.ceil(w / 16), Math.ceil(h / 16));
+        }
         cp.end();
 
-        if (checkMask && !stencilValid) runMaskInit();
-        const xSpans = wrapSpans(dstX, w, VRAM_WIDTH);
-        const ySpans = wrapSpans(dstY, h, VRAM_HEIGHT);
-        const rp = encoder.beginRenderPass({
-          colorAttachments: [{ view: this._vramHiView, loadOp: "load", storeOp: "store" }],
-          depthStencilAttachment: {
-            view: this._depthView,
-            depthLoadOp: "load",
-            depthStoreOp: "store",
-            stencilLoadOp: "load",
-            stencilStoreOp: "store",
-          },
-        });
-        rp.setPipeline(checkMask ? this._blit1xMaskedPipe : this._blit1xPipe);
-        if (checkMask) rp.setStencilReference(0);
-        for (const [ys, yh] of ySpans) {
-          for (const [xs, xw] of xSpans) {
-            const bOff = allocF32([xs, ys, xs + xw, ys + yh, 0, 0, s, 0]);
-            rp.setBindGroup(0, this._blitBg, [bOff]);
-            rp.draw(6);
+        let ui = oi;
+        while (ui < endOi) {
+          const checkMask0 = (p.ops[ui * 8 + 5] & 2) !== 0;
+          if (checkMask0 && !stencilValid) runMaskInit();
+          const rp = encoder.beginRenderPass({
+            colorAttachments: [{ view: this._vramHiView, loadOp: "load", storeOp: "store" }],
+            depthStencilAttachment: {
+              view: this._depthView,
+              depthLoadOp: "load",
+              depthStoreOp: "store",
+              stencilLoadOp: "load",
+              stencilStoreOp: "store",
+            },
+          });
+          let lastMasked = null;
+          while (ui < endOi) {
+            const ub = ui * 8;
+            const dstX = p.ops[ub + 1];
+            const dstY = p.ops[ub + 2];
+            const w = p.ops[ub + 3];
+            const h = p.ops[ub + 4];
+            const checkMask = (p.ops[ub + 5] & 2) !== 0;
+            if (checkMask && !stencilValid) break;
+            if (checkMask !== lastMasked) {
+              rp.setPipeline(checkMask ? this._blit1xMaskedPipe : this._blit1xPipe);
+              if (checkMask) rp.setStencilReference(0);
+              lastMasked = checkMask;
+            }
+            const xSpans = wrapSpans(dstX, w, VRAM_WIDTH);
+            const ySpans = wrapSpans(dstY, h, VRAM_HEIGHT);
+            for (const [ys, yh] of ySpans) {
+              for (const [xs, xw] of xSpans) {
+                const bOff = allocF32([xs, ys, xs + xw, ys + yh, 0, 0, s, 0]);
+                rp.setBindGroup(0, this._blitBg, [bOff]);
+                rp.draw(6);
+              }
+            }
+            stencilValid = false;
+            ui++;
           }
+          rp.end();
         }
-        rp.end();
-        stencilValid = false;
+        oi = endOi - 1;
       } else if (kind === OP_VRAM_COPY) {
         const srcX = p.ops[ob + 1];
         const srcY = p.ops[ob + 2];
@@ -1441,6 +1495,7 @@ class WebGpuPs1Renderer {
   }
 
   destroy() {
+    this._destroyed = true;
     this._vram1xBuf?.destroy();
     this._hiresMaskBuf?.destroy();
     this._uploadBuf?.destroy();
