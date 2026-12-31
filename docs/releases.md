@@ -3,6 +3,28 @@
 Versioned release notes for ps1emu. Live per-game test results are maintained separately in the
 [compatibility database](https://emuforge.org/emulators/ps1emu/compatibility/).
 
+## 0.1.4
+
+WebGPU and WebGL2 hardware-accelerated WebAssembly GPU rendering, Android and macOS zero-copy
+presentation improvements, and shared `forge` runtime upgrades.
+
+- **WebGPU and WebGL2 browser rendering (`ps1-gpu`, `ps1emu-wasm`):** added the `"PS1G"` GPU
+  command-packet backend and browser presenter (`ps1emu-gpu.mjs`) supporting WebGPU with automatic
+  WebGL2 fallback, eliminated periodic shadow-queue stalls, and coalesced WebGPU texture uploads.
+- **Android and macOS presentation and pacing:** added zero-copy/staged GPU picture sharing on
+  Android and macOS, shared picture ring integration from `forge`, and Android ADPF
+  `APerformanceHint` frame-pacing hints.
+- **Shared mini-frontend pause menu:** standalone builds on desktop and mobile now use `forge-app`'s
+  in-game pause overlay with 16-language localization (matching OS locale automatically), DPI-aware
+  landscape and portrait layouts, savestate slot cards with thumbnails, and mouse, keyboard,
+  gamepad, and touch navigation.
+- **Cross-platform savestates and `wasmemu`:** picks up `forge-state` / `forge-app` `EMUFORG`
+  auto-unpack for cross-platform savestates, lazy-dirty memory card persistence (`load_own_save` /
+  `load_card`), `forge`'s shared `emuforge-worker.mjs` runtime, `wasmemu-ui.wasm` overlay, and
+  automatic publishing to `wasmemu.emuforge.org`'s `stable` channel.
+- **Checks and docs:** added the `bins` smoke test to `tools/check.sh` and upgraded documentation
+  across the full emuforge ecosystem (`emuforge` frontend, `emuserver`, and `wasmemu`).
+
 ## 0.1.3
 
 Pipelined zero-copy streaming for emuserver and updated shared core interface from `forge`.
