@@ -1,10 +1,11 @@
 # Savestates
 
 ps1emu supports bit-exact full-machine savestates between frames across the portable interpreter,
-native `ps1-r3000-jit`, exact 1x software GPU, and Vulkan 1.1 compute GPU backend, exposed through
-`System::save_state` and `System::load_state` (`crates/ps1emu-core/src/lib.rs`). The standalone
-app provides ten slots per game (`F2` save, `F4` load, `F6`/`F7` select slot) with thumbnail
-pictures and `--state N|FILE` boot support.
+native `ps1-r3000-jit`, exact 1x software GPU, Vulkan 1.1 hardware graphics/compute GPU backend,
+and WebAssembly (`PS1G` WebGPU/WebGL2 or software), exposed through `System::save_state` and
+`System::load_state` (`crates/ps1emu-core/src/lib.rs`). The standalone app provides ten slots per
+game (`F2` save, `F4` load, `F6`/`F7` select slot) with thumbnail pictures and `--state N|FILE`
+boot support.
 
 ## File format and sections
 

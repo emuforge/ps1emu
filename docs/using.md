@@ -1,7 +1,25 @@
 # Using ps1emu
 
-How to run PlayStation games, configure controls and settings, manage savestates and memory cards,
-and use ps1emu across supported platforms and front ends.
+How to run PlayStation games, configure controls, pause menu, and settings, manage savestates and
+memory cards, and use ps1emu standalone or across the emuforge ecosystem (emuforge frontend,
+emuserver, wasmemu, libretro, and `forge-c`).
+
+## Standalone app and the emuforge ecosystem
+
+- **Standalone app (`ps1emu`):** runs discs and PS-X executables directly with `forge-app`'s
+  shared mini-frontend in-game pause menu, localized into 16 languages matching the OS locale
+  automatically, with DPI-aware landscape and portrait layouts, savestate slot cards with
+  thumbnails, and full mouse, keyboard, gamepad, and touch navigation.
+- **[emuforge frontend](https://emuforge.org/frontend/):** multi-system app for Linux, macOS,
+  Windows, Android, and iOS that downloads SHA-256-verified `forge-c` cores on demand and shares
+  memory cards and savestates with standalone builds.
+- **[emuserver](https://emuforge.org/server/):** self-hosted personal game library server with
+  browser play, on-demand disc streaming, Linux DMA-BUF zero-copy server streaming (3-slot async
+  ring), cross-device save and savestate sync, and pairing with the `emuforge` app.
+- **[wasmemu](https://emuforge.org/web/):** embeddable WebAssembly player (`<emuforge-player>`,
+  `wasmemu-pack`) serving ps1emu's `stable` and `nightly` cores at `wasmemu.emuforge.org` with
+  WebGPU/WebGL2 `PS1G` hardware rendering, `forge`'s shared `emuforge-worker.mjs` runtime, and the
+  `wasmemu-ui.wasm` overlay.
 
 ## Starting a game
 
@@ -94,12 +112,12 @@ optional extras default to Off (or stock hardware behavior) with zero overhead w
 |---|---|---|---|
 | CPU | `Automatic`, `JIT`, `Interpreter` | Immediately | Native x86-64 Unix only; `Automatic` uses the cycle-exact `ps1-r3000-jit` (including with `PGXP = Memory` and `PGXP = Memory + CPU`) |
 | GPU | `Automatic`, `GPU (Vulkan)`, `CPU (Software)` | Immediately | Native builds only; `Automatic` prefers Vulkan 1.1 and falls back to exact 1x CPU software |
-| Render scale | `1x`, `2x`, `3x (720p)`, `4x`, `5x (1080p)`, `6x (1440p)`, `8x`, `9x (4K)` | Immediately | Native Vulkan only; automatically clamped to the active GPU's 2D image/framebuffer limit; `1x` matches the software GPU bit-for-bit |
-| Texture filtering | `Nearest`, `Bilinear` | Immediately | Native Vulkan at `2x`/`4x` |
-| Advanced texture filter | `Off`, `Bilinear (No Edge Bleed)`, `Bilinear (3D Only)`, `3-Point`, `xBR`, `JINC2` | Immediately | Native Vulkan extra (`ps1-texfilter`); overrides base Texture filtering when not `Off` |
-| Anisotropic filtering | `Off`, `2x`, `4x`, `8x`, `16x` | Immediately | Native Vulkan at `2x`/`4x` |
+| Render scale | `1x`, `2x`, `3x (720p)`, `4x`, `5x (1080p)`, `6x (1440p)`, `8x`, `9x (4K)` | Immediately | Native Vulkan (`1x`-`9x`) and WebAssembly WebGPU/WebGL2 (`1x`-`8x`); automatically clamped to the active GPU's 2D image/framebuffer limit; `1x` matches the software GPU bit-for-bit |
+| Texture filtering | `Nearest`, `Bilinear` | Immediately | Vulkan and WebAssembly WebGPU/WebGL2 GPU at `2x`+ |
+| Advanced texture filter | `Off`, `Bilinear (No Edge Bleed)`, `Bilinear (3D Only)`, `3-Point`, `xBR`, `JINC2` | Immediately | Vulkan and WebAssembly WebGPU/WebGL2 extra (`ps1-texfilter`); overrides base Texture filtering when not `Off` |
+| Anisotropic filtering | `Off`, `2x`, `4x`, `8x`, `16x` | Immediately | Vulkan and WebAssembly WebGPU/WebGL2 GPU at `2x`+ |
 | Anti-aliasing (FXAA) | `Off`, `On` | Immediately | Native Vulkan post-process pass |
-| Downsampling (SSAA) | `Off`, `Box (1x SSAA)`, `Adaptive` | Immediately | Native Vulkan extra (`ps1-downsample`); box-averages upscaled output back to 1x (or 240p/480i adaptively) |
+| Downsampling (SSAA) | `Off`, `Box (1x SSAA)`, `Adaptive` | Immediately | Vulkan and WebAssembly WebGPU/WebGL2 extra (`ps1-downsample`); box-averages upscaled output back to 1x (or 240p/480i adaptively) |
 | Color depth & dithering | `Native (15-bit + Dither)`, `Scaled Dithering (15-bit)`, `15-bit (No Dither)`, `True Color (24-bit)` | Immediately | Extra (`ps1-truecolor`); works on both Vulkan and CPU software GPU |
 | PGXP | `Off`, `Memory`, `Memory + CPU` | Immediately | Extra (`ps1-pgxp`); sub-pixel GTE vertex precision (`Memory` and `Memory + CPU` both run on the native JIT and interpreter) |
 | PGXP perspective correction | `Off`, `On` | Immediately | Perspective-correct `1/z` UV and Gouraud interpolation when PGXP is active |
@@ -151,18 +169,22 @@ memory card backup behavior on state load.
 - **Android (`arm64`):** Install the signed `.apk`. Games are selected via Android's document
   picker.
 - **WebAssembly (`wasm32`):** Runs in any modern browser with zero host imports via
-  `ps1emu-wasm32.zip` (`ps1emu.wasm`, `emuforge-wasm.mjs`, `emuforge-gpu.mjs`, and
-  `ps1emu-gpu.mjs`). Uses the portable interpreter and emits `PS1G` hardware GPU command packets
-  (`ps1-gpu-packet`) for WebGPU / WebGL2 acceleration (1x..8x internal resolution scaling, PGXP
-  perspective & depth buffer, 24-bit True Color, texture filtering, hardware anisotropy, and SSAA
-  downsampling) while falling back cleanly to the exact 1x CPU software GPU when no GPU host is
-  active.
+  `ps1emu-wasm32.zip` (`ps1emu.wasm`, `ps1emu.json`, `emuforge-wasm.mjs`, `emuforge-wasm.d.ts`,
+  `emuforge-gpu.mjs`, `emuforge-gpu.d.ts`, `emuforge-worker.mjs`, and `ps1emu-gpu.mjs`). Uses
+  the portable interpreter and emits `PS1G` hardware GPU command packets (`ps1-gpu-packet`) for
+  WebGPU / WebGL2 acceleration (1x..8x internal resolution scaling, PGXP perspective & depth
+  buffer, 24-bit True Color, texture filtering, hardware anisotropy, and SSAA downsampling) while
+  falling back cleanly to the exact 1x CPU software GPU when no GPU host is active. Served on
+  `stable` and `nightly` channels at `wasmemu.emuforge.org` for [wasmemu](https://emuforge.org/web/)
+  alongside the `wasmemu-ui.wasm` overlay.
 
-## In a libretro front end
+## In a libretro or `forge-c` front end
 
 `apps/ps1emu-libretro` builds a single dynamic library exporting both libretro (`retro_*`) and
-emuforge C v0.2 (`emuforge_*`) interfaces, with embedded PlayStation controller SVG/layout assets
-and deterministic disc/EXE identification.
+emuforge C v0.7 (`emuforge_*`) interfaces, with embedded PlayStation controller SVG/layout assets
+and deterministic disc/EXE identification. The [emuforge frontend](https://emuforge.org/frontend/)
+and [emuserver](https://emuforge.org/server/) load this core directly and share memory cards and
+savestates with standalone builds.
 
 To install the companion libretro library and `.info` file from a desktop package into RetroArch:
 

@@ -38,7 +38,7 @@ followed by the CI report. Published files (shown with `<prefix>` = `ps1emu-<com
 | `<prefix>-x86_64-windows-libretro.zip` | standalone Windows x86-64 libretro + `forge-c` core (`ps1emu_libretro.dll`, `.info`, and install script) |
 | `<prefix>-arm64-android.apk` | signed Android app for arm64 devices |
 | `<prefix>-arm64-android-libretro.zip` | Android arm64 libretro + `forge-c` core (`ps1emu_libretro_android.so` and `.info`) |
-| `<prefix>-wasm32.zip` | zero-import WebAssembly core (`ps1emu.wasm`, `ps1emu.json`, `emuforge-wasm.mjs`, `emuforge-wasm.d.ts`) |
+| `<prefix>-wasm32.zip` | zero-import WebAssembly core (`ps1emu.wasm`, `ps1emu.json`, `emuforge-wasm.mjs`, `emuforge-wasm.d.ts`, `emuforge-gpu.mjs`, `emuforge-gpu.d.ts`, `emuforge-worker.mjs`, `ps1emu-gpu.mjs`) |
 | `SHA256SUMS` | SHA-256 checksums of all release artifacts above |
 | `ci-report.json` | CI job summary and timings (added after publish; not in `SHA256SUMS` and not attested) |
 
@@ -92,8 +92,13 @@ LIBC=musl ../forge/release/check-linux.sh ps1emu target/release-linux-musl/dist 
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `ci.yml` | pull requests, pushes to `main`, version tags (`[0-9].*`, `v[0-9].*`) | calls `emuforge/forge`'s `emulator.yml` (format, clippy, workspace tests, `forge-docs check`, `cargo-deny`) and `emulator-release.yml` (Linux x86-64/arm64 glibc + musl, macOS arm64 with MoltenVK, iOS arm64 with MoltenVK, Windows x86-64, Android arm64, WebAssembly, and GitHub release publishing) |
-| `report.yml` | completion of `ci.yml` | calls `emuforge/forge`'s `build-report.yml` to attach `ci-report.json`, post a Discord notification, and trigger a hub/site refresh |
+| `ci.yml` | pull requests, pushes to `main`, version tags (`[0-9].*`, `v[0-9].*`) | calls `emuforge/forge`'s `emulator.yml` (format, clippy, workspace tests, bins, `forge-docs check`, `cargo-deny`) and `emulator-release.yml` (Linux x86-64/arm64 glibc + musl, macOS arm64 with MoltenVK, iOS arm64 with MoltenVK, Windows x86-64, Android arm64, WebAssembly, and GitHub release publishing) |
+| `report.yml` | completion of `ci.yml` | calls `emuforge/forge`'s `build-report.yml` to attach `ci-report.json`, post a Discord notification, and dispatch refreshes of `hub`, `wasmemu` (`stable` and `nightly` cores at `wasmemu.emuforge.org`), and `emuforge.org` |
+
+Published `forge-c` core zips are indexed for on-demand, SHA-256-verified download by the
+[emuforge frontend](https://emuforge.org/frontend/) and [emuserver](https://emuforge.org/server/),
+and the WebAssembly bundle is deployed to [wasmemu](https://emuforge.org/web/) (`wasmemu.emuforge.org`)
+alongside `forge`'s shared `emuforge-worker.mjs` runtime and `wasmemu-ui.wasm` overlay.
 
 CI has no game files, external test archives, or Vulkan GPU attached; tests requiring external
 test data or a Vulkan device print a skip notice and pass.

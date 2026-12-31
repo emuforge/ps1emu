@@ -12,7 +12,7 @@ that every emuforge core has, and emulates the PlayStation's hardware. **State**
 |---|---|
 | One binary with standard wrapping: standalone, `--core`, C API, libretro, and WebAssembly | done |
 | A game from its file on the command line, and the base's options (`--fullscreen`, `--state`, `--data-dir`, `--log`, `--version`, `--help` and the unattended ones) | done |
-| The menu overlay, from forge: pause, savestates, controls, settings, reset and quit | done |
+| The shared `forge-app` mini-frontend pause menu (16 languages matching OS locale, DPI-aware landscape/portrait layouts, savestate slot cards with thumbnails, controls, settings, reset, and quit) | done |
 | Window and fullscreen, aspect ratio, integer scaling, VSync, frame rate on screen, screenshots | done |
 | Sound and volume | done |
 | Gamepads on every port, plugged in at any time, and the keyboard | done |
@@ -28,8 +28,8 @@ that every emuforge core has, and emulates the PlayStation's hardware. **State**
 | Rumble, with a setting to turn it off | planned: the analog controller's motors. It stops while the menu is open |
 | The drive's own speed: authentic, or fast loading | done (authentic speed); fast-loading option planned |
 | A choice of ways to run the CPU (`--cpu`): interpreter everywhere, plus cycle-exact native x86_64 Unix JIT (`Automatic` / `JIT` / `Interpreter` in native settings, live-switchable; omitted on WebAssembly and unsupported hosts) | done |
-| Asking the host for its performance profile | to be surveyed |
-| Streaming from a server | done: `ps1-gpu-vk` hands a streaming host (`emuserver-session`) each frame as a Linux dmabuf (`forge-c` 0.4 `show_dmabuf`), overscan crop included, which it encodes without reading pixels back |
+| Asking the host for its performance profile | done on Android (ADPF performance hints via `forge-app`); other hosts to be surveyed |
+| Streaming from a server | done: `ps1-gpu-vk` hands a streaming host (`emuserver-session`) each frame through a 3-slot async Linux DMA-BUF ring (`forge-c` `dmabuf_push`/`dmabuf_wait`, with `show_dmabuf` fallback), overscan crop included, encoding without reading pixels back, alongside on-demand disc streaming |
 
 ## The console's hardware
 
@@ -63,13 +63,13 @@ by default, and must have no measurable cost while it is off** (the speed standa
 
 | Extra | Crate | Standalone | libretro | WebAssembly | State |
 |---|---|---|---|---|---|
-| PGXP: geometry precision, perspective-correct textures/color, culling correction, vertex cache, and optional depth buffer | `extras/ps1-pgxp` | yes | yes | yes (GTE/RAM tracking) | default-built, off by default. Zero-cost hooks on GTE, CPU/bus, DMA2, JIT, and `ps1-gpu-vk`. Depth buffer is experimental (off by default; breaks games such as Crash Bandicoot that place skyboxes at closer fake Z than level geometry). *Done* |
+| PGXP: geometry precision, perspective-correct textures/color, culling correction, vertex cache, and optional depth buffer | `extras/ps1-pgxp` | yes | yes | yes (WebGPU/WebGL2 `PS1G` + GTE/RAM tracking) | default-built, off by default. Zero-cost hooks on GTE, CPU/bus, DMA2, JIT, `ps1-gpu-vk`, and `ps1-gpu-packet`. Depth buffer is experimental (off by default; breaks games such as Crash Bandicoot that place skyboxes at closer fake Z than level geometry). *Done* |
 | True color: 24-bit shading/blending and scaled/disabled dithering | `extras/ps1-truecolor` | yes | yes | yes | default-built, off by default. Works on both `ps1-gpu-vk` and CPU software (`ps1-gpu`). *Done* |
 | FMV chroma smoothing (MDEC bilinear 4:2:0 chroma upsampling) | `extras/ps1-mdec-chroma` | yes | yes | yes | default-built, off by default. Zero-cost `YuvToRgbHook` on `ps1-mdec`. *Done* |
 | 480i deinterlacing (Bob, Weave, Motion-Adaptive) and Force Progressive | `extras/ps1-deinterlace` | yes | yes | yes | default-built, off by default. Preserves zero-copy Vulkan fast path for 240p and Force Progressive. *Done* |
 | 8 MiB Main RAM expansion | `extras/ps1-ram8m` | yes | yes | yes | default-built, off by default (`at_reset`). Supported across bus, DMA, BIOS, JIT, and `PS10` v3 savestates. *Done* |
-| Sprite-safe and advanced texture filtering (Bilinear No Edge Bleed, Bilinear 3D Only, 3-Point, xBR, JINC2) | `extras/ps1-texfilter` | yes | yes | yes (reference crate; GPU filter on native) | default-built, off by default. Zero-extra-byte UV clamp bounds on `ps1-gpu-vk`. *Done* |
-| Supersampling / downsampling (Box 1x SSAA and Adaptive) | `extras/ps1-downsample` | yes | yes | yes (reference crate; GPU pass on native) | default-built, off by default. Compute-shader RGB8 box SSAA on `ps1-gpu-vk` (including 24-bit True Color). *Done* |
+| Sprite-safe and advanced texture filtering (Bilinear No Edge Bleed, Bilinear 3D Only, 3-Point, xBR, JINC2) | `extras/ps1-texfilter` | yes | yes | yes (WebGPU/WebGL2 `PS1G`) | default-built, off by default. Zero-extra-byte UV clamp bounds on `ps1-gpu-vk` and `ps1emu-gpu.mjs`. *Done* |
+| Supersampling / downsampling (Box 1x SSAA and Adaptive) | `extras/ps1-downsample` | yes | yes | yes (WebGPU/WebGL2 `PS1G`) | default-built, off by default. Compute-shader RGB8 box SSAA on `ps1-gpu-vk` (including 24-bit True Color) and shader pass on `ps1emu-gpu.mjs`. *Done* |
 | Overscan cropping | `forge-extra-overscan`, from forge | yes | yes | yes | default-built, off by default. *Done* (standalone and libretro) |
 | NTSC composite filter | `forge-extra-ntsc`, from forge | yes | skipped: RetroArch has shaders | yes | default-built, off by default. *Done* (standalone) |
 | Autofire | `forge-extra-autofire`, from forge | yes | skipped: RetroArch has it | yes | default-built, off by default. *Done* (standalone) |

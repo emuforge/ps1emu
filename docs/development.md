@@ -6,7 +6,7 @@ You need the Rust toolchain that `rust-toolchain.toml` names.
 cargo build --release --workspace
 cargo test --workspace
 tools/check.sh          # everything CI runs; before every push
-tools/check.sh clippy   # only one of its parts: format, clippy, tests, licenses or markdown
+tools/check.sh clippy   # only one of its parts: format, clippy, tests, bins, licenses or markdown
 ```
 
 `tools/check.sh` also needs two tools:
@@ -36,11 +36,12 @@ No PlayStation BIOS file is required: `ps1emu` boots discs with its built-in `ps
 cargo build --release -p ps1emu-libretro
 ```
 
-- **WebAssembly core (`ps1emu-wasm`):** Build the standalone zero-import `wasm32-unknown-unknown` module (`target/wasm32-unknown-unknown/release/ps1emu_wasm.wasm`, loaded in browsers via `forge-wasm`'s `js/emuforge-wasm.mjs`) with:
+- **WebAssembly core (`ps1emu-wasm`):** Build the standalone zero-import `wasm32-unknown-unknown` module (`target/wasm32-unknown-unknown/release/ps1emu_wasm.wasm`, packaged with `emuforge-wasm.mjs`, `emuforge-gpu.mjs`, `emuforge-worker.mjs`, and `ps1emu-gpu.mjs` for WebGPU/WebGL2 `PS1G` rendering via `../forge/release/build-wasm.sh .`) with:
 
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo build --release --target wasm32-unknown-unknown -p ps1emu-wasm
+../forge/release/build-wasm.sh .
 ```
 
 ## Headless diagnostics and sweeping (`ps1emu-dev`)

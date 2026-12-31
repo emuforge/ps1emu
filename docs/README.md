@@ -4,6 +4,16 @@ ps1emu is a PlayStation (PS1) emulator core written from scratch in Rust with it
 BIOS, part of [emuforge](https://emuforge.org). No other emulator's code is in it, and no
 console BIOS file is required to play games.
 
+Play ps1emu as a standalone app (with `forge-app`'s 16-language mini-frontend pause menu), inside
+the multi-system [emuforge frontend](https://emuforge.org/frontend/) (which downloads
+SHA-256-verified `forge-c` cores on demand and shares memory cards and savestates with standalone
+builds), through [emuserver](https://emuforge.org/server/) (self-hosted library with browser play,
+on-demand disc streaming, Linux DMA-BUF zero-copy server streaming, cross-device save/savestate
+sync, and app pairing), or in a browser with [wasmemu](https://emuforge.org/web/)
+(`<emuforge-player>` and `wasmemu-pack` serving `stable` and `nightly` cores at
+`wasmemu.emuforge.org` with WebGPU/WebGL2 `PS1G` hardware rendering, `emuforge-worker.mjs`, and
+the `wasmemu-ui.wasm` overlay).
+
 These pages are built from the `docs/` folder of
 [the repository](https://github.com/emuforge/ps1emu) at `main`. Per-game test results live in the
 [compatibility database](https://emuforge.org/emulators/ps1emu/compatibility/), never in these
@@ -11,8 +21,8 @@ pages.
 
 ## Using and building
 
-- **[Using ps1emu](using.md)**: running games, controls, menu settings, extras, data directory,
-  platform notes, and libretro / `forge-c` usage.
+- **[Using ps1emu](using.md)**: running games, controls, pause menu, settings, extras, data
+  directory, platform notes, and emuforge ecosystem / libretro / `forge-c` / WebAssembly usage.
 - **[Status](status.md)**: implemented console hardware, apps and front ends, commandments
   remaining, and known gaps and guesses.
 - **[Features](features.md)**: emuforge base features, PlayStation hardware coverage, and

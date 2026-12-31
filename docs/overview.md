@@ -1,7 +1,9 @@
 # PlayStation games, with a BIOS of our own
 
 ps1emu plays PlayStation (PS1) games from disc images (CUE with BIN, CHD, ZIP, or `.disk1`/`.disk2`) and PS-X
-executables (`.exe`), as a standalone program, a libretro and C API core, and in a web browser via WebAssembly.
+executables (`.exe`), as a standalone program, inside the [emuforge frontend](https://emuforge.org/frontend/)
+and [emuserver](https://emuforge.org/server/) via its libretro and `forge-c` core, and in a web browser via
+[wasmemu](https://emuforge.org/web/) with WebGPU/WebGL2 `PS1G` hardware rendering.
 [Status](status.md) says what works today and what is still planned.
 
 **There is no console BIOS to supply.** Emulators of this console usually ask the player for one. ps1emu has its own,
@@ -40,18 +42,24 @@ If somebody is missing or something is wrong, please say so: that comes first.
   across every subsystem run active 3D PlayStation gameplay at 545 to 777 fps headless single-threaded on desktop
   x86_64 (over 2.5x original throughput on heavy 3D titles, cutting total emulation CPU time by 71.1% across a
   145-disc boot sweep with zero behavioral drift; [performance](performance.md)).
-- **Native fast paths (`ps1-r3000-jit` and `ps1-gpu-vk`):** optional native-only crates that plug into the pure-Rust
-  core without touching WebAssembly: a cycle-exact x86_64 Unix R3000A dynamic recompiler on `forge-jit-memory` (100%
-  byte-for-byte identical screen and audio output to the interpreter) and a Vulkan 1.1 compute GPU backend (with MoltenVK
-  support on macOS and iOS) providing 1x bit-exact rendering, 2x-9x upscaling (including 3x 720p, 5x 1080p, 6x 1440p, 9x 4K), nearest/bilinear/sprite-safe/3-point/xBR/JINC2
+- **Native fast paths (`ps1-r3000-jit`, `ps1-gpu-vk`) and browser GPU acceleration (`ps1-gpu-packet`):** optional
+  native-only crates plug into the pure-Rust core without touching WebAssembly: a cycle-exact x86_64 Unix R3000A
+  dynamic recompiler on `forge-jit-memory` (100% byte-for-byte identical screen and audio output to the interpreter)
+  and a Vulkan 1.1 hardware graphics/compute GPU backend (with MoltenVK support on macOS and iOS) providing 1x
+  bit-exact rendering, 2x-9x upscaling (including 3x 720p, 5x 1080p, 6x 1440p, 9x 4K), nearest/bilinear/sprite-safe/3-point/xBR/JINC2
   and anisotropic texture filtering, 24-bit True Color, PGXP geometry precision, Box/Adaptive 1x SSAA downsampling, FXAA,
-  and Unix zero-copy `Screen::share` presentation ([performance](performance.md)).
-- **Standalone, libretro/C API, and WebAssembly:** desktop app with DualShock/Digital controls, live-switchable native
-  CPU/GPU backends and upscaling, two 128 KiB per-game memory cards, ten savestate slots ([using ps1emu](using.md),
+  Unix zero-copy `Screen::share` presentation, 3-slot async Linux DMA-BUF streaming for `emuserver`, and zero-copy/staged
+  pictures on Android and macOS ([performance](performance.md)). On WebAssembly, `ps1-gpu-packet` emits compact `PS1G`
+  GPU command packets rendered by `ps1emu-gpu.mjs` on WebGPU or WebGL2 (1x-8x scaling, PGXP, True Color, texture
+  filtering, anisotropy, SSAA) with automatic 1x CPU software fallback.
+- **Standalone, emuforge ecosystem, libretro/C API, and WebAssembly:** standalone app with `forge-app`'s shared
+  16-language mini-frontend pause menu, Android ADPF performance hints, DualShock/Digital controls, live-switchable
+  native CPU/GPU backends and upscaling, two 128 KiB per-game memory cards, ten savestate slots ([using ps1emu](using.md),
   [savestates](savestates.md)), and ten default-built optional extras (PGXP, 24-bit True Color, advanced texture
   filtering, SSAA downsampling, 480i deinterlacing, FMV chroma smoothing, 8 MiB Main RAM expansion, overscan, NTSC blend,
-  and autofire, all off by default), alongside a dual-exported libretro/`forge-c` shared library and a zero-import
-  WebAssembly core ([features](features.md), [status](status.md)).
+  and autofire, all off by default), alongside a dual-exported libretro/`forge-c` v0.7 shared library for the
+  [emuforge frontend](https://emuforge.org/frontend/) and [emuserver](https://emuforge.org/server/) and a zero-import
+  WebAssembly core served by [wasmemu](https://emuforge.org/web/) ([features](features.md), [status](status.md)).
 - **Documented build and verification:** how owner decisions, agent work, hardware test suites, and BIOS boundary
   observations built the emulator from scratch ([how it was made](how-it-was-made.md)).
 
